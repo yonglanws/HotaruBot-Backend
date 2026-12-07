@@ -1,0 +1,70 @@
+package upstream
+
+import (
+	"context"
+	"encoding/json"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+// OpenPlatform talks to StarMoe's developer API at
+// https://passport.bdon.moe/api/open/v1 (or https://bdon.moe/api/open/v1).
+type OpenPlatform struct {
+	*HTTPClient
+}
+
+func NewOpenPlatform(base, key string, timeoutSeconds int, concurrency int) *OpenPlatform {
+	return &OpenPlatform{NewHTTPClient("starmoe-open-platform", base, key, timeoutOf(timeoutSeconds), concurrency, 0)}
+}
+
+func (o *OpenPlatform) moenotesPath(region string) string {
+	return "moenotes/" + region
+}
+
+func (o *OpenPlatform) Profile(ctx context.Context, region, profileID string) (json.RawMessage, error) {
+	body, err := o.get(ctx, o.moenotesPath(region)+"/profile/"+url.PathEscape(profileID), nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (o *OpenPlatform) Profiles(ctx context.Context, region string, accountIDs []string) (json.RawMessage, error) {
+	body, err := o.get(ctx, o.moenotesPath(region)+"/profiles/"+strings.Join(accountIDs, ","), nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (o *OpenPlatform) Favorites(ctx context.Context, region, playerID string) (json.RawMessage, error) {
+	body, err := o.get(ctx, o.moenotesPath(region)+"/player/"+url.PathEscape(playerID)+"/favorites", nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (o *OpenPlatform) EventRanking(ctx context.Context, region string, eventID int64, ranks []int) (json.RawMessage, error) {
+	body, err := o.get(ctx, o.moenotesPath(region)+"/event/"+strconv.FormatInt(eventID, 10)+"/ranking/"+joinInts(ranks), nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (o *OpenPlatform) EventDeck(ctx context.Context, region string, eventID int64, playerID string) (json.RawMessage, error) {
+	body, err := o.get(ctx, o.moenotesPath(region)+"/event/"+strconv.FormatInt(eventID, 10)+"/deck/"+url.PathEscape(playerID), nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (o *OpenPlatform) GachaRates(ctx context.Context, region string, gachaID int64) (json.RawMessage, error) {
+	body, err := o.get(ctx, o.moenotesPath(region)+"/gacha/"+strconv.FormatInt(gachaID, 10)+"/rates", nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (o *OpenPlatform) Announcements(ctx context.Context, region, tab string) (json.RawMessage, error) {
+	path := o.moenotesPath(region) + "/announcements"
+	if tab != "" && strings.ToUpper(tab) != "ALL" {
+		path += "/" + url.PathEscape(strings.ToUpper(tab))
+	}
+	body, err := o.get(ctx, path, nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (o *OpenPlatform) ProfileCard(ctx context.Context, region, profileID string, page int) ([]byte, error) {
+	return o.get(ctx, o.moenotesPath(region)+"/profile/"+url.PathEscape(profileID)+"/card/"+strconv.Itoa(page), nil, "image/png")
+}
+
+func (o *OpenPlatform) Save(ctx context.Context, saveServer, accountID string) ([]byte, error) {
+	return o.get(ctx, "saves/"+url.PathEscape(saveServer)+"/"+url.PathEscape(accountID), nil, "application/gzip")
+}

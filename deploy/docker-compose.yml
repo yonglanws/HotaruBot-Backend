@@ -1,0 +1,71 @@
+name: ournotes
+
+services:
+  # Self-hosted game query gateway. It needs outbound HTTPS to the game
+  # servers and a real game account; it never needs a public inbound port.
+  moenotes-api:
+    image: ghcr.io/starmoe-org/moenotes-api:0.1.0-alpha.12
+    restart: unless-stopped
+    environment:
+      MOENOTES_CONFIG: /var/lib/moenotes/config.toml
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data/moenotes-api:/var/lib/moenotes
+      - ./accounts:/accounts:ro
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [internal]
+
+  # Bot-facing backend: caching, bindings, save import, deck jobs.
+  cloud:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - ./data/cloud:/data
+    depends_on:
+      moenotes-api:
+        condition: service_started
+      haneoka-worker:
+        condition: service_started
+    networks: [internal]
+
+  # Haneoka WASM deck solver. Downloads and verifies the engine + deck data on
+  # first start; needs outbound HTTPS only, never a public inbound port.
+  haneoka-worker:
+    build:
+      context: ../worker
+    restart: unless-stopped
+    environment:
+      LISTEN_ADDR: ":8082"
+      DATA_DIR: /data
+      WORKER_TOKEN: ${HANEOKA_WORKER_TOKEN:?set HANEOKA_WORKER_TOKEN in deploy/.env}
+      WORKER_CONCURRENCY: ${HANEOKA_WORKER_CONCURRENCY:-2}
+      WORKER_DATASETS: ${HANEOKA_WORKER_DATASETS:-intl,jp}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "127.0.0.1:8082:8082"
+    volumes:
+      - ./data/haneoka:/data
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8082/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 120s
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [internal]
+
+networks:
+  internal:
+    driver: bridge

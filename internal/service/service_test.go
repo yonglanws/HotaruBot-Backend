@@ -1,0 +1,315 @@
+package service
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"hotarubot/ournotes-cloud/internal/cache"
+	"hotarubot/ournotes-cloud/internal/config"
+	"hotarubot/ournotes-cloud/internal/secret"
+	"hotarubot/ournotes-cloud/internal/store"
+	"hotarubot/ournotes-cloud/internal/upstream"
+)
+
+type fakeProvider struct {
+	profileJSON []byte
+	rankingJSON []byte
+	saveGzip    []byte
+	err         error
+	profileHits int
+	saveHits    int
+}
+
+func (f *fakeProvider) Name() string { return "fake" }
+
+func (f *fakeProvider) Profile(context.Context, string, string) (json.RawMessage, error) {
+	f.profileHits++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.profileJSON, nil
+}
+
+func (f *fakeProvider) Profiles(context.Context, string, []string) (json.RawMessage, error) {
+	return json.RawMessage(`{"players":[]}`), nil
+}
+
+func (f *fakeProvider) Favorites(context.Context, string, string) (json.RawMessage, error) {
+	return json.RawMessage(`{"totalFavorite":1}`), nil
+}
+
+func (f *fakeProvider) EventRanking(context.Context, string, int64, []int) (json.RawMessage, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.rankingJSON, nil
+}
+
+func (f *fakeProvider) EventDeck(context.Context, string, int64, string) (json.RawMessage, error) {
+	return json.RawMessage(`{"deck":{}}`), nil
+}
+
+func (f *fakeProvider) GachaRates(context.Context, string, int64) (json.RawMessage, error) {
+	return json.RawMessage(`{"rates":[]}`), nil
+}
+
+func (f *fakeProvider) Announcements(context.Context, string, string) (json.RawMessage, error) {
+	return json.RawMessage(`{"announcements":[]}`), nil
+}
+
+func (f *fakeProvider) ProfileCard(context.Context, string, string, int) ([]byte, error) {
+	return []byte("\x89PNG\r\n\x1a\n"), nil
+}
+
+func (f *fakeProvider) Save(context.Context, string, string) ([]byte, error) {
+	f.saveHits++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.saveGzip, nil
+}
+
+func testConfig(t *testing.T) config.Config {
+	t.Helper()
+	dir := t.TempDir()
+	return config.Config{
+		DataDir:                dir,
+		DBPath:                 filepath.Join(dir, "test.db"),
+		APIKey:                 "test-key",
+		UpstreamMode:           "gateway",
+		UpstreamTimeout:        5 * time.Second,
+		UpstreamMaxConcurrency: 4,
+		CacheTTLProfile:        time.Minute,
+		CacheTTLEvent:          time.Second,
+		CacheTTLGacha:          time.Minute,
+		CacheTTLAnnouncement:   time.Minute,
+		CacheTTLCard:           time.Minute,
+	}
+}
+
+func newTestService(t *testing.T, fake *fakeProvider) (*Service, config.Config) {
+	t.Helper()
+	cfg := testConfig(t)
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	box, err := secret.New("", filepath.Join(cfg.DataDir, "save.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := New(cfg, st, cache.New(st), box, fake)
+	return svc, cfg
+}
+
+func gzipJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestProfileParsesAndCaches(t *testing.T) {
+	fake := &fakeProvider{profileJSON: []byte(`{
+		"playerProfile": {
+			"id": "player-1",
+			"profileId": "21111111111",
+			"name": "Test Player",
+			"rankExp": "1234",
+			"lastUpdatedAt": "1700000000",
+			"profileCard": {"slot": 1, "name": "My Card", "thumbnailUrl": ["a", "b"]},
+			"favoriteMemberCard": {"cardId": "99", "awakeCount": 2, "cardRank": 3}
+		}
+	}`)}
+	svc, _ := newTestService(t, fake)
+	ctx := context.Background()
+
+	profile, err := svc.Profile(ctx, "tw", "21111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile.Name != "Test Player" || profile.PlayerID != "player-1" || profile.RankExp != 1234 {
+		t.Fatalf("unexpected profile: %+v", profile)
+	}
+	if profile.ProfileCard.Pages != 2 || profile.FavoriteMemberCard.CardID != 99 {
+		t.Fatalf("unexpected card fields: %+v", profile)
+	}
+	if _, err := svc.Profile(ctx, "tw", "21111111111"); err != nil {
+		t.Fatal(err)
+	}
+	if fake.profileHits != 1 {
+		t.Fatalf("profile should be cached, upstream hits=%d", fake.profileHits)
+	}
+}
+
+func TestProfileRejectsBadID(t *testing.T) {
+	svc, _ := newTestService(t, &fakeProvider{})
+	if _, err := svc.Profile(context.Background(), "tw", "123"); err == nil {
+		t.Fatal("expected validation error")
+	}
+}
+
+func TestEventRankingPassesThrough(t *testing.T) {
+	fake := &fakeProvider{rankingJSON: []byte(`{"ranking":[{"rank":1,"point":100,"profile":{"id":"p","name":"A"}}]}`)}
+	svc, _ := newTestService(t, fake)
+	raw, err := svc.EventRanking(context.Background(), "tw", 42, []int{1, 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"rank":1`)) {
+		t.Fatalf("unexpected ranking: %s", raw)
+	}
+	if _, err := svc.EventRanking(context.Background(), "tw", 42, []int{0}); err == nil {
+		t.Fatal("expected validation error for rank 0")
+	}
+}
+
+func TestImportSaveSummarizesInventory(t *testing.T) {
+	fake := &fakeProvider{
+		profileJSON: []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111111","name":"Test"}}`),
+		saveGzip: gzipJSON(t, map[string]any{
+			"_player": map[string]any{
+				"_profileId": 21111111111,
+				"_name":      "Test Player",
+				"_memberCards": []any{
+					map[string]any{"_masterId": 101},
+					map[string]any{"_masterId": "102"},
+					map[string]any{"_masterId": 101},
+				},
+				"_supportCards": []any{map[string]any{"_masterId": 5}},
+				"_characters":   []any{map[string]any{"_masterId": 1, "_exp": 10}},
+			},
+		}),
+	}
+	svc, _ := newTestService(t, fake)
+	ctx := context.Background()
+
+	binding, err := svc.CreateBinding(ctx, "qq", "user-1", "tw", "21111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, err := svc.ImportSave(ctx, binding.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.AccountID != "21111111111" || summary.Name != "Test Player" {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+	if summary.MemberCardCount != 3 || summary.SupportCardCount != 1 {
+		t.Fatalf("unexpected counts: %+v", summary)
+	}
+	if len(summary.MemberCardIDs) != 2 || summary.MemberCardIDs[0] != 101 || summary.MemberCardIDs[1] != 102 {
+		t.Fatalf("unexpected member ids: %v", summary.MemberCardIDs)
+	}
+	if summary.Counts["_memberCards"] != 3 {
+		t.Fatalf("unexpected counts map: %v", summary.Counts)
+	}
+
+	stored, err := svc.Inventory(ctx, binding.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.SHA256 != summary.SHA256 {
+		t.Fatalf("stored summary differs: %+v", stored)
+	}
+	if fake.saveHits != 1 {
+		t.Fatalf("save should be fetched once, hits=%d", fake.saveHits)
+	}
+}
+
+func TestDeckJobWithoutWorker(t *testing.T) {
+	fake := &fakeProvider{
+		profileJSON: []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111111","name":"Test"}}`),
+		saveGzip: gzipJSON(t, map[string]any{
+			"_player": map[string]any{"_profileId": 21111111111, "_memberCards": []any{}},
+		}),
+	}
+	svc, _ := newTestService(t, fake)
+	ctx := context.Background()
+	binding, err := svc.CreateBinding(ctx, "qq", "user-1", "tw", "21111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ImportSave(ctx, binding.ID); err != nil {
+		t.Fatal(err)
+	}
+	job, err := svc.CreateDeckJob(ctx, binding.ID, 42, 0, "expert", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != "unavailable" || job.Error == "" {
+		t.Fatalf("expected unavailable job, got %+v", job)
+	}
+}
+
+func TestDeckJobWithWorker(t *testing.T) {
+	fake := &fakeProvider{
+		profileJSON: []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111111","name":"Test"}}`),
+		saveGzip: gzipJSON(t, map[string]any{
+			"_player": map[string]any{"_profileId": 21111111111, "_memberCards": []any{map[string]any{"_masterId": 1}}},
+		}),
+	}
+	svc, cfg := newTestService(t, fake)
+	worker := newFakeWorker(t, `{"status":"ok","team":{"power":123}}`)
+	defer worker.Close()
+	cfg.HaneokaWorkerURL = worker.URL
+	svc.cfg = cfg
+
+	ctx := context.Background()
+	binding, err := svc.CreateBinding(ctx, "qq", "user-1", "tw", "21111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ImportSave(ctx, binding.ID); err != nil {
+		t.Fatal(err)
+	}
+	job, err := svc.CreateDeckJob(ctx, binding.ID, 42, 7, "expert", json.RawMessage(`{"objective":"score"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		current, err := svc.DeckJob(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.Status == "done" {
+			if !bytes.Contains(current.Result, []byte(`"power":123`)) {
+				t.Fatalf("unexpected result: %s", current.Result)
+			}
+			return
+		}
+		if current.Status == "failed" {
+			t.Fatalf("job failed: %s", current.Error)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("deck job did not finish")
+}
+
+func TestUpstreamErrorIsNotValidation(t *testing.T) {
+	fake := &fakeProvider{err: &upstream.Error{Status: 503, Code: "unavailable", Message: "maintenance"}}
+	svc, _ := newTestService(t, fake)
+	_, err := svc.Profile(context.Background(), "tw", "21111111111")
+	var validation *ValidationError
+	if err == nil || errors.As(err, &validation) {
+		t.Fatalf("expected upstream error, got %v", err)
+	}
+}

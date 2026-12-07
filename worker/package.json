@@ -1,0 +1,15 @@
+{
+  "name": "ournotes-haneoka-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Haneoka deck-recommendation worker for ournotes-cloud",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test \"test/*.test.mjs\"",
+    "smoke": "node scripts/smoke.mjs"
+  }
+}

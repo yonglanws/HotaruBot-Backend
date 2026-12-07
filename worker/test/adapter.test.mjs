@@ -1,0 +1,479 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  AdapterError,
+  buildAccount,
+  buildCardMeta,
+  buildEngineRequest,
+  compactResult,
+  serverLine,
+} from "../src/adapter.mjs";
+import { buildCatalog } from "../src/catalog.mjs";
+
+const DATASET_ID = "a".repeat(64);
+
+function dataset() {
+  const data = {
+    format: "nnnotes.deck-data/1",
+    provenance: { region: "tw" },
+    master: {
+      MasterVip: { columns: ["_id", "_vipRank"], rows: [[1, 1], [2, 2]] },
+      MasterEvent: {
+        columns: ["_id", "_eventItemId", "_startAt", "_endAt"],
+        rows: [[1, 43, "2026/09/30 18:00:00", "2026/10/08 20:59:59"]],
+      },
+      MasterLiveMusic: {
+        columns: [
+          "_id",
+          "_easyID",
+          "_normalID",
+          "_hardID",
+          "_expertID",
+          "_gekisouMission1",
+          "_gekisouMission2",
+          "_gekisouMission3",
+        ],
+        rows: [[100001, 10000100, 10000101, 10000102, 10000103, 1, 1, 1]],
+      },
+      MasterChallengeMusic: {
+        columns: ["_id", "_eventId", "_liveMusicId"],
+        rows: [[1, 1, 100001]],
+      },
+    },
+    charts: [
+      { scoreId: 10000100 },
+      { scoreId: 10000101 },
+      { scoreId: 10000102 },
+      { scoreId: 10000103 },
+    ],
+  };
+  return { datasetId: DATASET_ID, line: "intl", region: "tw", data, bytes: Buffer.from("{}") };
+}
+
+function player() {
+  return {
+    _memberCards: [{ _masterId: 1 }],
+    _supportCards: [{ _masterId: 1 }],
+    _characters: [{ _masterId: 1 }],
+    _memory: {},
+  };
+}
+
+test("serverLine maps regions to dataset lines", () => {
+  assert.equal(serverLine("jp"), "jp");
+  assert.equal(serverLine("tw"), "intl");
+  assert.equal(serverLine("en"), "intl");
+  assert.equal(serverLine("kr"), "intl");
+  assert.equal(serverLine("INTL"), "intl");
+  assert.throws(() => serverLine("xx"), AdapterError);
+});
+
+test("buildCatalog lists events, difficulties and luck", () => {
+  const catalog = buildCatalog(dataset().data);
+  assert.deepEqual(catalog.events.map((event) => event.id), [1]);
+  assert.equal(catalog.eventById.get(1).itemId, 43);
+  assert.deepEqual(catalog.musicById.get(100001).difficulties, [
+    "easy",
+    "normal",
+    "hard",
+    "expert",
+  ]);
+  assert.equal(catalog.musicById.get(100001).hasLuck, false);
+  assert.deepEqual(catalog.challengeMusics, [
+    { id: 1, eventId: 1, musicId: 100001, musicType: null, missions: [0, 0, 0] },
+  ]);
+});
+
+test("buildAccount wraps the player and marks coverage complete", () => {
+  const account = buildAccount({ player: player() }, dataset());
+  assert.equal(account.format, "ournotes.account/1");
+  assert.equal(account.datasetId, DATASET_ID);
+  assert.equal(account.server, "intl");
+  assert.equal(account.declared._vip._rank, 1);
+  assert.equal(account.coverage["_player._memberCards"], "complete");
+  assert.equal(account.coverage["_player._memory._musicGroups"], "complete");
+});
+
+test("buildAccount unwraps a _player wrapper and honours vipRank", () => {
+  const account = buildAccount({ player: { _player: player() }, goal: { vipRank: 2 } }, dataset());
+  assert.equal(account.account._player._memberCards.length, 1);
+  assert.equal(account.declared._vip._rank, 2);
+  assert.throws(() => buildAccount({ player: { _player: {} } }, dataset()), AdapterError);
+  assert.throws(
+    () => buildAccount({ player: player(), goal: { vipRank: 9 } }, dataset()),
+    AdapterError
+  );
+});
+
+test("eventPoints builds a played reward request with a raw tick token", () => {
+  const built = buildEngineRequest(
+    { eventId: 1, songId: 100001, difficulty: "ex", goal: { kind: "eventPoints", consumption: 3 } },
+    dataset(),
+    buildCatalog(dataset().data),
+    1_700_000_000_000
+  );
+  assert.equal(built.request.goal.kind, "freeLive");
+  assert.equal(built.request.goal.musicId, 100001);
+  assert.equal(built.request.goal.difficulty, "expert");
+  assert.deepEqual(built.request.metric, { kind: "eventPoints", eventId: 1, consumption: 3 });
+  assert.deepEqual(built.request.eventIds, [1]);
+  assert.equal(built.request.manualEvent, true);
+  assert.equal(built.request.eventContext.resultClock.kind, "played");
+  assert.equal(built.request.eventContext.resultClock.liveStartJstTicks, null);
+  assert.match(built.requestText, /"serverNowJstTicks":\d{18}/);
+  assert.doesNotMatch(built.requestText, /"serverNowJstTicks":"/);
+  assert.equal(built.request.k, 5);
+  assert.equal(built.request.limits.timeLimitMs, 20_000);
+
+  const defaulted = buildEngineRequest(
+    { eventId: 1, songId: 100001, difficulty: "", goal: { kind: "eventPoints" } },
+    dataset(),
+    buildCatalog(dataset().data)
+  );
+  assert.equal(defaulted.request.goal.difficulty, "expert");
+});
+
+test("eventPointsSkip uses the skip clock", () => {
+  const built = buildEngineRequest(
+    { eventId: 1, songId: 100001, goal: { kind: "eventPointsSkip" } },
+    dataset(),
+    buildCatalog(dataset().data)
+  );
+  assert.equal(built.request.goal.kind, "skip");
+  assert.equal(built.request.eventContext.resultClock.kind, "skip");
+  assert.equal("liveStartJstTicks" in built.request.eventContext.resultClock, false);
+});
+
+test("eventItems resolves the event item id", () => {
+  const built = buildEngineRequest(
+    { eventId: 1, songId: 100001, goal: { kind: "eventItems" } },
+    dataset(),
+    buildCatalog(dataset().data)
+  );
+  assert.deepEqual(built.request.metric, {
+    kind: "eventItems",
+    eventId: 1,
+    resourceType: 1,
+    resourceId: 43,
+    consumption: 0,
+  });
+});
+
+test("score and power requests omit event context", () => {
+  const catalog = buildCatalog(dataset().data);
+  const score = buildEngineRequest(
+    { songId: 100001, goal: { kind: "score" } },
+    dataset(),
+    catalog
+  );
+  assert.deepEqual(score.request.metric, { kind: "score" });
+  assert.equal("eventContext" in score.request, false);
+  assert.equal("eventIds" in score.request, false);
+
+  const power = buildEngineRequest({ goal: { kind: "power" } }, dataset(), catalog);
+  assert.deepEqual(power.request.goal, { kind: "power" });
+  assert.equal("metric" in power.request, false);
+});
+
+test("cross-song requests carry musicIds", () => {
+  const base = dataset();
+  base.data.master.MasterLiveMusic.rows.push([100002, 10000200, 10000201, 10000202, 10000203, 1, 1, 1]);
+  base.data.charts.push(
+    { scoreId: 10000200 },
+    { scoreId: 10000201 },
+    { scoreId: 10000202 },
+    { scoreId: 10000203 }
+  );
+  const built = buildEngineRequest(
+    { goal: { kind: "score", musicIds: [100001, 100002] } },
+    base,
+    buildCatalog(base.data)
+  );
+  assert.deepEqual(built.request.goal.musicIds, [100001, 100002]);
+  assert.equal("musicId" in built.request.goal, false);
+});
+
+test("invalid inputs are rejected", () => {
+  const catalog = buildCatalog(dataset().data);
+  const cases = [
+    [{ eventId: 99, songId: 100001, goal: { kind: "eventPoints" } }, "unknown_event"],
+    [{ eventId: 1, songId: 999999, goal: { kind: "eventPoints" } }, "unknown_song"],
+    [{ eventId: 1, songId: 100001, goal: { kind: "eventPoints", consumption: 11 } }, "invalid_request"],
+    [{ eventId: 1, songId: 100001, goal: { kind: "eventPoints", aggregation: "max" } }, "invalid_request"],
+    [{ eventId: 1, songId: 100001, goal: { kind: "eventPoints", musicIds: [100001] } }, "invalid_request"],
+    [{ songId: 100001, goal: { kind: "eventPoints" } }, "invalid_request"],
+    [{ eventId: 1, goal: { kind: "eventPoints" } }, "invalid_request"],
+    [{ songId: 100001, difficulty: "lunatic", goal: { kind: "score" } }, "invalid_request"],
+    [{ songId: 100001, goal: { kind: "nope" } }, "invalid_request"],
+  ];
+  for (const [request, code] of cases) {
+    assert.throws(
+      () => buildEngineRequest(request, dataset(), catalog),
+      (error) => error instanceof AdapterError && error.code === code,
+      JSON.stringify(request)
+    );
+  }
+});
+
+test("compactResult keeps the bot-facing fields", () => {  const compact = compactResult(
+    {
+      status: "ok",
+      engine: { commit: "c", patchSha256: "p", source: "s" },
+      errors: [],
+      missing: [],
+      result: {
+        phase: "done",
+        exitReason: "complete",
+        elapsedMs: 12,
+        optimality: { proven: true, lowerBound: 31, upperBound: 31 },
+        account: { cards: { coversAllOwnedCards: true } },
+        teams: [
+          {
+            rank: 1,
+            rankCertified: true,
+            power: 57447,
+            value: { score: 234665, payoff: { score: 31, exact: { numerator: "3720", denominator: "120" } } },
+            bonusPercent: 110,
+            leader: { member: 12, snap: 70 },
+            others: [{ member: 15, snap: 51 }, { member: 11, snap: 61 }],
+            layout: { members: [15, 11, 12], snaps: [51, 61, 70] },
+            song: { musicId: 100001, difficulty: "expert" },
+          },
+        ],
+        goal: { kind: "event" },
+        metric: { kind: "eventPoints" },
+        aggregation: "expected",
+      },
+    },
+    { line: "intl", region: "tw", datasetId: DATASET_ID, commit: "c", patchSha256: "p" }
+  );
+  assert.equal(compact.status, "ok");
+  assert.equal(compact.attribution, "Team-building algorithm from Haneoka — https://haneoka.org");
+  assert.equal(compact.result.proven, true);
+  assert.deepEqual(compact.result.teams[0].members, [12, 15, 11]);
+  assert.deepEqual(compact.result.teams[0].snaps, [70, 51, 61]);
+  assert.equal(compact.result.teams[0].payoff, 31);
+  assert.deepEqual(compact.result.teams[0].payoffExact, { numerator: "3720", denominator: "120" });
+  assert.equal(compact.result.teams[0].bonusPercent, 110);
+});
+
+test("battleLive carries rank, room and event context", () => {
+  const built = buildEngineRequest(
+    {
+      eventId: 1,
+      songId: 100001,
+      goal: { kind: "battle", metric: "eventPoints", consumption: 3, rank: 2 },
+    },
+    dataset(),
+    buildCatalog(dataset().data)
+  );
+  assert.equal(built.request.goal.kind, "battleLive");
+  assert.equal(built.request.goal.rank, 2);
+  assert.deepEqual(built.request.room, { mode: "battle", players: 5, othersAverageScore: null });
+  assert.deepEqual(built.request.metric, { kind: "eventPoints", eventId: 1, consumption: 3 });
+  assert.equal(built.request.eventContext.resultClock.kind, "played");
+});
+
+test("missionLive omits ranks so the engine uses first place", () => {
+  const built = buildEngineRequest(
+    { songId: 100001, goal: { kind: "mission" } },
+    dataset(),
+    buildCatalog(dataset().data)
+  );
+  assert.equal(built.request.goal.kind, "missionLive");
+  assert.equal("ranks" in built.request.goal, false);
+  assert.deepEqual(built.request.metric, { kind: "score" });
+  assert.equal("eventContext" in built.request, false);
+});
+
+test("challengeLive resolves the challenge song from the event", () => {
+  const built = buildEngineRequest(
+    { eventId: 1, songId: 100001, goal: { kind: "challenge", consumption: 0 } },
+    dataset(),
+    buildCatalog(dataset().data)
+  );
+  assert.equal(built.request.goal.kind, "challengeLive");
+  assert.equal(built.request.goal.challengeMusicId, 1);
+  assert.equal(built.request.goal.musicId, 100001);
+  assert.deepEqual(built.request.metric, { kind: "score" });
+  assert.equal("eventContext" in built.request, false);
+});
+
+test("challenge event rewards spend CP and require a challenge song", () => {
+  const built = buildEngineRequest(
+    {
+      eventId: 1,
+      songId: 100001,
+      goal: { kind: "challenge", metric: "eventPoints", consumption: 200 },
+    },
+    dataset(),
+    buildCatalog(dataset().data)
+  );
+  assert.equal(built.request.goal.kind, "challengeLive");
+  assert.deepEqual(built.request.metric, {
+    kind: "eventPoints",
+    eventId: 1,
+    consumption: 200,
+  });
+  assert.equal(built.request.eventContext.resultClock.kind, "played");
+  assert.throws(
+    () =>
+      buildEngineRequest(
+        {
+          eventId: 1,
+          songId: 100001,
+          goal: { kind: "challenge", metric: "eventPoints", consumption: 0 },
+        },
+        dataset(),
+        buildCatalog(dataset().data)
+      ),
+    (error) => error instanceof AdapterError && error.code === "invalid_request"
+  );
+});
+
+test("challengePoints uses a normal live and a played clock", () => {
+  const built = buildEngineRequest(
+    { eventId: 1, songId: 100001, goal: { kind: "cp", consumption: 3 } },
+    dataset(),
+    buildCatalog(dataset().data)
+  );
+  assert.equal(built.request.goal.kind, "freeLive");
+  assert.equal("challengeMusicId" in built.request.goal, false);
+  assert.deepEqual(built.request.metric, {
+    kind: "challengePoints",
+    eventId: 1,
+    consumption: 3,
+  });
+  assert.equal(built.request.eventContext.resultClock.kind, "played");
+  assert.throws(
+    () =>
+      buildEngineRequest(
+        { eventId: 1, songId: 100001, goal: { kind: "cp", consumption: 11 } },
+        dataset(),
+        buildCatalog(dataset().data)
+      ),
+    (error) => error instanceof AdapterError && error.code === "invalid_request"
+  );
+  assert.throws(
+    () =>
+      buildEngineRequest(
+        {
+          eventId: 1,
+          songId: 100001,
+          goal: { kind: "challengeLive", metric: "challengePoints" },
+        },
+        dataset(),
+        buildCatalog(dataset().data)
+      ),
+    (error) => error instanceof AdapterError && error.code === "invalid_request"
+  );
+});
+
+test("challengeSkip uses the skip clock", () => {
+  const built = buildEngineRequest(
+    { eventId: 1, songId: 100001, goal: { kind: "challengeSkip", consumption: 400 } },
+    dataset(),
+    buildCatalog(dataset().data)
+  );
+  assert.equal(built.request.goal.kind, "skip");
+  assert.equal(built.request.goal.challengeMusicId, 1);
+  assert.deepEqual(built.request.metric, {
+    kind: "eventPoints",
+    eventId: 1,
+    consumption: 400,
+  });
+  assert.equal(built.request.eventContext.resultClock.kind, "skip");
+  assert.equal("liveStartJstTicks" in built.request.eventContext.resultClock, false);
+});
+
+test("aggregation, accuracy, constraints and time limits pass through", () => {
+  const built = buildEngineRequest(
+    {
+      eventId: 1,
+      songId: 100001,
+      goal: {
+        kind: "eventPoints",
+        aggregation: "maximum",
+        timeLimitMs: 120_000,
+        accuracy: { greatFraction: 0.05, justFraction: 0.95, missEvery: 50 },
+        leader: 12,
+        includeMembers: [15],
+        excludeMembers: [11],
+        includeSnaps: [70],
+        excludeSnaps: [51],
+        bindings: [[12, 70]],
+        noSnaps: false,
+      },
+    },
+    dataset(),
+    buildCatalog(dataset().data)
+  );
+  assert.equal(built.request.aggregation, "maximum");
+  assert.equal(built.request.limits.timeLimitMs, 120_000);
+  assert.deepEqual(built.request.goal.play, {
+    greatFraction: 0.05,
+    justFraction: 0.95,
+    missEvery: 50,
+  });
+  assert.equal(built.request.constraints.leader, 12);
+  assert.deepEqual(built.request.constraints.includeMembers, [15]);
+  assert.deepEqual(built.request.constraints.excludeMembers, [11]);
+  assert.deepEqual(built.request.constraints.includeSnaps, [70]);
+  assert.deepEqual(built.request.constraints.excludeSnaps, [51]);
+  assert.deepEqual(built.request.constraints.bindings, [[12, 70]]);
+  assert.equal("noSnaps" in built.request.constraints, false);
+  assert.throws(
+    () =>
+      buildEngineRequest(
+        { eventId: 1, songId: 100001, goal: { kind: "eventPoints", timeLimitMs: 120_001 } },
+        dataset(),
+        buildCatalog(dataset().data)
+      ),
+    (error) => error instanceof AdapterError && error.code === "invalid_request"
+  );
+});
+
+test("cross-song mean requests set multiSong", () => {
+  const base = dataset();
+  base.data.master.MasterLiveMusic.rows.push([100002, 10000200, 10000201, 10000202, 10000203, 1, 1, 1]);
+  base.data.charts.push(
+    { scoreId: 10000200 },
+    { scoreId: 10000201 },
+    { scoreId: 10000202 },
+    { scoreId: 10000203 }
+  );
+  const built = buildEngineRequest(
+    { goal: { kind: "battle", musicIds: [100001, 100002], multiSong: "mean" } },
+    base,
+    buildCatalog(base.data)
+  );
+  assert.deepEqual(built.request.goal.musicIds, [100001, 100002]);
+  assert.equal(built.request.goal.multiSong, "mean");
+  assert.equal(built.request.goal.kind, "battleLive");
+});
+
+test("buildCardMeta reads levels, ranks and skills from the save", () => {
+  const base = dataset();
+  base.data.master.MasterMemberCard = {
+    columns: ["_id", "_characterID", "_rarity", "_cardType", "_memberCardLevelGroup"],
+    rows: [[1, 1, 2, 5, 1]],
+  };
+  base.data.master.MasterMemberCardLevel = {
+    columns: ["_id", "_group", "_level", "_exp"],
+    rows: [[1, 1, 1, 0], [2, 1, 2, 70], [3, 1, 3, 210]],
+  };
+  const catalog = buildCatalog(base.data);
+  const meta = buildCardMeta(
+    {
+      _memberCards: [{ _masterId: 1, _exp: 80, _rank: 3, _awakeCount: 1, _liveSkillLevel: 4, _performanceSkillLevel: 2 }],
+      _supportCards: [{ _masterId: 1, _rank: 2 }],
+    },
+    catalog
+  );
+  assert.equal(meta.members[1].level, 2);
+  assert.equal(meta.members[1].rank, 3);
+  assert.equal(meta.members[1].awakeCount, 1);
+  assert.equal(meta.members[1].liveSkillLevel, 4);
+  assert.equal(meta.members[1].performanceSkillLevel, 2);
+  assert.equal(meta.supports[1].rank, 2);
+});

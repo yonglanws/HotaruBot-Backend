@@ -1,0 +1,165 @@
+package config
+
+import (
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/joho/godotenv"
+)
+
+// Config is the complete runtime configuration. Every field can be set through
+// the environment variable named in the struct tag; .env is loaded first.
+type Config struct {
+	ListenAddr string
+
+	// APIKey protects every /v1 route. AdminKey protects /v1/admin.
+	APIKey   string
+	AdminKey string
+
+	DataDir string
+	DBPath  string
+
+	// Self-hosted moenotes-api gateway.
+	MoenotesAPIBase string
+	MoenotesAPIKey  string
+
+	// StarMoe Open Platform (bdon.moe). Used for saves and as a query fallback.
+	OpenPlatformBase     string
+	OpenPlatformAppKey   string
+	OpenPlatformClientID string
+	OpenPlatformInvite   string
+
+	// gateway | openplatform | hybrid
+	UpstreamMode           string
+	UpstreamTimeout        time.Duration
+	UpstreamMaxConcurrency int
+
+	CacheTTLProfile      time.Duration
+	CacheTTLEvent        time.Duration
+	CacheTTLGacha        time.Duration
+	CacheTTLAnnouncement time.Duration
+	CacheTTLCard         time.Duration
+
+	// SAVE_ENCRYPTION_KEY is a base64-encoded 32-byte AES-GCM key. When empty a
+	// key is generated under DataDir/save.key on first start.
+	SaveEncryptionKey string
+
+	HaneokaWorkerURL   string
+	HaneokaWorkerToken string
+	DeckMaxConcurrent  int
+	DeckJobTTL         time.Duration
+	DeckJobKeep        int
+
+	LogLevel string
+}
+
+func Load() (Config, error) {
+	_ = godotenv.Load()
+
+	cfg := Config{
+		ListenAddr:             env("LISTEN_ADDR", ":8081"),
+		APIKey:                 env("CLOUD_API_KEY", ""),
+		AdminKey:               env("CLOUD_ADMIN_KEY", ""),
+		DataDir:                env("DATA_DIR", "./data"),
+		DBPath:                 env("DB_PATH", ""),
+		MoenotesAPIBase:        strings.TrimRight(env("MOENOTES_API_BASE", "http://127.0.0.1:8080"), "/"),
+		MoenotesAPIKey:         env("MOENOTES_API_KEY", ""),
+		OpenPlatformBase:       strings.TrimRight(env("OPEN_PLATFORM_BASE", "https://passport.bdon.moe/api/open/v1"), "/"),
+		OpenPlatformAppKey:     env("OPEN_PLATFORM_APP_KEY", ""),
+		OpenPlatformClientID:   env("OPEN_PLATFORM_CLIENT_ID", ""),
+		OpenPlatformInvite:     env("OPEN_PLATFORM_INVITE", "https://bdon.moe/open-platform"),
+		UpstreamMode:           strings.ToLower(env("UPSTREAM_MODE", "hybrid")),
+		UpstreamTimeout:        envDuration("UPSTREAM_TIMEOUT", 12*time.Second),
+		UpstreamMaxConcurrency: envInt("UPSTREAM_MAX_CONCURRENCY", 8),
+		CacheTTLProfile:        envDuration("CACHE_TTL_PROFILE", 10*time.Minute),
+		CacheTTLEvent:          envDuration("CACHE_TTL_EVENT", 30*time.Second),
+		CacheTTLGacha:          envDuration("CACHE_TTL_GACHA", time.Hour),
+		CacheTTLAnnouncement:   envDuration("CACHE_TTL_ANNOUNCEMENT", 10*time.Minute),
+		CacheTTLCard:           envDuration("CACHE_TTL_CARD", 24*time.Hour),
+		SaveEncryptionKey:      env("SAVE_ENCRYPTION_KEY", ""),
+		HaneokaWorkerURL:       strings.TrimRight(env("HANEOKA_WORKER_URL", ""), "/"),
+		HaneokaWorkerToken:     env("HANEOKA_WORKER_TOKEN", ""),
+		DeckMaxConcurrent:      envInt("DECK_MAX_CONCURRENT", 2),
+		DeckJobTTL:             envDuration("DECK_JOB_TTL", 7*24*time.Hour),
+		DeckJobKeep:            envInt("DECK_JOB_KEEP", 20),
+		LogLevel:               strings.ToLower(env("LOG_LEVEL", "info")),
+	}
+
+	if cfg.DBPath == "" {
+		cfg.DBPath = filepath.Join(cfg.DataDir, "ournotes.db")
+	}
+	if cfg.APIKey == "" {
+		cfg.APIKey = "dev-key-change-me"
+		slog.Warn("CLOUD_API_KEY is empty; using the development key", "key", cfg.APIKey)
+	}
+	if cfg.UpstreamMaxConcurrency < 1 {
+		cfg.UpstreamMaxConcurrency = 1
+	}
+	switch cfg.UpstreamMode {
+	case "gateway", "openplatform", "hybrid":
+	default:
+		return cfg, fmt.Errorf("UPSTREAM_MODE must be gateway, openplatform or hybrid (got %q)", cfg.UpstreamMode)
+	}
+	if cfg.UpstreamMode != "openplatform" && cfg.MoenotesAPIKey == "" {
+		return cfg, fmt.Errorf("MOENOTES_API_KEY is required for UPSTREAM_MODE=%s", cfg.UpstreamMode)
+	}
+	if cfg.UpstreamMode != "gateway" && cfg.OpenPlatformAppKey == "" {
+		return cfg, fmt.Errorf("OPEN_PLATFORM_APP_KEY is required for UPSTREAM_MODE=%s", cfg.UpstreamMode)
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return cfg, fmt.Errorf("create DATA_DIR: %w", err)
+	}
+	return cfg, nil
+}
+
+func (c Config) LogLevelValue() slog.Level {
+	switch c.LogLevel {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+func env(key, fallback string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return strings.TrimSpace(v)
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	raw := env(key, "")
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return fallback
+	}
+	return v
+}
+
+func envDuration(key string, fallback time.Duration) time.Duration {
+	raw := env(key, "")
+	if raw == "" {
+		return fallback
+	}
+	if seconds, err := strconv.Atoi(raw); err == nil {
+		return time.Duration(seconds) * time.Second
+	}
+	v, err := time.ParseDuration(raw)
+	if err != nil {
+		return fallback
+	}
+	return v
+}
