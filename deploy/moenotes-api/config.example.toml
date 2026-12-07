@@ -1,0 +1,107 @@
+# moenotes-api configuration template for the self-hosted gateway.
+# Copy to deploy/data/moenotes-api/config.toml, fill it, then:
+#   docker compose exec moenotes-api moenotes-server check-config
+#   docker compose restart moenotes-api
+#
+# Keep this file and /accounts at mode 0600/0700. Never commit real values.
+
+listen = "0.0.0.0:8080"
+api_key = ""                      # 32-4096 ASCII chars; the cloud sends it as Bearer
+response_mode = "public"          # raw is for trusted operators only
+access_log = true
+timeout_seconds = 10
+minimum_interval_ms = 1000        # one request per second per account
+queue_capacity = 32
+cache_ttl_seconds = 15
+cache_capacity = 1024
+
+[session]
+# Default region: hk, tw, hk-tw-mo, en or kr. JP is configured under [regions.jp].
+region = "hk-tw-mo"
+origin = ""                       # exact HTTPS origin of the game API for this region
+allowed_origins = []              # must include the origin above
+platform = "android"
+client_version = ""               # e.g. "1.2.0"; check the current client release
+
+[version_sync]
+enabled = true
+interval_seconds = 60
+follow_client_updates = false     # opt in only after validating the release
+
+[accounts]
+strategy = "single"               # "round_robin" to pool multiple accounts
+directory = "/accounts/international"
+allow_create = true
+sdk_ready = false                 # true only after official SDK consent/checks
+
+[login]
+state_dir = "/var/lib/moenotes"
+
+[login.context]
+device_model = ""
+operating_system = ""
+device_identifier = ""
+global_channel_id = 0
+brand_id = 0
+area_id = 0
+
+[login.sdk_http]
+base_url = ""
+allowed_base_urls = []
+app_key = ""
+country_id = 0
+omit_common = ["adid"]
+
+[login.sdk_http.common]
+game_id = ""
+server_id = ""
+merchant_id = ""
+app_ver = ""
+sdk_ver = ""
+channel_id = ""
+platform = ""
+platform_type = ""
+net = ""
+operators = ""
+model = ""
+pf_ver = ""
+udid = ""
+dp = ""
+lang = ""
+sdk_log_type = ""
+ad_ext = ""
+time_zone = ""
+isRoot = ""
+
+# --- Additional regions -----------------------------------------------------
+# Each regional backend needs its own credentials, state_dir and cache. The
+# cloud can call /v1/{region}/... on the same process.
+#
+# [regions.en]
+# credentials_file = "en/game-session.json"
+# [regions.en.session]
+# region = "en"
+# origin = "https://..."
+# allowed_origins = ["https://..."]
+# platform = "android"
+# client_version = "1.2.0"
+#
+# [regions.kr]
+# credentials_file = "kr/game-session.json"
+# [regions.kr.session]
+# region = "kr"
+# origin = "https://..."
+# allowed_origins = ["https://..."]
+# platform = "android"
+# client_version = "1.2.0"
+#
+# [regions.jp]
+# # JP uses credential import only; no [regions.jp.login] or recovery.
+# [regions.jp.accounts]
+# directory = "/accounts/jp"
+# [regions.jp.session]
+# region = "jp"
+# origin = "https://api.bang-dream-on.jp"
+# allowed_origins = ["https://api.bang-dream-on.jp"]
+# platform = "android"
+# client_version = "1.0.3"

@@ -1,0 +1,190 @@
+package model
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// FlexibleInt64 accepts both JSON numbers and decimal strings. The game gateway
+// serialises int64 as strings; tests and other callers may send numbers.
+type FlexibleInt64 int64
+
+func (f *FlexibleInt64) UnmarshalJSON(raw []byte) error {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		*f = 0
+		return nil
+	}
+	if raw[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return err
+		}
+		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid int64 string %q: %w", s, err)
+		}
+		*f = FlexibleInt64(v)
+		return nil
+	}
+	var v int64
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return err
+	}
+	*f = FlexibleInt64(v)
+	return nil
+}
+
+func (f FlexibleInt64) MarshalJSON() ([]byte, error) {
+	return []byte(strconv.FormatInt(int64(f), 10)), nil
+}
+
+type ProfileCard struct {
+	Slot          int      `json:"slot,omitempty"`
+	Name          string   `json:"name,omitempty"`
+	ThumbnailURLs []string `json:"thumbnailUrls,omitempty"`
+	Pages         int      `json:"pages"`
+}
+
+type FavoriteMemberCard struct {
+	CardID                int64 `json:"cardId,omitempty"`
+	Exp                   int64 `json:"exp,omitempty"`
+	AwakeCount            int   `json:"awakeCount,omitempty"`
+	CardRank              int   `json:"cardRank,omitempty"`
+	LiveSkillLevel        int   `json:"liveSkillLevel,omitempty"`
+	PerformanceSkillLevel int   `json:"performanceSkillLevel,omitempty"`
+}
+
+// Profile is the normalised public profile returned by /v1/profile.
+type Profile struct {
+	Region             string             `json:"region"`
+	ProfileID          string             `json:"profileId"`
+	PlayerID           string             `json:"playerId"`
+	Name               string             `json:"name"`
+	RankExp            int64              `json:"rankExp"`
+	LastUpdatedAt      int64              `json:"lastUpdatedAt"`
+	ProfileCard        ProfileCard        `json:"profileCard"`
+	FavoriteMemberCard FavoriteMemberCard `json:"favoriteMemberCard"`
+}
+
+// Binding maps one chat-platform user to one game profile in one region.
+type Binding struct {
+	ID             int64     `json:"id"`
+	Platform       string    `json:"platform"`
+	PlatformUserID string    `json:"platformUserId"`
+	Region         string    `json:"region"`
+	ProfileID      string    `json:"profileId"`
+	PlayerID       string    `json:"playerId,omitempty"`
+	DisplayName    string    `json:"displayName,omitempty"`
+	CreatedAt      time.Time `json:"createdAt"`
+}
+
+// InventorySummary is the small, cacheable view of a save. The raw player JSON
+// is encrypted separately and never returned by the API.
+type InventorySummary struct {
+	Region           string         `json:"region"`
+	ProfileID        string         `json:"profileId"`
+	Name             string         `json:"name,omitempty"`
+	SaveServer       string         `json:"saveServer"`
+	AccountID        string         `json:"accountId"`
+	SHA256           string         `json:"sha256"`
+	ImportedAt       time.Time      `json:"importedAt"`
+	Counts           map[string]int `json:"counts"`
+	MemberCardCount  int            `json:"memberCardCount"`
+	SupportCardCount int            `json:"supportCardCount"`
+	MemberCardIDs    []int64        `json:"memberCardIds,omitempty"`
+	SupportCardIDs   []int64        `json:"supportCardIds,omitempty"`
+	TopLevelKeys     []string       `json:"topLevelKeys"`
+}
+
+type DeckJob struct {
+	ID         string          `json:"id"`
+	BindingID  int64           `json:"bindingId"`
+	Region     string          `json:"region"`
+	EventID    int64           `json:"eventId"`
+	SongID     int64           `json:"songId,omitempty"`
+	Difficulty string          `json:"difficulty,omitempty"`
+	Goal       json.RawMessage `json:"goal,omitempty"`
+	Status     string          `json:"status"`
+	Result     json.RawMessage `json:"result,omitempty"`
+	Error      string          `json:"error,omitempty"`
+	CreatedAt  time.Time       `json:"createdAt"`
+	UpdatedAt  time.Time       `json:"updatedAt"`
+}
+
+var validRegions = map[string]struct{}{
+	"tw": {}, "jp": {}, "en": {}, "kr": {},
+}
+
+func ValidRegion(region string) bool {
+	_, ok := validRegions[strings.ToLower(strings.TrimSpace(region))]
+	return ok
+}
+
+// NormalizeRegion lowercases and validates a region.
+func NormalizeRegion(region string) (string, bool) {
+	r := strings.ToLower(strings.TrimSpace(region))
+	return r, ValidRegion(r)
+}
+
+// ValidateProfileID checks only the digit shape. Whether the player exists or
+// is public is decided by the upstream 404.
+func ValidateProfileID(region, value string) bool {
+	id := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(value), "#"))
+	if id == "" || strings.HasPrefix(id, "0") {
+		return false
+	}
+	for _, r := range id {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	switch region {
+	case "tw":
+		return len(id) == 11 && id[0] == '2'
+	case "en":
+		return len(id) == 11 && id[0] == '3'
+	case "kr":
+		return len(id) == 11 && id[0] == '4'
+	case "jp":
+		if len(id) > 19 {
+			return false
+		}
+		if len(id) == 19 && id > "9223372036854775807" {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// InferRegion returns the region of a bare 11-digit international profile id.
+func InferRegion(value string) (string, bool) {
+	id := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(value), "#"))
+	if len(id) != 11 {
+		return "", false
+	}
+	switch id[0] {
+	case '2':
+		return "tw", true
+	case '3':
+		return "en", true
+	case '4':
+		return "kr", true
+	default:
+		return "", false
+	}
+}
+
+// SaveServer maps a public region to the Open Platform save namespace.
+func SaveServer(region string) string {
+	if region == "jp" {
+		return "jp"
+	}
+	return "intl"
+}

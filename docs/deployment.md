@@ -1,0 +1,212 @@
+# 部署
+
+## 0. 前置条件
+
+- Docker / Docker Compose（或本机 Go 1.27）
+- 一个专用的 Our Notes 游戏账号（不要用主号）
+- StarMoe Passport 账号，可在 <https://bdon.moe/open-platform> 创建应用
+- AstrBot 4.10.4+
+- 手机上的官方 StarMoe Box（用于上传存档）
+
+## 1. 自建 moenotes-api
+
+```bash
+cd deploy
+mkdir -p data/moenotes-api data/cloud accounts/international
+cp moenotes-api/config.example.toml data/moenotes-api/config.toml
+```
+
+编辑 `data/moenotes-api/config.toml`：
+
+- `api_key`：至少 32 位随机 ASCII
+- `[session] region`：`hk-tw-mo` / `en` / `kr`（日服走 `[regions.jp]`）
+- `[session] origin` / `allowed_origins`：游戏 API 的精确 HTTPS origin
+- `client_version`：当前客户端版本
+- `[login.context]` / `[login.sdk_http]`：设备与 SDK 参数
+- `[accounts] sdk_ready`：完成官方 SDK 同意/检查后设 `true`
+
+放账号：
+
+```bash
+cat > accounts/international/worker.json <<'JSON'
+{"user":"sdk-email@example.invalid","password":"OPERATOR_PASSWORD"}
+JSON
+chmod 600 accounts/international/worker.json
+```
+
+启动并校验：
+
+```bash
+docker compose up -d moenotes-api
+docker compose exec moenotes-api moenotes-server check-config
+docker compose restart moenotes-api
+curl -s http://127.0.0.1:8080/healthz
+```
+
+第一次受保护查询才会触发登录；`/healthz` 不代表游戏会话可用。
+
+## 2. 创建 StarMoe 开放平台应用
+
+1. 打开 <https://bdon.moe/open-platform>，登录。
+2. 创建应用，勾选：
+   - `moenotes:profiles`
+   - `moenotes:profile-images`
+   - `moenotes:rankings`
+   - `moenotes:decks`
+   - `moenotes:gacha`
+   - `moenotes:announcements`
+   - `saves:read`
+3. 记下 Client ID 和 `sm_live_...` Secret（只显示一次）。
+4. 配额默认 30/min、1000/day；线上当前可能更高，以 `/api/open/catalog` 为准。
+
+## 3. 配置并启动 cloud
+
+```bash
+cd deploy
+cp .env.example .env
+```
+
+填：
+
+- `CLOUD_API_KEY` / `CLOUD_ADMIN_KEY`：随机长字符串
+- `MOENOTES_API_KEY`：与 `config.toml` 的 `api_key` 一致
+- `OPEN_PLATFORM_APP_KEY`：`sm_live_...`
+- `OPEN_PLATFORM_CLIENT_ID`：开放平台 Client ID
+- `UPSTREAM_MODE=hybrid`（推荐）
+- `HANEOKA_WORKER_URL=http://haneoka-worker:8082`（compose 内）
+- `HANEOKA_WORKER_TOKEN`：随机长字符串，与 worker 的 `WORKER_TOKEN` 一致
+- `HANEOKA_WORKER_CONCURRENCY=2`：worker 组卡线程数
+- `DECK_MAX_CONCURRENT=2`：cloud 同时发往 worker 的组卡任务数；建议不大于
+  `HANEOKA_WORKER_CONCURRENCY`，突发任务在 cloud 排队而不是被 worker 429
+- `DECK_JOB_TTL=168h` / `DECK_JOB_KEEP=20`：旧组卡任务保留时间与每绑定保留条数
+
+启动：
+
+```bash
+mkdir -p data/cloud data/haneoka
+sudo chown -R 65532:65532 data/cloud   # cloud 容器用户
+sudo chown -R 1000:1000 data/haneoka   # worker 的 node 用户
+docker compose up -d --build
+curl -s http://127.0.0.1:8081/healthz
+curl -s http://127.0.0.1:8081/v1/status -H "Authorization: Bearer $CLOUD_API_KEY"
+curl -s http://127.0.0.1:8082/healthz
+```
+
+首次启动 worker 会下载并校验约 30 MB 的引擎与数据集（intl + jp），之后从
+`deploy/data/haneoka` 复用。`/healthz` 返回 200 表示至少一个线程已加载完成。
+
+本机开发：
+
+```bash
+export GOTOOLCHAIN=local
+export LISTEN_ADDR=127.0.0.1:8081
+export DATA_DIR=./data/cloud
+export MOENOTES_API_BASE=http://127.0.0.1:8080
+export MOENOTES_API_KEY=...
+export OPEN_PLATFORM_APP_KEY=sm_live_...
+export OPEN_PLATFORM_CLIENT_ID=...
+export HANEOKA_WORKER_URL=http://127.0.0.1:8082
+export HANEOKA_WORKER_TOKEN=dev-token
+./.toolchain/go/bin/go.exe run ./cmd/ournotes-cloud
+```
+
+本机跑组卡 worker（Node 22+，无 npm 依赖）：
+
+```bash
+cd worker
+WORKER_TOKEN=dev-token DATA_DIR=./data node src/server.mjs
+# 另一个终端启动 cloud 时设置：
+#   HANEOKA_WORKER_URL=http://127.0.0.1:8082
+#   HANEOKA_WORKER_TOKEN=dev-token
+```
+
+## 4. 安装 AstrBot 插件
+
+把 `plugin/` 复制到：
+
+```text
+AstrBot/data/plugins/astrbot_plugin_ournotes_query/
+```
+
+在 WebUI 插件配置填：
+
+- `cloud_base`：`http://127.0.0.1:8081`（跨机填内网 IP）
+- `cloud_api_key`：`CLOUD_API_KEY`
+- `region`：默认区服
+- `moenotes_client_id`：开放平台 Client ID
+
+重载插件，日志出现 `ournotes-query 插件就绪`。
+
+## 5. 验证
+
+```text
+/查档 21119987976
+/查榜 42 1,10,100
+/名片 21119987976
+/公告
+/绑定 21119987976
+/绑定存档
+（在 bdon.moe 上传并授权）
+/导入存档
+/组卡活动
+/组卡歌曲 迷星
+/组卡 4 100001 ex 加成3 pt
+/组卡结果 <任务ID>
+/查卡组 42 <playerId>
+```
+
+## 6. 常见问题
+
+**`/healthz` 200，但查询 503**
+网关进程活着，但游戏会话未就绪。看：
+
+```bash
+curl -s http://127.0.0.1:8080/v1/status \
+  -H "Authorization: Bearer $MOENOTES_API_KEY"
+```
+
+检查账号、SDK 同意、版本、设备冲突。
+
+**401**
+cloud 的 Bearer 错；不是游戏账号错。检查插件 `cloud_api_key` 和 `CLOUD_API_KEY`。
+
+**存档 404**
+用户没有上传/授权，或授权已撤销。重新走 `/绑定存档`。
+
+**组卡 `unavailable`**
+`HANEOKA_WORKER_URL` 为空。启动 `haneoka-worker` 并在 `.env` 填 URL 与 token。
+
+**组卡任务 `failed`，错误是 `haneoka-...`**
+Haneoka 拒绝了请求：活动/歌曲不在当前数据集、难度不存在、加成超出 0–10，
+或存档缺少字段。先 `/组卡活动`、`/组卡歌曲 <关键词>` 确认 ID 与难度。
+
+**worker `/healthz` 一直 503**
+首次启动要下载约 30 MB 数据；看日志：
+
+```bash
+docker compose logs -f haneoka-worker
+```
+
+`integrity` 表示某个文件哈希与清单不符（CDN 缓存/代理篡改），删掉
+`deploy/data/haneoka` 后重启；`network` 表示出站 HTTPS 失败。
+
+**组卡很慢/内存高**
+每个线程独立持有 WASM + 数据集（约 200–300 MB）。按机器内存调
+`HANEOKA_WORKER_CONCURRENCY`；单线程串行搜索时，排队任务会等待。
+
+**上传存档需要公网吗**
+不需要。官方 Box 上传到 bdon.moe；cloud 只做出站 HTTPS。只有你自建
+`starmoe-api` + 自编译 Box 时，手机才需要能访问你的 `apiBase`。
+
+## 7. 备份
+
+- `deploy/data/cloud/ournotes.db`（SQLite）
+- `deploy/data/cloud/save.key`（丢失则无法解密已存存档）
+- `deploy/data/moenotes-api/`（配置与会话状态）
+- `deploy/accounts/`（游戏账号，单独加密备份）
+
+## 8. 升级
+
+- `moenotes-api` 固定镜像 digest；升级前读 release notes 与 `docs/api-stability.md`。
+- cloud 是单二进制，直接替换镜像；SQLite schema 只做追加。
+- Haneoka 引擎/数据版本与 worker 一起升级。

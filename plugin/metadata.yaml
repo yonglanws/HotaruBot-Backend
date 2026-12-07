@@ -1,0 +1,12 @@
+name: astrbot_plugin_ournotes_query
+display_name: Our Notes 查询（Haruki 式）
+desc: 查玩家资料、活动榜线、名片、公告、绑定存档与组卡；所有游戏数据、缓存、绑定和存档解析都由 ournotes-cloud 提供，插件只做指令与展示。
+short_desc: Our Notes 玩家资料 / 榜线 / 组卡
+version: v0.1.0
+author: 慵懒午睡
+astrbot_version: ">=4.10.4"
+tags:
+  - ournotes
+  - profile
+  - ranking
+  - deck

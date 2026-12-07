@@ -1,0 +1,242 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"hotarubot/ournotes-cloud/internal/cache"
+	"hotarubot/ournotes-cloud/internal/model"
+	"hotarubot/ournotes-cloud/internal/upstream"
+)
+
+// ValidationError is a caller mistake (HTTP 400), not an upstream failure.
+type ValidationError struct {
+	Field   string
+	Message string
+}
+
+func (e *ValidationError) Error() string {
+	if e.Field == "" {
+		return e.Message
+	}
+	return e.Field + ": " + e.Message
+}
+
+func normalizeProfile(region, profileID string) (string, string, error) {
+	r, ok := model.NormalizeRegion(region)
+	if !ok {
+		return "", "", &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+	}
+	id := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(profileID), "#"))
+	if !model.ValidateProfileID(r, id) {
+		return "", "", &ValidationError{Field: "profileId", Message: "is not a valid " + r + " profile id"}
+	}
+	return r, id, nil
+}
+
+func (s *Service) Profile(ctx context.Context, region, profileID string) (model.Profile, error) {
+	r, id, err := normalizeProfile(region, profileID)
+	if err != nil {
+		return model.Profile{}, err
+	}
+	key := cache.Key("profile", r, id)
+	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLProfile, func(ctx context.Context) ([]byte, error) {
+		return s.upstream.Profile(ctx, r, id)
+	})
+	if err != nil {
+		return model.Profile{}, err
+	}
+	return parseProfile(payload, r, id)
+}
+
+func (s *Service) ProfileCard(ctx context.Context, region, profileID string, page int) ([]byte, error) {
+	r, id, err := normalizeProfile(region, profileID)
+	if err != nil {
+		return nil, err
+	}
+	if page < 1 || page > 50 {
+		return nil, &ValidationError{Field: "page", Message: "must be between 1 and 50"}
+	}
+	key := cache.Key("card", r, id, fmt.Sprintf("%d", page))
+	payload, _, err := s.cache.FetchBytes(ctx, key, s.cfg.CacheTTLCard, "image/png", func(ctx context.Context) ([]byte, error) {
+		return s.upstream.ProfileCard(ctx, r, id, page)
+	})
+	return payload, err
+}
+
+func (s *Service) EventRanking(ctx context.Context, region string, eventID int64, ranks []int) (json.RawMessage, error) {
+	r, ok := model.NormalizeRegion(region)
+	if !ok {
+		return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+	}
+	if eventID <= 0 {
+		return nil, &ValidationError{Field: "eventId", Message: "must be positive"}
+	}
+	if len(ranks) == 0 {
+		ranks = []int{1, 10, 100}
+	}
+	if len(ranks) > 100 {
+		return nil, &ValidationError{Field: "ranks", Message: "at most 100 values"}
+	}
+	for _, rank := range ranks {
+		if rank <= 0 {
+			return nil, &ValidationError{Field: "ranks", Message: "every value must be positive"}
+		}
+	}
+	key := cache.Key("event", r, fmt.Sprintf("%d", eventID), joinInts(ranks))
+	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLEvent, func(ctx context.Context) ([]byte, error) {
+		return s.upstream.EventRanking(ctx, r, eventID, ranks)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(payload), nil
+}
+
+func (s *Service) EventDeck(ctx context.Context, region string, eventID int64, playerID string) (json.RawMessage, error) {
+	r, ok := model.NormalizeRegion(region)
+	if !ok {
+		return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+	}
+	if eventID <= 0 {
+		return nil, &ValidationError{Field: "eventId", Message: "must be positive"}
+	}
+	playerID = strings.TrimSpace(playerID)
+	if playerID == "" {
+		return nil, &ValidationError{Field: "playerId", Message: "is required"}
+	}
+	key := cache.Key("deck", r, fmt.Sprintf("%d", eventID), playerID)
+	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLProfile, func(ctx context.Context) ([]byte, error) {
+		return s.upstream.EventDeck(ctx, r, eventID, playerID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(payload), nil
+}
+
+func (s *Service) GachaRates(ctx context.Context, region string, gachaID int64) (json.RawMessage, error) {
+	r, ok := model.NormalizeRegion(region)
+	if !ok {
+		return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+	}
+	if gachaID <= 0 {
+		return nil, &ValidationError{Field: "gachaId", Message: "must be positive"}
+	}
+	key := cache.Key("gacha", r, fmt.Sprintf("%d", gachaID))
+	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLGacha, func(ctx context.Context) ([]byte, error) {
+		return s.upstream.GachaRates(ctx, r, gachaID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(payload), nil
+}
+
+func (s *Service) Announcements(ctx context.Context, region, tab string) (json.RawMessage, error) {
+	r, ok := model.NormalizeRegion(region)
+	if !ok {
+		return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+	}
+	tab = strings.ToUpper(strings.TrimSpace(tab))
+	if tab == "" {
+		tab = "ALL"
+	}
+	switch tab {
+	case "ALL", "OPENING_EVENTS", "BUG":
+	default:
+		return nil, &ValidationError{Field: "tab", Message: "must be ALL, OPENING_EVENTS or BUG"}
+	}
+	key := cache.Key("announcements", r, tab)
+	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLAnnouncement, func(ctx context.Context) ([]byte, error) {
+		return s.upstream.Announcements(ctx, r, tab)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(payload), nil
+}
+
+func parseProfile(payload []byte, region, profileID string) (model.Profile, error) {
+	var envelope struct {
+		PlayerProfile json.RawMessage `json:"playerProfile"`
+	}
+	if err := json.Unmarshal(payload, &envelope); err != nil {
+		return model.Profile{}, &upstream.Error{Status: 502, Code: "protocol", Message: "profile response is not JSON", Upstream: "upstream"}
+	}
+	raw := payload
+	if len(envelope.PlayerProfile) > 0 {
+		raw = envelope.PlayerProfile
+	}
+	var body struct {
+		ID            string              `json:"id"`
+		ProfileID     string              `json:"profileId"`
+		Name          string              `json:"name"`
+		RankExp       model.FlexibleInt64 `json:"rankExp"`
+		LastUpdatedAt model.FlexibleInt64 `json:"lastUpdatedAt"`
+		ProfileCard   struct {
+			Slot         int      `json:"slot"`
+			Name         string   `json:"name"`
+			ThumbnailURL []string `json:"thumbnailUrl"`
+		} `json:"profileCard"`
+		FavoriteMemberCard struct {
+			CardID                model.FlexibleInt64 `json:"cardId"`
+			Exp                   model.FlexibleInt64 `json:"exp"`
+			AwakeCount            int                 `json:"awakeCount"`
+			CardRank              int                 `json:"cardRank"`
+			LiveSkillLevel        int                 `json:"liveSkillLevel"`
+			PerformanceSkillLevel int                 `json:"performanceSkillLevel"`
+		} `json:"favoriteMemberCard"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return model.Profile{}, &upstream.Error{Status: 502, Code: "protocol", Message: "cannot decode playerProfile", Upstream: "upstream"}
+	}
+	if body.ProfileID == "" && body.ID == "" && body.Name == "" {
+		return model.Profile{}, &upstream.Error{Status: 404, Code: "not_found", Message: "profile not found or not public", Upstream: "upstream"}
+	}
+	playerID := body.ID
+	if playerID == "" {
+		playerID = profileID
+	}
+	publicID := body.ProfileID
+	if publicID == "" {
+		publicID = profileID
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
+		name = "玩家 " + publicID
+	}
+	pages := len(body.ProfileCard.ThumbnailURL)
+	return model.Profile{
+		Region:        region,
+		ProfileID:     publicID,
+		PlayerID:      playerID,
+		Name:          name,
+		RankExp:       int64(body.RankExp),
+		LastUpdatedAt: int64(body.LastUpdatedAt),
+		ProfileCard: model.ProfileCard{
+			Slot:          body.ProfileCard.Slot,
+			Name:          strings.TrimSpace(body.ProfileCard.Name),
+			ThumbnailURLs: body.ProfileCard.ThumbnailURL,
+			Pages:         pages,
+		},
+		FavoriteMemberCard: model.FavoriteMemberCard{
+			CardID:                int64(body.FavoriteMemberCard.CardID),
+			Exp:                   int64(body.FavoriteMemberCard.Exp),
+			AwakeCount:            body.FavoriteMemberCard.AwakeCount,
+			CardRank:              body.FavoriteMemberCard.CardRank,
+			LiveSkillLevel:        body.FavoriteMemberCard.LiveSkillLevel,
+			PerformanceSkillLevel: body.FavoriteMemberCard.PerformanceSkillLevel,
+		},
+	}, nil
+}
+
+func joinInts(values []int) string {
+	parts := make([]string, 0, len(values))
+	for _, v := range values {
+		parts = append(parts, fmt.Sprintf("%d", v))
+	}
+	return strings.Join(parts, ",")
+}

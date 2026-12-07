@@ -1,0 +1,11 @@
+.git
+.gitignore
+.venv
+.toolchain
+.pytest_cache
+.ruff_cache
+__pycache__
+data
+_refs
+node_modules
+*.zip

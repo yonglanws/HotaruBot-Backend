@@ -1,0 +1,100 @@
+{
+  "cloud_base": {
+    "description": "ournotes-cloud 地址",
+    "type": "string",
+    "default": "http://127.0.0.1:8081",
+    "obvious_hint": true,
+    "hint": "插件只通过这个地址调用云端；同机填 http://127.0.0.1:8081，跨机填内网 IP。"
+  },
+  "cloud_api_key": {
+    "description": "ournotes-cloud API Key",
+    "type": "string",
+    "default": "",
+    "hint": "对应云端的 CLOUD_API_KEY，作为 Authorization: Bearer 发送；只保存在服务端，不要发到群里。"
+  },
+  "region": {
+    "description": "默认区服",
+    "type": "string",
+    "default": "tw",
+    "options": ["tw", "jp", "en", "kr"],
+    "hint": "查榜、公告、组卡默认使用该区服；查档会根据资料 ID 前缀自动识别。"
+  },
+  "timeout": {
+    "description": "请求超时（秒）",
+    "type": "int",
+    "default": 15,
+    "slider": { "min": 3, "max": 120, "step": 1 },
+    "hint": "单次 ournotes-cloud 请求的超时；存档导入和组卡建议不低于 15 秒。"
+  },
+  "moenotes_client_id": {
+    "description": "MoeNotes Open Platform Client ID",
+    "type": "string",
+    "default": "",
+    "hint": "在 https://bdon.moe/open-platform 创建应用后获得；用于「绑定存档」回复里的授权邀请链接。"
+  },
+  "invite_base": {
+    "description": "存档授权邀请链接前缀",
+    "type": "string",
+    "default": "https://bdon.moe/open-platform",
+    "hint": "一般无需修改；「绑定存档」会拼接 ?invite=<Client ID>。"
+  },
+  "deck_vip_rank": {
+    "description": "组卡使用的 VIP Rank",
+    "type": "int",
+    "default": 1,
+    "slider": { "min": 1, "max": 21, "step": 1 },
+    "hint": "存档不含 VIP Rank；Haneoka 需要它计算加成。默认 1（最低），VIP 等级更高的玩家可自行调高。"
+  },
+  "deck_image": {
+    "description": "组卡结果用图片发送",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后「组卡」会在任务完成后直接发图；渲染失败自动降级为文字。"
+  },
+  "deck_wait_seconds": {
+    "description": "组卡提交后等待结果秒数",
+    "type": "int",
+    "default": 20,
+    "slider": { "min": 0, "max": 120, "step": 5 },
+    "hint": "提交后最多等待这么久，完成就直接发结果图；0 表示不等待，只回任务 ID。"
+  },
+  "asset_base": {
+    "description": "卡面资源站地址",
+    "type": "string",
+    "default": "https://assets.bdon.moe",
+    "hint": "组卡结果图里的成员/Snap 卡面从这里加载；渲染服务需要能访问它。"
+  },
+  "asset_lang": {
+    "description": "卡面资源语言前缀（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "留空按区服自动选择：tw=zh-Hant、jp=jp/ja、en=en、kr=ko；也可填 zh-Hans。"
+  },
+  "t2i_endpoint": {
+    "description": "t2i 渲染服务地址（可选兜底）",
+    "type": "string",
+    "default": "",
+    "hint": "默认使用 AstrBot 自带的 html_render（读取全局 t2i_endpoint）。只有内置渲染失败时才使用这里填写的地址，例如 http://192.168.31.54:8999 或 http://192.168.31.54:8999/text2img；留空表示不回退。"
+  },
+  "render_timeout": {
+    "description": "图片渲染超时（秒）",
+    "type": "int",
+    "default": 60,
+    "slider": { "min": 15, "max": 180, "step": 5 },
+    "hint": "单张组卡图片的渲染超时；t2i 服务首次冷启动可能较慢。"
+  },
+  "render_width": {
+    "description": "组卡图片宽度（像素）",
+    "type": "int",
+    "default": 1200,
+    "slider": { "min": 720, "max": 1440, "step": 40 },
+    "hint": "默认 1200，与 MoeNotes 分享卡一致；高度随队伍数量自动增长。"
+  },
+  "render_scale": {
+    "description": "组卡图片清晰度",
+    "type": "string",
+    "default": "high",
+    "options": ["normal", "high", "ultra"],
+    "hint": "对应 t2i 的 device_scale_factor_level；high 已足够，ultra 更清晰但更慢。"
+  }
+}

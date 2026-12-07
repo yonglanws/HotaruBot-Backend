@@ -1,0 +1,130 @@
+const DIFFICULTIES = ["easy", "normal", "hard", "expert"];
+
+function tableRows(data, name) {
+  const table = data.master?.[name];
+  if (!table || !Array.isArray(table.columns) || !Array.isArray(table.rows)) return [];
+  return table.rows.map((row) =>
+    Object.fromEntries(table.columns.map((column, index) => [column.replace(/^_/, ""), row[index]]))
+  );
+}
+
+function levelTable(data, name) {
+  const byGroup = new Map();
+  for (const row of tableRows(data, name)) {
+    if (!Number.isInteger(row.group) || !Number.isInteger(row.level) || !Number.isFinite(row.exp)) continue;
+    const list = byGroup.get(row.group) ?? [];
+    list.push({ level: row.level, exp: row.exp });
+    byGroup.set(row.group, list);
+  }
+  for (const list of byGroup.values()) list.sort((a, b) => a.exp - b.exp || a.level - b.level);
+  return byGroup;
+}
+
+export function buildCatalog(data) {
+  const scoreIds = new Set(
+    (data.charts ?? []).map((chart) => chart.scoreId).filter((id) => Number.isInteger(id))
+  );
+  const events = tableRows(data, "MasterEvent").map((row) => ({
+    id: row.id,
+    itemId: row.eventItemId ?? null,
+    eventType: row.eventType ?? null,
+    startAt: row.startAt ?? null,
+    endAt: row.endAt ?? null,
+    nameTextId: row.nameTextId ?? null,
+  }));
+  const musics = tableRows(data, "MasterLiveMusic").map((row) => {
+    const difficultyIds = {
+      easy: row.easyID,
+      normal: row.normalID,
+      hard: row.hardID,
+      expert: row.expertID,
+    };
+    const difficulties = DIFFICULTIES.filter((difficulty) =>
+      scoreIds.has(Number(difficultyIds[difficulty]))
+    );
+    const missions = [row.gekisouMission1, row.gekisouMission2, row.gekisouMission3];
+    const hasLuck = missions.some((mission) => mission === 2)
+      ? true
+      : missions.every((mission) => mission === 1 || mission === 3)
+        ? false
+        : null;
+    return {
+      id: row.id,
+      musicType: row.musicType ?? null,
+      difficulties,
+      scoreIds: difficultyIds,
+      hasLuck,
+    };
+  });
+  const challengeMusics = tableRows(data, "MasterChallengeMusic").map((row) => ({
+    id: row.id,
+    eventId: row.eventId ?? null,
+    musicId: row.liveMusicId ?? null,
+    musicType: row.musicType ?? null,
+    missions: [
+      row.gekisouMission1 ?? 0,
+      row.gekisouMission2 ?? 0,
+      row.gekisouMission3 ?? 0,
+    ],
+  }));
+  const arenaMusics = tableRows(data, "MasterArenaMusic").map((row) => ({
+    id: row.id,
+    musicId: row.liveMusicId ?? null,
+  }));
+  const memberCards = tableRows(data, "MasterMemberCard").map((row) => ({
+    id: row.id,
+    characterId: row.characterID ?? null,
+    rarity: row.rarity ?? null,
+    cardType: row.cardType ?? null,
+    levelGroup: row.memberCardLevelGroup ?? null,
+  }));
+  const supportCards = tableRows(data, "MasterSupportCard").map((row) => ({
+    id: row.id,
+    characterIds: row.characterIDs ?? null,
+    rarity: row.rarity ?? null,
+    cardType: row.cardType ?? null,
+    levelGroup: row.supportCardLevelGroup ?? null,
+    rankGroup: row.supportCardRankGroup ?? null,
+  }));
+
+  const challengeByEvent = new Map();
+  for (const music of challengeMusics) {
+    if (!Number.isInteger(music.eventId)) continue;
+    const list = challengeByEvent.get(music.eventId) ?? [];
+    list.push(music);
+    challengeByEvent.set(music.eventId, list);
+  }
+
+  const memberLevelByGroup = levelTable(data, "MasterMemberCardLevel");
+  const supportLevelByGroup = levelTable(data, "MasterSupportCardLevel");
+
+  return {
+    events,
+    musics,
+    challengeMusics,
+    arenaMusics,
+    memberCards,
+    supportCards,
+    eventById: new Map(events.map((event) => [event.id, event])),
+    musicById: new Map(musics.map((music) => [music.id, music])),
+    challengeById: new Map(challengeMusics.map((music) => [music.id, music])),
+    challengeByEvent,
+    memberCardById: new Map(memberCards.map((card) => [card.id, card])),
+    supportCardById: new Map(supportCards.map((card) => [card.id, card])),
+    memberLevelByGroup,
+    supportLevelByGroup,
+  };
+}
+
+export function summarizeCatalog(catalog) {
+  return {
+    events: catalog.events,
+    musics: catalog.musics.map(({ id, difficulties, hasLuck }) => ({ id, difficulties, hasLuck })),
+    challengeMusics: catalog.challengeMusics,
+    arenaMusics: catalog.arenaMusics,
+    memberCards: catalog.memberCards,
+    supportCards: catalog.supportCards,
+  };
+}
+
+export { DIFFICULTIES };

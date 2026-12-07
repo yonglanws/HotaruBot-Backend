@@ -1,0 +1,726 @@
+import { DIFFICULTIES } from "./catalog.mjs";
+
+const EPOCH_TICKS = 621355968000000000n;
+const ATTRIBUTION = "Team-building algorithm from Haneoka — https://haneoka.org";
+const MAX_ENGINE_INT = 2_147_483_647;
+const CHALLENGE_COSTS = new Set([200, 400, 800, 1600]);
+const FRAME_RATES = new Set([30, 60, 90, 120]);
+
+export class AdapterError extends Error {
+  constructor(code, message, field) {
+    super(message);
+    this.code = code;
+    this.field = field;
+  }
+}
+
+export function serverLine(region) {
+  const value = String(region ?? "").trim().toLowerCase();
+  if (value === "jp") return "jp";
+  if (value === "intl" || value === "tw" || value === "en" || value === "kr") return "intl";
+  throw new AdapterError("invalid_region", `unsupported region ${region}`, "region");
+}
+
+function integer(value, field, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  const number = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+  if (!Number.isInteger(number) || number < min || number > max) {
+    throw new AdapterError("invalid_request", `${field} must be an integer in [${min}, ${max}]`, field);
+  }
+  return number;
+}
+
+function optionalInteger(value, field, options) {
+  if (value === undefined || value === null || value === "") return null;
+  return integer(value, field, options);
+}
+
+function integerList(value, field) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw new AdapterError("invalid_request", `${field} must be an array`, field);
+  }
+  return value.map((entry, index) => integer(entry, `${field}[${index}]`, { min: 1 }));
+}
+
+function normalizeDifficulty(value) {
+  const raw = String(value ?? "").trim().toLowerCase() || "expert";
+  const aliases = { ez: "easy", nm: "normal", hd: "hard", ex: "expert" };
+  const difficulty = aliases[raw] ?? raw;
+  if (!DIFFICULTIES.includes(difficulty)) {
+    throw new AdapterError(
+      "invalid_request",
+      `difficulty must be one of ${DIFFICULTIES.join(", ")}`,
+      "difficulty"
+    );
+  }
+  return difficulty;
+}
+
+const GOAL_ALIASES = {
+  pt: "eventPoints",
+  eventpoints: "eventPoints",
+  eventPoints: "eventPoints",
+  items: "eventItems",
+  item: "eventItems",
+  eventItems: "eventItems",
+  score: "score",
+  free: "freeLive",
+  freeLive: "freeLive",
+  skip: "skip",
+  skipScore: "skipScore",
+  skippt: "eventPointsSkip",
+  eventPointsSkip: "eventPointsSkip",
+  power: "power",
+  battle: "battleLive",
+  battleLive: "battleLive",
+  mission: "missionLive",
+  missionLive: "missionLive",
+  challenge: "challengeLive",
+  challengeLive: "challengeLive",
+  cp: "challengePoints",
+  challengePoints: "challengePoints",
+  challengeSkip: "challengeSkip",
+};
+
+const METRIC_ALIASES = {
+  score: "score",
+  pt: "eventPoints",
+  eventpoints: "eventPoints",
+  eventPoints: "eventPoints",
+  items: "eventItems",
+  item: "eventItems",
+  eventItems: "eventItems",
+  cp: "challengePoints",
+  challengePoints: "challengePoints",
+};
+
+const METRICS = new Set(["score", "eventPoints", "eventItems", "challengePoints"]);
+const EVENT_METRICS = new Set(["eventPoints", "eventItems", "challengePoints"]);
+
+function normalizeGoal(goalInput) {
+  const rawKind = String(goalInput.kind ?? "eventPoints").trim();
+  const kind = GOAL_ALIASES[rawKind] ?? rawKind;
+  const rawMetric =
+    goalInput.metric === undefined || goalInput.metric === null
+      ? null
+      : String(goalInput.metric).trim();
+  const metric = rawMetric === null ? null : (METRIC_ALIASES[rawMetric] ?? rawMetric);
+  if (metric !== null && !METRICS.has(metric)) {
+    throw new AdapterError(
+      "invalid_request",
+      `goal.metric must be one of ${[...METRICS].join(", ")}`,
+      "goal.metric"
+    );
+  }
+  switch (kind) {
+    case "eventPoints":
+      return { venue: "freeLive", metric: "eventPoints" };
+    case "eventItems":
+      return { venue: "freeLive", metric: "eventItems" };
+    case "eventPointsSkip":
+      return { venue: "skip", metric: "eventPoints", challenge: false };
+    case "challengePoints":
+      return { venue: "freeLive", metric: "challengePoints", challenge: false };
+    case "challengeSkip":
+      return { venue: "skip", metric: "eventPoints", challenge: true };
+    case "score":
+      return { venue: "freeLive", metric: "score" };
+    case "skipScore":
+      return { venue: "skip", metric: "score", challenge: false };
+    case "power":
+      return { venue: "power", metric: null };
+    case "skip":
+      return {
+        venue: "skip",
+        metric: metric ?? "score",
+        challenge: goalInput.challengeMusicId !== undefined,
+      };
+    case "freeLive":
+    case "battleLive":
+    case "missionLive":
+    case "challengeLive":
+      return {
+        venue: kind,
+        metric: metric ?? "score",
+        challenge: kind === "challengeLive",
+      };
+    default:
+      throw new AdapterError(
+        "invalid_request",
+        `goal.kind must be one of ${[...new Set(Object.values(GOAL_ALIASES))].join(", ")}`,
+        "goal.kind"
+      );
+  }
+}
+
+function vipRankOf(request, dataset) {
+  const raw = request.goal?.vipRank ?? request.vipRank ?? 1;
+  const rank = integer(raw, "vipRank", { min: 1, max: 100 });
+  const rows = dataset.data.master?.MasterVip;
+  if (rows?.columns && rows?.rows) {
+    const index = rows.columns.indexOf("_vipRank");
+    if (index >= 0) {
+      const ranks = new Set(rows.rows.map((row) => row[index]));
+      if (!ranks.has(rank)) {
+        throw new AdapterError("invalid_request", `unknown vipRank ${rank}`, "vipRank");
+      }
+    }
+  }
+  return rank;
+}
+
+export function buildAccount(request, dataset) {
+  let player = request.player;
+  if (player && typeof player === "object" && !Array.isArray(player) && player._player) {
+    player = player._player;
+  }
+  if (!player || typeof player !== "object" || Array.isArray(player)) {
+    throw new AdapterError("invalid_request", "player must be the save's _player object", "player");
+  }
+  for (const field of ["_memberCards", "_supportCards", "_characters"]) {
+    if (!Array.isArray(player[field])) {
+      throw new AdapterError("invalid_request", `player.${field} must be an array`, "player");
+    }
+  }
+  const account = {
+    format: "ournotes.account/1",
+    datasetId: dataset.datasetId,
+    server: dataset.line,
+    account: { _player: player },
+    declared: { _vip: { _rank: vipRankOf(request, dataset) } },
+    coverage: {
+      "_player._memberCards": "complete",
+      "_player._supportCards": "complete",
+      "_player._characters": "complete",
+      "_player._memory": "complete",
+      "_player._memory._members": "complete",
+      "_player._memory._supports": "complete",
+      "_player._memory._musicGroups": "complete",
+    },
+  };
+  return account;
+}
+
+function requireEvent(catalog, eventId) {
+  const event = catalog.eventById.get(eventId);
+  if (!event) {
+    throw new AdapterError("unknown_event", `event ${eventId} is not in the current dataset`, "eventId");
+  }
+  return event;
+}
+
+function requireMusic(catalog, musicId, difficulty) {
+  const music = catalog.musicById.get(musicId);
+  if (!music) {
+    throw new AdapterError("unknown_song", `song ${musicId} is not in the current dataset`, "songId");
+  }
+  if (!music.difficulties.includes(difficulty)) {
+    throw new AdapterError(
+      "unsupported_difficulty",
+      `song ${musicId} has no ${difficulty} chart`,
+      "difficulty"
+    );
+  }
+  return music;
+}
+
+function resolveChallenge(catalog, goalInput, eventId, songId) {
+  const challengeId = optionalInteger(goalInput.challengeMusicId, "goal.challengeMusicId", { min: 1 });
+  let challenge = challengeId === null ? null : (catalog.challengeById.get(challengeId) ?? null);
+  if (challengeId !== null && !challenge) {
+    throw new AdapterError(
+      "unknown_challenge",
+      `challenge song ${challengeId} is not in the current dataset`,
+      "goal.challengeMusicId"
+    );
+  }
+  if (!challenge && eventId !== null) {
+    const list = catalog.challengeByEvent.get(eventId) ?? [];
+    challenge = songId === null ? null : (list.find((item) => item.musicId === songId) ?? null);
+    if (!challenge && list.length === 1) challenge = list[0];
+  }
+  if (!challenge) {
+    throw new AdapterError(
+      "challenge_song_required",
+      "challenge goals need a challenge song; pass goal.challengeMusicId or a challenge song id",
+      "goal.challengeMusicId"
+    );
+  }
+  return challenge;
+}
+
+function parseBindings(value) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw new AdapterError("invalid_request", "constraints.bindings must be an array", "constraints.bindings");
+  }
+  return value.map((pair, index) => {
+    if (!Array.isArray(pair) || pair.length !== 2) {
+      throw new AdapterError(
+        "invalid_request",
+        `constraints.bindings[${index}] must be [memberId, snapId|null]`,
+        "constraints.bindings"
+      );
+    }
+    const member = integer(pair[0], `constraints.bindings[${index}][0]`, { min: 1 });
+    const snap =
+      pair[1] === null || pair[1] === undefined || pair[1] === 0
+        ? null
+        : integer(pair[1], `constraints.bindings[${index}][1]`, { min: 1 });
+    return [member, snap];
+  });
+}
+
+function parseMinMissionMembers(value) {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value) || value.length !== 3) {
+    throw new AdapterError(
+      "invalid_request",
+      "constraints.minMissionMembers must be [n, n, n]",
+      "constraints.minMissionMembers"
+    );
+  }
+  const tuple = value.map((entry, index) =>
+    integer(entry, `constraints.minMissionMembers[${index}]`, { min: 0, max: 5 })
+  );
+  if (tuple[0] + tuple[1] + tuple[2] > 5) {
+    throw new AdapterError(
+      "invalid_request",
+      "constraints.minMissionMembers must sum to at most 5",
+      "constraints.minMissionMembers"
+    );
+  }
+  return tuple.some((entry) => entry > 0) ? tuple : null;
+}
+
+function parsePlay(goalInput) {
+  const input = {
+    ...(goalInput.accuracy && typeof goalInput.accuracy === "object" ? goalInput.accuracy : {}),
+    ...(goalInput.play && typeof goalInput.play === "object" ? goalInput.play : {}),
+  };
+  const play = {};
+  for (const key of ["greatFraction", "goodFraction", "badFraction", "missFraction", "justFraction"]) {
+    if (input[key] === undefined) continue;
+    const value = Number(input[key]);
+    if (!Number.isFinite(value) || value < 0 || value > 1) {
+      throw new AdapterError("invalid_request", `goal.play.${key} must be in [0,1]`, "goal.play");
+    }
+    play[key] = value;
+  }
+  if (input.missEvery !== undefined) {
+    play.missEvery = integer(input.missEvery, "goal.play.missEvery", {
+      min: 0,
+      max: MAX_ENGINE_INT,
+    });
+  }
+  if (input.frameRate !== undefined) {
+    const frameRate = integer(input.frameRate, "goal.play.frameRate", { min: 30, max: 120 });
+    if (!FRAME_RATES.has(frameRate)) {
+      throw new AdapterError(
+        "invalid_request",
+        "goal.play.frameRate must be one of 30, 60, 90, 120",
+        "goal.play.frameRate"
+      );
+    }
+    play.frameRate = frameRate;
+  }
+  if (input.cumulativeTiming !== undefined) {
+    const timing = String(input.cumulativeTiming).trim();
+    if (!["nominal", "best", "worst"].includes(timing)) {
+      throw new AdapterError(
+        "invalid_request",
+        "goal.play.cumulativeTiming must be nominal, best or worst",
+        "goal.play.cumulativeTiming"
+      );
+    }
+    play.cumulativeTiming = timing;
+  }
+  return play;
+}
+
+function parseRoom(goalInput, eventMetric, venue) {
+  if (goalInput.room !== undefined) {
+    const raw = goalInput.room;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new AdapterError("invalid_request", "goal.room must be an object", "goal.room");
+    }
+    const mode = raw.mode === undefined ? "battle" : String(raw.mode).trim();
+    if (!["battle", "solo"].includes(mode)) {
+      throw new AdapterError("invalid_request", "goal.room.mode must be battle or solo", "goal.room.mode");
+    }
+    const players = integer(raw.players ?? 5, "goal.room.players", { min: 1, max: 5 });
+    const othersAverageScore =
+      raw.othersAverageScore === undefined || raw.othersAverageScore === null
+        ? null
+        : integer(raw.othersAverageScore, "goal.room.othersAverageScore", {
+            min: 0,
+            max: MAX_ENGINE_INT,
+          });
+    return { mode, players, othersAverageScore };
+  }
+  if (eventMetric && (venue === "battleLive" || venue === "arenaLive")) {
+    return { mode: "battle", players: 5, othersAverageScore: null };
+  }
+  return null;
+}
+
+export function buildEngineRequest(request, dataset, catalog, nowMs = Date.now()) {
+  const goalInput = request.goal && typeof request.goal === "object" ? request.goal : {};
+  const { venue, metric: metricKind, challenge: challengeHint } = normalizeGoal(goalInput);
+  const difficulty = normalizeDifficulty(request.difficulty ?? goalInput.difficulty);
+  const k = integer(goalInput.k ?? 5, "goal.k", { min: 1, max: 20 });
+  const timeLimitMs = integer(goalInput.timeLimitMs ?? 20_000, "goal.timeLimitMs", {
+    min: 1_000,
+    max: 120_000,
+  });
+  const aggregation = String(goalInput.aggregation ?? "expected").trim();
+  if (!["expected", "maximum"].includes(aggregation)) {
+    throw new AdapterError(
+      "invalid_request",
+      "goal.aggregation must be expected or maximum",
+      "goal.aggregation"
+    );
+  }
+  const multiSong = String(goalInput.multiSong ?? "individual").trim();
+  if (!["individual", "mean"].includes(multiSong)) {
+    throw new AdapterError(
+      "invalid_request",
+      "goal.multiSong must be individual or mean",
+      "goal.multiSong"
+    );
+  }
+
+  let eventId = null;
+  const rawEventId = request.eventId ?? goalInput.eventId;
+  if (rawEventId !== undefined && rawEventId !== null && rawEventId !== 0 && rawEventId !== "0") {
+    eventId = integer(rawEventId, "eventId", { min: 1 });
+  }
+  let songId = null;
+  const rawSongId = request.songId ?? goalInput.songId;
+  if (rawSongId !== undefined && rawSongId !== null && rawSongId !== 0 && rawSongId !== "0") {
+    songId = integer(rawSongId, "songId", { min: 1 });
+  }
+  const musicIds = integerList(goalInput.musicIds, "goal.musicIds");
+  if (musicIds.length > 0 && songId !== null) {
+    throw new AdapterError(
+      "invalid_request",
+      "use either songId or goal.musicIds, not both",
+      "songId"
+    );
+  }
+  if (musicIds.length > 0 && venue === "power") {
+    throw new AdapterError("invalid_request", `goal.musicIds is not supported for ${venue}`, "goal.musicIds");
+  }
+  if (musicIds.length > 0 && metricKind !== "score") {
+    throw new AdapterError(
+      "invalid_request",
+      "goal.musicIds is only supported for score goals",
+      "goal.musicIds"
+    );
+  }
+  if (musicIds.length > 1 && multiSong === "mean" && !["freeLive", "battleLive", "missionLive", "challengeLive"].includes(venue)) {
+    throw new AdapterError(
+      "invalid_request",
+      "goal.multiSong=mean is not supported for this goal",
+      "goal.multiSong"
+    );
+  }
+  if (musicIds.length > 0 && venue === "challengeLive") {
+    throw new AdapterError(
+      "invalid_request",
+      "cross-song challenge goals are not supported yet; pass a single song",
+      "goal.musicIds"
+    );
+  }
+
+  const needsChallenge = challengeHint;
+  const challenge = needsChallenge
+    ? resolveChallenge(catalog, goalInput, eventId, songId)
+    : null;
+  if (challenge) {
+    if (eventId !== null && eventId !== challenge.eventId) {
+      throw new AdapterError(
+        "invalid_request",
+        `challenge song ${challenge.id} belongs to event ${challenge.eventId}`,
+        "eventId"
+      );
+    }
+    eventId = eventId ?? challenge.eventId;
+    if (songId !== null && songId !== challenge.musicId) {
+      throw new AdapterError(
+        "invalid_request",
+        `challenge song ${challenge.id} is song ${challenge.musicId}`,
+        "songId"
+      );
+    }
+    songId = songId ?? challenge.musicId;
+  }
+
+  const eventMetric = EVENT_METRICS.has(metricKind);
+  if (eventMetric && eventId === null) {
+    throw new AdapterError("invalid_request", `${metricKind} requires eventId`, "eventId");
+  }
+  if (venue === "challengeLive" && metricKind === "challengePoints") {
+    throw new AdapterError(
+      "invalid_request",
+      "challenge live spends CP; use freeLive/battle/mission for challengePoints",
+      "goal.kind"
+    );
+  }
+  if (venue !== "power" && songId === null && musicIds.length === 0) {
+    throw new AdapterError("invalid_request", `${venue} requires songId`, "songId");
+  }
+
+  const event = eventId === null ? null : requireEvent(catalog, eventId);
+  const songs = musicIds.length > 0 ? musicIds : songId === null ? [] : [songId];
+  for (const id of songs) requireMusic(catalog, id, difficulty);
+
+  const challengeScene = Boolean(challenge) && eventMetric;
+  const consumption = integer(
+    goalInput.consumption ?? (challengeScene ? 200 : 0),
+    "goal.consumption",
+    challengeScene ? { min: 0, max: 1600 } : { min: 0, max: 10 }
+  );
+  if (challengeScene && !CHALLENGE_COSTS.has(consumption)) {
+    throw new AdapterError(
+      "invalid_request",
+      `challenge consumption must be one of ${[...CHALLENGE_COSTS].join(", ")}`,
+      "goal.consumption"
+    );
+  }
+
+  const goal = { kind: venue };
+  if (venue !== "power") {
+    goal.difficulty = difficulty;
+    if (musicIds.length > 0) goal.musicIds = musicIds;
+    else goal.musicId = songId;
+  }
+  if (challenge) goal.challengeMusicId = challenge.id;
+  if (venue === "battleLive") {
+    const rank = optionalInteger(goalInput.rank, "goal.rank", { min: 1, max: 5 }) ?? 1;
+    if (goalInput.ranks !== undefined) {
+      const ranks = integerList(goalInput.ranks, "goal.ranks");
+      if (ranks.length !== 3 || ranks.some((value) => value < 1 || value > 5)) {
+        throw new AdapterError("invalid_request", "goal.ranks must be three values in [1,5]", "goal.ranks");
+      }
+      goal.ranks = ranks;
+    } else {
+      goal.rank = rank;
+    }
+  }
+  if (venue === "missionLive") {
+    if (goalInput.ranks !== undefined) {
+      const ranks = integerList(goalInput.ranks, "goal.ranks");
+      if (ranks.length !== 3 || ranks.some((value) => value !== 1)) {
+        throw new AdapterError("invalid_request", "missionLive only supports rank 1", "goal.ranks");
+      }
+    }
+  }
+  if (venue === "power") {
+    if (goalInput.powerSong === true && songId !== null) {
+      goal.musicId = songId;
+      goal.difficulty = difficulty;
+    }
+    if (goalInput.eventParameter === true) goal.eventParameter = true;
+  }
+  if (musicIds.length > 1 && multiSong === "mean") goal.multiSong = "mean";
+
+  const play = parsePlay(goalInput);
+  if (Object.keys(play).length > 0) goal.play = play;
+
+  let metric = null;
+  if (metricKind === "score") {
+    metric = { kind: "score" };
+  } else if (metricKind === "eventPoints") {
+    metric = { kind: "eventPoints", eventId, consumption };
+  } else if (metricKind === "eventItems") {
+    if (!event?.itemId) {
+      throw new AdapterError("unknown_event_item", `event ${eventId} has no event item`, "eventId");
+    }
+    metric = {
+      kind: "eventItems",
+      eventId,
+      resourceType: 1,
+      resourceId: event.itemId,
+      consumption,
+    };
+  } else if (metricKind === "challengePoints") {
+    metric = { kind: "challengePoints", eventId, consumption };
+  } else if (metricKind !== null) {
+    throw new AdapterError("invalid_request", `unsupported metric ${metricKind}`, "goal.metric");
+  }
+
+  const room = parseRoom(goalInput, eventMetric, venue);
+
+  const constraints = {};
+  const leader = optionalInteger(goalInput.leader, "goal.leader", { min: 1 });
+  if (leader !== null) constraints.leader = leader;
+  const includeMembers = integerList(goalInput.includeMembers, "goal.includeMembers");
+  if (includeMembers.length) constraints.includeMembers = includeMembers;
+  const excludeMembers = integerList(goalInput.excludeMembers, "goal.excludeMembers");
+  if (excludeMembers.length) constraints.excludeMembers = excludeMembers;
+  const includeSnaps = integerList(goalInput.includeSnaps, "goal.includeSnaps");
+  if (includeSnaps.length) constraints.includeSnaps = includeSnaps;
+  const excludeSnaps = integerList(goalInput.excludeSnaps, "goal.excludeSnaps");
+  if (excludeSnaps.length) constraints.excludeSnaps = excludeSnaps;
+  if (goalInput.noSnaps === true) constraints.noSnaps = true;
+  const bindings = parseBindings(goalInput.bindings);
+  if (bindings.length) constraints.bindings = bindings;
+  const minMissionMembers = parseMinMissionMembers(goalInput.minMissionMembers);
+  if (minMissionMembers) constraints.minMissionMembers = minMissionMembers;
+
+  const eventIds =
+    event && (eventMetric || (venue === "skip" && challenge && metricKind === "score") || (venue === "power" && goal.eventParameter))
+      ? [event.id]
+      : null;
+  const eventContext =
+    event && eventMetric
+      ? {
+          rewardProjection: true,
+          resultClock: {
+            kind: venue === "skip" ? "skip" : "played",
+            ...(venue === "skip" ? {} : { liveStartJstTicks: null }),
+            serverNowJstTicks: "__TICKS__",
+          },
+        }
+      : null;
+
+  const engineRequest = {
+    format: "ournotes-deck.recommendation-request/2",
+    goal,
+    ...(metric ? { metric } : {}),
+    aggregation,
+    ...(eventIds ? { eventIds } : {}),
+    ...(eventMetric ? { manualEvent: true } : {}),
+    ...(eventContext ? { eventContext } : {}),
+    ...(room ? { room } : {}),
+    k,
+    limits: { timeLimitMs },
+    constraints,
+  };
+
+  const text = JSON.stringify(engineRequest).replace('"__TICKS__"', ticks(nowMs));
+  return {
+    request: engineRequest,
+    requestText: text,
+    timeLimitMs,
+    kind: metricKind ?? venue,
+    venue,
+    skip: venue === "skip",
+    seedJson: typeof goalInput.seedJson === "string" ? goalInput.seedJson : null,
+  };
+}
+
+function ticks(ms) {
+  return (BigInt(Math.trunc(ms)) * 10000n + EPOCH_TICKS).toString();
+}
+
+function scalarId(value) {
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
+  if (typeof value === "string" && /^\d+$/.test(value)) return Number(value);
+  return null;
+}
+
+function scalarInt(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
+  if (typeof value === "string" && /^-?\d+$/.test(value)) return Number(value);
+  return null;
+}
+
+// buildCardMeta reads the player's card growth state so the bot can show
+// Lv/R/Sk/Gk on the result image without shipping the whole save.
+export function buildCardMeta(player, catalog) {
+  const members = {};
+  for (const card of player._memberCards ?? []) {
+    const id = scalarId(card?._masterId ?? card?.masterId ?? card?.id);
+    if (id === null) continue;
+    const catalogCard = catalog.memberCardById?.get(id) ?? null;
+    const levels = catalog.memberLevelByGroup?.get(catalogCard?.levelGroup) ?? [];
+    const exp = scalarInt(card?._exp) ?? 0;
+    let level = null;
+    for (const entry of levels) {
+      if (entry.exp <= exp) level = entry.level;
+      else break;
+    }
+    members[id] = {
+      id,
+      characterId: catalogCard?.characterId ?? null,
+      level,
+      rank: scalarInt(card?._rank),
+      awakeCount: scalarInt(card?._awakeCount),
+      liveSkillLevel: scalarInt(card?._liveSkillLevel),
+      performanceSkillLevel: scalarInt(card?._performanceSkillLevel),
+    };
+  }
+  const supports = {};
+  for (const card of player._supportCards ?? []) {
+    const id = scalarId(card?._masterId ?? card?.masterId ?? card?.id);
+    if (id === null) continue;
+    const catalogCard = catalog.supportCardById?.get(id) ?? null;
+    supports[id] = {
+      id,
+      characterIds: catalogCard?.characterIds ?? null,
+      rank: scalarInt(card?._rank),
+    };
+  }
+  return { members, supports };
+}
+
+export function compactResult(engineResult, meta) {
+  const base = {
+    status: engineResult.status ?? "unknown",
+    engine: {
+      name: "Haneoka",
+      commit: engineResult.engine?.commit ?? meta.commit ?? null,
+      patchSha256: engineResult.engine?.patchSha256 ?? meta.patchSha256 ?? null,
+      source: engineResult.engine?.source ?? "https://haneoka.org",
+    },
+    dataset: { line: meta.line, region: meta.region, sha256: meta.datasetId },
+    attribution: ATTRIBUTION,
+    errors: engineResult.errors ?? [],
+    missing: engineResult.missing ?? [],
+  };
+  if (base.status !== "ok" || !engineResult.result) return base;
+
+  const result = engineResult.result;
+  const teams = (result.teams ?? []).map((team) => {
+    const leader = team.leader ?? {};
+    const others = Array.isArray(team.others) ? team.others : [];
+    return {
+      rank: team.rank,
+      rankCertified: team.rankCertified === true,
+      power: team.power ?? null,
+      score: team.value?.score ?? null,
+      payoff: team.value?.payoff?.score ?? null,
+      payoffExact: team.value?.payoff?.exact ?? null,
+      bonusPercent: typeof team.bonusPercent === "number" ? team.bonusPercent : null,
+      leader: { member: leader.member ?? null, snap: leader.snap ?? null },
+      members: [leader.member ?? null, ...others.map((slot) => slot.member ?? null)],
+      snaps: [leader.snap ?? null, ...others.map((slot) => slot.snap ?? null)],
+      layout: team.layout ?? null,
+      song: team.song ?? null,
+      aggregate: team.aggregate ?? null,
+    };
+  });
+
+  return {
+    ...base,
+    result: {
+      phase: result.phase ?? null,
+      exitReason: result.exitReason ?? null,
+      elapsedMs: result.elapsedMs ?? null,
+      proven: result.optimality?.proven === true,
+      lowerBound: result.optimality?.lowerBound ?? null,
+      upperBound: result.optimality?.upperBound ?? null,
+      teams,
+      coverage: result.coverage ?? null,
+      account: { coversAllOwnedCards: result.account?.cards?.coversAllOwnedCards === true },
+      goalKind: meta.venue ?? result.goal?.kind ?? null,
+      goal: result.goal ?? null,
+      metric: result.metric ?? null,
+      aggregation: result.aggregation ?? null,
+      play: result.play ?? null,
+      cards: meta.cards ?? null,
+    },
+  };
+}

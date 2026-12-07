@@ -1,0 +1,241 @@
+package upstream
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/time/rate"
+)
+
+const defaultMaxBody = 32 << 20 // 32 MiB
+
+type HTTPClient struct {
+	name    string
+	base    string
+	key     string
+	client  *http.Client
+	sem     chan struct{}
+	limiter *rate.Limiter
+	maxBody int64
+}
+
+func NewHTTPClient(name, base, key string, timeout time.Duration, concurrency int, requestsPerSecond float64) *HTTPClient {
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	var limiter *rate.Limiter
+	if requestsPerSecond > 0 {
+		limiter = rate.NewLimiter(rate.Limit(requestsPerSecond), 1)
+	}
+	return &HTTPClient{
+		name:    name,
+		base:    strings.TrimRight(base, "/"),
+		key:     strings.TrimSpace(key),
+		client:  &http.Client{Timeout: timeout},
+		sem:     make(chan struct{}, concurrency),
+		limiter: limiter,
+		maxBody: defaultMaxBody,
+	}
+}
+
+func (c *HTTPClient) Name() string { return c.name }
+
+func (c *HTTPClient) Configured() bool { return c.key != "" && c.base != "" }
+
+func (c *HTTPClient) get(ctx context.Context, path string, query url.Values, accept string) ([]byte, error) {
+	if !c.Configured() {
+		return nil, &Error{Status: http.StatusServiceUnavailable, Code: "not_configured", Message: c.name + " is not configured", Upstream: c.name}
+	}
+	select {
+	case c.sem <- struct{}{}:
+		defer func() { <-c.sem }()
+	case <-ctx.Done():
+		return nil, &Error{Status: 0, Code: "timeout", Message: ctx.Err().Error(), Upstream: c.name}
+	}
+	if c.limiter != nil {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return nil, &Error{Status: 0, Code: "timeout", Message: err.Error(), Upstream: c.name}
+		}
+	}
+
+	endpoint := c.base + "/" + strings.TrimLeft(path, "/")
+	if len(query) > 0 {
+		endpoint += "?" + query.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, &Error{Status: 0, Code: "invalid_request", Message: err.Error(), Upstream: c.name}
+	}
+	req.Header.Set("Authorization", "Bearer "+c.key)
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, classifyTransport(c.name, err)
+	}
+	defer resp.Body.Close()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, c.maxBody+1))
+	if readErr != nil {
+		return nil, classifyTransport(c.name, readErr)
+	}
+	if int64(len(body)) > c.maxBody {
+		return nil, &Error{Status: http.StatusBadGateway, Code: "too_large", Message: "upstream response exceeds the local limit", Upstream: c.name}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, classifyHTTP(c.name, resp.StatusCode, body, resp.Header)
+	}
+	return body, nil
+}
+
+func classifyHTTP(upstreamName string, status int, body []byte, header http.Header) *Error {
+	code, message := parseErrorBody(body)
+	if code == "" {
+		code = defaultCode(status)
+	}
+	if message == "" {
+		message = defaultMessage(code)
+	}
+	retryAfter := parseRetryAfter(header.Get("Retry-After"))
+	if status == http.StatusTooManyRequests && retryAfter == 0 {
+		retryAfter = 60 * time.Second
+	}
+	return &Error{
+		Status:     status,
+		Code:       code,
+		Message:    message,
+		RetryAfter: retryAfter,
+		Upstream:   upstreamName,
+	}
+}
+
+func parseErrorBody(body []byte) (code, message string) {
+	var envelope struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil || len(envelope.Error) == 0 {
+		return "", ""
+	}
+	// Gateway form: {"error":{"kind":"maintenance"}}
+	var object struct {
+		Kind    string `json:"kind"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(envelope.Error, &object); err == nil {
+		code = firstNonEmpty(object.Kind, object.Code)
+		message = object.Message
+		if code != "" || message != "" {
+			return code, message
+		}
+	}
+	// Open Platform form: {"error":"invalid_api_key"}
+	var text string
+	if err := json.Unmarshal(envelope.Error, &text); err == nil {
+		return text, ""
+	}
+	return "", ""
+}
+
+func defaultCode(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return "invalid_request"
+	case http.StatusUnauthorized:
+		return "unauthorized"
+	case http.StatusForbidden:
+		return "forbidden"
+	case http.StatusNotFound:
+		return "not_found"
+	case http.StatusRequestEntityTooLarge:
+		return "too_large"
+	case http.StatusTooManyRequests:
+		return "rate_limited"
+	case http.StatusBadGateway:
+		return "upstream"
+	case http.StatusServiceUnavailable:
+		return "unavailable"
+	case http.StatusGatewayTimeout:
+		return "timeout"
+	default:
+		return fmt.Sprintf("http_%d", status)
+	}
+}
+
+func defaultMessage(code string) string {
+	switch code {
+	case "invalid_request":
+		return "invalid request"
+	case "unauthorized":
+		return "unauthorized"
+	case "invalid_api_key":
+		return "invalid API key"
+	case "insufficient_scope":
+		return "insufficient scope"
+	case "not_found":
+		return "not found"
+	case "too_large":
+		return "payload too large"
+	case "rate_limited":
+		return "rate limited"
+	case "maintenance":
+		return "upstream maintenance"
+	case "upstream":
+		return "upstream failure"
+	case "unavailable":
+		return "service unavailable"
+	case "timeout":
+		return "upstream timeout"
+	default:
+		return ""
+	}
+}
+
+func parseRetryAfter(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(raw); err == nil && seconds >= 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if when, err := http.ParseTime(raw); err == nil {
+		if d := time.Until(when); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func classifyTransport(upstreamName string, err error) *Error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &Error{Status: 0, Code: "timeout", Message: "upstream request timed out", Upstream: upstreamName}
+	}
+	if errors.Is(err, context.Canceled) {
+		return &Error{Status: 0, Code: "canceled", Message: "request canceled", Upstream: upstreamName}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return &Error{Status: 0, Code: "timeout", Message: "upstream request timed out", Upstream: upstreamName}
+	}
+	return &Error{Status: 0, Code: "network", Message: err.Error(), Upstream: upstreamName}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}

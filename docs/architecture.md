@@ -1,0 +1,169 @@
+# 架构（方案 A）
+
+## 目标
+
+- Haruki 式全功能：个人资料、榜线、卡组、名片、公告、组卡
+- 万级注册用户，单 bot
+- 自建 `moenotes-api` 查询网关
+- 存档走官方 StarMoe Box + 开放平台 `saves:read`
+- 图片渲染先用 `astrbot-t2i`（不在本仓库内）
+
+## 组件
+
+| 组件 | 职责 | 部署 |
+|---|---|---|
+| AstrBot | 消息平台接入、指令解析、展示 | 现有 .55 |
+| `astrbot_plugin_ournotes_query` | 薄客户端，调 cloud | AstrBot 插件目录 |
+| `ournotes-cloud`（本仓库） | API、缓存、绑定、存档、组卡队列 | Go，Docker/本机 |
+| `moenotes-api`（自建） | 游戏协议网关 | Docker，内网 |
+| StarMoe Open Platform | 存档下载 + 查询兜底 | bdon.moe（官方） |
+| Haneoka worker（本仓库 `worker/`） | 组卡搜索：WASM 引擎 + 数据集 + 线程池 | Node，Docker/本机，内网 |
+| `astrbot-t2i` | 图片渲染 | 现有 .54 |
+
+## 数据流
+
+### 查档
+
+```text
+插件 → cloud /v1/profile/{region}/{id}
+  → SQLite 缓存命中？返回
+  → Router → moenotes-api /v1/{region}/profile/{id}
+  → 失败且可重试 → 开放平台 moenotes/{region}/profile/{id}
+  → 写缓存（默认 10 分钟）
+```
+
+### 查榜
+
+```text
+插件 → cloud /v1/event/{region}/{id}/ranking
+  → 缓存（默认 30 秒，single-flight）
+  → 上游原始 JSON
+```
+
+榜线是共享数据，所有用户读同一份；不要把 `ranks` 拆成每用户请求。
+
+### 绑定存档
+
+```text
+用户：官方 StarMoe Box 上传存档 → bdon.moe
+用户：/open-platform?invite=<clientID> 授权
+插件 → cloud /v1/saves/import
+  → 开放平台 GET /saves/{intl|jp}/{accountId}
+  → gzip 解压 → _player
+  → 摘要 + AES-256-GCM 加密原文
+  → SQLite
+```
+
+**关键**：`moenotes-api` 没有存档接口；存档上传属于 `starmoe-api`。所以自建
+`moenotes-api` 不影响 Box 上传；Box 仍传官方 bdon.moe。
+
+### 组卡
+
+```text
+插件 → cloud /v1/deck/jobs
+  → 检查 inventory 是否存在
+  → 建 job（SQLite）
+  → 异步 POST {HANEOKA_WORKER_URL}/v1/recommend
+       body: {region, profileId, eventId, songId, difficulty, goal, player}
+  → worker:
+       1. region → intl / jp
+       2. _player → ournotes.account/1（coverage complete，VIP Rank 默认 1）
+       3. goal → ournotes-deck.recommendation-request/2
+          （自由 Live / 撃奏 / Mission / 挑战 / Skip / CP / 活动奖励；支持平均/最高、
+           准确率、时间上限、固定/排除卡、多曲、房间与激奏名次）
+       4. 线程池里的 DeckSolver 调 WASM
+       5. 精简结果（队伍、综合力、得分、PT、加成、成员/支援 ID、
+          成员 Lv/R/Sk 与支援 R）
+  → cloud 存 result → job done
+插件 → /v1/deck/jobs/{id} 查询
+```
+
+worker 启动时从 `bdon.moe/haneoka-team-engine/runtime.json` 和
+`storage.bdon.moe/moenotes/{,jp/}music-data/build.json` 拉取引擎与 `deck-data.json`，
+逐文件校验 `sha256`/字节数后缓存在 `DATA_DIR`。数据集哈希同时作为账号信封的
+`datasetId`，防止引擎和数据错配。
+
+`HANEOKA_WORKER_URL` 为空时 job 直接 `unavailable`，不假装成功。
+
+组卡是 CPU 密集型：每个线程持有独立 WASM 实例和数据集（约 200–300 MB），
+默认 2 线程；超过时间预算的搜索由 worker 终止并重启线程。结果里始终带
+`attribution`，插件展示时保留 Haneoka 署名。
+
+## 上游选择
+
+`UPSTREAM_MODE`：
+
+- `gateway`：只打自建网关
+- `openplatform`：只打开放平台
+- `hybrid`：优先网关；网络错误、429、5xx 时回退开放平台
+
+不回退的情况：400、401、403、404。404 是“确实没有”，回退会掩盖真实结果。
+
+`Save` 永远只走开放平台。
+
+## 容量模型
+
+`moenotes-api` 单账号：
+
+- 1 个 in-flight RPC
+- 最小间隔 1000ms
+- 32 个排队位
+- 10 秒总 deadline
+- 约 **1 req/s/账号**
+
+10k 注册 / 2k DAU 的估算：
+
+| 项 | 估算 |
+|---|---|
+| 人均命令/天 | 5 |
+| 总命令/天 | 10k |
+| 平均 QPS | 0.12 |
+| 峰值 QPS（10–20x） | 1.2–2.4 |
+| 缓存命中目标 | 80% |
+| 峰值上游 QPS | 0.24–0.48 |
+| 突发 500 个不同 profile / 5 分钟 | 1.7 QPS |
+
+建议：
+
+- TW/JP 各 2–4 个账号，EN/KR 2 个；按 `/v1/status` 队列深度调整。
+- profile TTL 10–30 分钟；名片 24 小时；榜线 15–30 秒；卡池 1 小时。
+- 组卡是 CPU 密集型，不是上游瓶颈；异步任务 + 结果缓存。
+
+## 存储
+
+SQLite WAL，四张表：
+
+- `bindings`：平台用户 ↔ 区服 ↔ 资料 ID
+- `save_imports`：加密 `_player` + 摘要
+- `cache`：TTL 缓存（JSON/图片）
+- `deck_jobs`：组卡任务
+
+单实例足够 10k 用户；多实例时换 Postgres/Redis，并把 `cache` 换成共享缓存。
+
+## 安全与隐私
+
+- cloud 只绑内网；`moenotes-api` 只绑 `127.0.0.1`。
+- `CLOUD_API_KEY` 只给插件；`CLOUD_ADMIN_KEY` 只给运维。
+- `MOENOTES_API_KEY`、`OPEN_PLATFORM_APP_KEY` 只在 cloud。
+- 存档是敏感数据：AES-256-GCM 加密，只返回摘要；备份 `save.key`。
+- 绑定验证不要求游戏密码；用公开 profile 的 `name` 做可选校验。
+- 用户撤销授权后，`saves:read` 返回 404；cloud 返回明确错误。
+
+## Haneoka 接入
+
+当前仓库只预留 worker 接口，不包含引擎代码。接入时：
+
+1. 自托管 `https://bdon.moe/haneoka-team-engine/` 的 `runtime.json`、`solver.mjs`、
+   `team-engine.wasm`、`LICENSE`、`NOTICE`。
+2. 镜像 `storage.bdon.moe/moenotes/music-data`（intl）与 `/jp/music-data`。
+3. 把 `_player` 转成 Haneoka account envelope（卡池、练度、技能、Snap）。
+4. 在 worker 里运行搜索，限制时间预算，返回候选/已证明状态。
+5. **AGPL-3.0-only + 署名**：界面保留
+   `Team-building algorithm from Haneoka — https://haneoka.org`，并遵守源码提供义务。
+
+## 不在本仓库
+
+- `moenotes-ranking` 历史榜线服务（可单独自建，cloud 只需换一个上游 URL）
+- 订阅推送/管理后台/压测脚本
+- t2i 渲染模板（沿用现有 AstrBot 渲染）
+- 游戏素材与账号

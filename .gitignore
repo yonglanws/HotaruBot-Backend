@@ -1,0 +1,18 @@
+.venv/
+.toolchain/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+bin/
+data/
+worker/data/
+deploy/data/
+deploy/accounts/
+deploy/.env
+deploy/moenotes-api/config.toml
+*.zip
+
+# Generated deck renders
+plugin-renders/
+node_modules/

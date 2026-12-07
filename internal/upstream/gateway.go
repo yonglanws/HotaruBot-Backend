@@ -1,0 +1,76 @@
+package upstream
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+// Gateway talks to the self-hosted moenotes-api HTTP gateway.
+type Gateway struct {
+	*HTTPClient
+}
+
+func NewGateway(base, key string, timeoutSeconds int, concurrency int) *Gateway {
+	return &Gateway{NewHTTPClient("moenotes-api", base, key, timeoutOf(timeoutSeconds), concurrency, 0)}
+}
+
+func (g *Gateway) Profile(ctx context.Context, region, profileID string) (json.RawMessage, error) {
+	body, err := g.get(ctx, "/v1/"+region+"/profile/"+url.PathEscape(profileID), nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (g *Gateway) Profiles(ctx context.Context, region string, accountIDs []string) (json.RawMessage, error) {
+	body, err := g.get(ctx, "/v1/"+region+"/profiles/"+strings.Join(accountIDs, ","), nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (g *Gateway) Favorites(ctx context.Context, region, playerID string) (json.RawMessage, error) {
+	body, err := g.get(ctx, "/v1/"+region+"/player/"+url.PathEscape(playerID)+"/favorites", nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (g *Gateway) EventRanking(ctx context.Context, region string, eventID int64, ranks []int) (json.RawMessage, error) {
+	body, err := g.get(ctx, "/v1/"+region+"/event/"+strconv.FormatInt(eventID, 10)+"/ranking/"+joinInts(ranks), nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (g *Gateway) EventDeck(ctx context.Context, region string, eventID int64, playerID string) (json.RawMessage, error) {
+	body, err := g.get(ctx, "/v1/"+region+"/event/"+strconv.FormatInt(eventID, 10)+"/deck/"+url.PathEscape(playerID), nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (g *Gateway) GachaRates(ctx context.Context, region string, gachaID int64) (json.RawMessage, error) {
+	body, err := g.get(ctx, "/v1/"+region+"/gacha/"+strconv.FormatInt(gachaID, 10)+"/rates", nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (g *Gateway) Announcements(ctx context.Context, region, tab string) (json.RawMessage, error) {
+	path := "/v1/" + region + "/announcements"
+	if tab != "" && strings.ToUpper(tab) != "ALL" {
+		path += "/" + url.PathEscape(strings.ToUpper(tab))
+	}
+	body, err := g.get(ctx, path, nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (g *Gateway) ProfileCard(ctx context.Context, region, profileID string, page int) ([]byte, error) {
+	return g.get(ctx, "/v1/"+region+"/profile/"+url.PathEscape(profileID)+"/card/"+strconv.Itoa(page), nil, "image/png")
+}
+
+// Save is deliberately absent from the gateway contract. StarMoe Box uploads to
+// starmoe-api, and saves are read through the Open Platform.
+func (g *Gateway) Save(context.Context, string, string) ([]byte, error) {
+	return nil, &Error{Status: http.StatusNotImplemented, Code: "unsupported", Message: "moenotes-api has no save endpoint; use the StarMoe Open Platform", Upstream: g.Name()}
+}
+
+func joinInts(values []int) string {
+	parts := make([]string, 0, len(values))
+	for _, v := range values {
+		parts = append(parts, strconv.Itoa(v))
+	}
+	return strings.Join(parts, ",")
+}

@@ -1,0 +1,298 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"hotarubot/ournotes-cloud/internal/service"
+)
+
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	status, err := s.svc.Status(r.Context())
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleOpenPlatformInvite(w http.ResponseWriter, r *http.Request) {
+	clientID, invite, err := s.svc.OpenPlatformInvite()
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"clientId": clientID, "invite": invite})
+}
+
+func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
+	profile, err := s.svc.Profile(r.Context(), r.PathValue("region"), r.PathValue("profileID"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, profile)
+}
+
+func (s *Server) handleProfileCard(w http.ResponseWriter, r *http.Request) {
+	page, err := parsePositiveInt64(r.PathValue("page"), "page")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	payload, err := s.svc.ProfileCard(r.Context(), r.PathValue("region"), r.PathValue("profileID"), int(page))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
+}
+
+func (s *Server) handleEventRanking(w http.ResponseWriter, r *http.Request) {
+	eventID, err := parsePositiveInt64(r.PathValue("eventID"), "eventId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	ranks, err := parseRanks(r.URL.Query().Get("ranks"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	payload, err := s.svc.EventRanking(r.Context(), r.PathValue("region"), eventID, ranks)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleEventDeck(w http.ResponseWriter, r *http.Request) {
+	eventID, err := parsePositiveInt64(r.PathValue("eventID"), "eventId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	payload, err := s.svc.EventDeck(r.Context(), r.PathValue("region"), eventID, r.PathValue("playerID"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleGachaRates(w http.ResponseWriter, r *http.Request) {
+	gachaID, err := parsePositiveInt64(r.PathValue("gachaID"), "gachaId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	payload, err := s.svc.GachaRates(r.Context(), r.PathValue("region"), gachaID)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleAnnouncements(w http.ResponseWriter, r *http.Request) {
+	payload, err := s.svc.Announcements(r.Context(), r.PathValue("region"), r.URL.Query().Get("tab"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
+type createBindingRequest struct {
+	Platform       string `json:"platform"`
+	PlatformUserID string `json:"platformUserId"`
+	Region         string `json:"region"`
+	ProfileID      string `json:"profileId"`
+}
+
+func (s *Server) handleCreateBinding(w http.ResponseWriter, r *http.Request) {
+	var req createBindingRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	binding, err := s.svc.CreateBinding(r.Context(), req.Platform, req.PlatformUserID, req.Region, req.ProfileID)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, binding)
+}
+
+func (s *Server) handleListBindings(w http.ResponseWriter, r *http.Request) {
+	bindings, err := s.svc.ListBindings(r.Context(), r.PathValue("platform"), r.PathValue("userID"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"bindings": bindings})
+}
+
+func (s *Server) handleDeleteBinding(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePositiveInt64(r.PathValue("bindingID"), "bindingId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	if err := s.svc.DeleteBinding(r.Context(), id); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type importSaveRequest struct {
+	BindingID int64 `json:"bindingId"`
+}
+
+func (s *Server) handleImportSave(w http.ResponseWriter, r *http.Request) {
+	var req importSaveRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	summary, err := s.svc.ImportSave(r.Context(), req.BindingID)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (s *Server) handleInventory(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePositiveInt64(r.PathValue("bindingID"), "bindingId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	summary, err := s.svc.Inventory(r.Context(), id)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+type createDeckJobRequest struct {
+	BindingID  int64           `json:"bindingId"`
+	EventID    int64           `json:"eventId"`
+	SongID     int64           `json:"songId"`
+	Difficulty string          `json:"difficulty"`
+	Goal       json.RawMessage `json:"goal"`
+}
+
+func (s *Server) handleCreateDeckJob(w http.ResponseWriter, r *http.Request) {
+	var req createDeckJobRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	job, err := s.svc.CreateDeckJob(r.Context(), req.BindingID, req.EventID, req.SongID, req.Difficulty, req.Goal)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (s *Server) handleDeckJob(w http.ResponseWriter, r *http.Request) {
+	job, err := s.svc.DeckJob(r.Context(), r.PathValue("jobID"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleDeckCatalog(w http.ResponseWriter, r *http.Request) {
+	catalog, err := s.svc.DeckCatalog(r.Context(), r.PathValue("region"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, catalog)
+}
+
+func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
+	status, err := s.svc.Status(r.Context())
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+type purgeRequest struct {
+	Prefix string `json:"prefix"`
+}
+
+func (s *Server) handleAdminPurge(w http.ResponseWriter, r *http.Request) {
+	var req purgeRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	var deleted int64
+	var err error
+	if strings.TrimSpace(req.Prefix) == "" {
+		deleted, err = s.svc.PurgeExpired(r.Context())
+	} else {
+		deleted, err = s.svc.PurgePrefix(r.Context(), req.Prefix)
+	}
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	decoder := json.NewDecoder(r.Body)
+	decoder.UseNumber()
+	if err := decoder.Decode(dst); err != nil {
+		return fmt.Errorf("invalid JSON body: %w", err)
+	}
+	if decoder.More() {
+		return errors.New("invalid JSON body: trailing data")
+	}
+	return nil
+}
+
+func parseRanks(raw string) ([]int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return []int{1, 10, 100}, nil
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) > 100 {
+		return nil, &service.ValidationError{Field: "ranks", Message: "at most 100 values"}
+	}
+	ranks := make([]int, 0, len(parts))
+	for _, part := range parts {
+		value, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || value <= 0 {
+			return nil, &service.ValidationError{Field: "ranks", Message: fmt.Sprintf("%q is not a positive integer", part)}
+		}
+		ranks = append(ranks, value)
+	}
+	return ranks, nil
+}

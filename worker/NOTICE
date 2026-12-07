@@ -1,0 +1,25 @@
+Haneoka team-building engine
+============================
+
+This worker downloads and runs the Haneoka team-building engine at startup.
+
+    Team-building algorithm from Haneoka — https://haneoka.org
+
+Engine: ournotes-team-builder (Rust, compiled to WebAssembly)
+Source: https://github.com/haneoka-gakuen/ournotes-team-builder
+Runtime descriptor and corresponding source offer:
+        https://bdon.moe/haneoka-team-engine/runtime.json
+        https://haneoka.org
+
+License: GNU Affero General Public License v3.0 only (AGPL-3.0-only), with an
+additional attribution term under section 7(b). The full license text is
+downloaded next to the engine as LICENSE and is also available at
+https://www.gnu.org/licenses/agpl-3.0.txt
+
+The engine is not stored in this repository. `worker/src/runtime.mjs` verifies
+the size and SHA-256 of every downloaded file against the signed runtime
+descriptor and the published replay manifest before loading it.
+
+Any interface that shows results computed by the engine must display the
+attribution above. `ournotes-cloud` returns it in every deck result and the
+AstrBot plugin renders it with the reply.
