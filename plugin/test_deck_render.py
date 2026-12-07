@@ -73,6 +73,8 @@ class DeckRenderTest(unittest.TestCase):
         self.assertIn("活动 PT", html)
         self.assertIn("其他候选", html)
         self.assertIn("row-slot", html)
+        self.assertIn("row-deck", html)
+        self.assertIn("row-snap", html)
         self.assertIn(">灯<", html)
         self.assertIn("Team-building algorithm from Haneoka", html)
         self.assertIn("Our Notes Bot", html)

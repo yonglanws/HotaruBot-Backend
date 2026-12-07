@@ -109,9 +109,26 @@ def _other_slot(member: dict[str, Any]) -> str:
     )
 
 
+def _other_snap(snap: dict[str, Any] | None) -> str:
+    """One small support-card thumbnail; the title carries the names."""
+    if not snap or snap.get("id") is None:
+        return '<div class="row-snap empty" title="无支援"></div>'
+    art = snap.get("art")
+    image = (
+        f'<img src="{_esc(art)}" alt="" loading="eager" '
+        f'onerror="this.style.display=\'none\'">'
+        if art
+        else ""
+    )
+    name = _esc(snap.get("name") or f"支援 {snap.get('id')}")
+    return f'<div class="row-snap" title="{name}">{image}</div>'
+
+
 def _other_row(team: dict[str, Any], metric_label: str) -> str:
     members = (team.get("members") or [])[:5]
+    snaps = (team.get("snaps") or [])[:5]
     team_html = "".join(_other_slot(member) for member in members)
+    snaps_html = "".join(_other_snap(snap) for snap in snaps)
     names = " / ".join(
         str(member.get("name") or f"#{member.get('id')}") for member in members
     )
@@ -119,7 +136,11 @@ def _other_row(team: dict[str, Any], metric_label: str) -> str:
         f'<span class="row-rank">{_esc(team.get("rankBadge") or team.get("rank"))}</span>',
     ]
     if team_html:
-        parts.append(f'<div class="row-team">{team_html}</div>')
+        deck = f'<div class="row-deck"><div class="row-team">{team_html}</div>'
+        if snaps_html:
+            deck += f'<div class="row-snaps">{snaps_html}</div>'
+        deck += "</div>"
+        parts.append(deck)
     else:
         parts.append(f'<span class="row-names">{_esc(names)}</span>')
     parts.append(f'<span class="row-power">综合力 {_esc(team.get("powerText") or "-")}</span>')
@@ -231,7 +252,13 @@ background:var(--c);background:linear-gradient(160deg,color-mix(in srgb,var(--c)
 .other-row{{display:flex;align-items:center;gap:12px;background:var(--subtle);border:1px solid var(--border);
 border-radius:12px;padding:8px 12px;margin-top:8px;font-size:14px}}
 .row-rank{{font-weight:800;color:var(--primary);min-width:52px}}
+.row-deck{{display:flex;flex-direction:column;gap:3px;flex:none}}
 .row-team{{display:flex;gap:4px;flex:none}}
+.row-snaps{{display:flex;gap:4px}}
+.row-snap{{width:44px;height:25px;border-radius:5px;overflow:hidden;background:#e6e8f2;
+box-shadow:0 0 0 1px rgba(25,28,34,.08)}}
+.row-snap img{{width:100%;height:100%;object-fit:cover;display:block}}
+.row-snap.empty{{background:transparent;border:1px dashed #c9ced8;box-shadow:none}}
 .row-slot{{width:44px;text-align:center}}
 .row-art{{position:relative;width:44px;height:44px;border-radius:10px;overflow:hidden;background:#e6e8f2;
 box-shadow:0 0 0 1px rgba(25,28,34,.08)}}
