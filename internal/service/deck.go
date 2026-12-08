@@ -89,7 +89,9 @@ func (s *Service) CreateDeckJob(ctx context.Context, bindingID, eventID, songID 
 	case s.deckQueue <- task:
 		return s.store.GetDeckJob(ctx, job.ID)
 	default:
-		_ = s.store.UpdateDeckJob(ctx, job.ID, "failed", nil, "deck queue is full; try again shortly")
+		// The request context may already be canceled by the time the client
+		// sees the 429; persist the terminal state with its own timeout.
+		s.updateDeckJob(job.ID, "failed", nil, "deck queue is full; try again shortly")
 		return model.DeckJob{}, &upstream.Error{
 			Status:     http.StatusTooManyRequests,
 			Code:       "deck_queue_full",

@@ -76,9 +76,10 @@ func (s *Service) Profiles(ctx context.Context, region string, accountIDs []stri
 	if len(cleaned) > 100 {
 		return nil, &ValidationError{Field: "accountIds", Message: "at most 100 values"}
 	}
-	sorted := append([]string(nil), cleaned...)
-	sort.Strings(sorted)
-	key := cache.Key("profiles", r, strings.Join(sorted, ","))
+	// Canonicalize order so [a,b] and [b,a] share one cache entry and the
+	// upstream response always matches the key it was cached under.
+	sort.Strings(cleaned)
+	key := cache.Key("profiles", r, strings.Join(cleaned, ","))
 	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLProfile, func(ctx context.Context) ([]byte, error) {
 		return s.upstream.Profiles(ctx, r, cleaned)
 	})

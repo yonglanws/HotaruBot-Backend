@@ -25,15 +25,15 @@ func newFakeBackend() *fakeBackend {
 	return &fakeBackend{entries: make(map[string]fakeItem)}
 }
 
-func (f *fakeBackend) CacheGet(_ context.Context, key string) ([]byte, string, bool, error) {
+func (f *fakeBackend) CacheGet(_ context.Context, key string) ([]byte, string, time.Time, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.gets++
 	item, ok := f.entries[key]
 	if !ok || !time.Now().Before(item.expiresAt) {
-		return nil, "", false, nil
+		return nil, "", time.Time{}, false, nil
 	}
-	return item.payload, item.contentType, true, nil
+	return item.payload, item.contentType, item.expiresAt, true, nil
 }
 
 func (f *fakeBackend) CacheSet(_ context.Context, key string, payload []byte, contentType string, ttl time.Duration) error {
@@ -116,5 +116,65 @@ func TestCacheMemoryHitAndPurgePrefix(t *testing.T) {
 	}
 	if loads != 2 {
 		t.Fatalf("loads after purge = %d, want 2", loads)
+	}
+}
+
+func TestCacheStoreHitKeepsRemainingTTL(t *testing.T) {
+	ctx := context.Background()
+	backend := newFakeBackend()
+	expires := time.Now().Add(5 * time.Second)
+	backend.entries["profile:tw:1"] = fakeItem{
+		payload:     []byte(`{"ok":true}`),
+		contentType: "application/json",
+		expiresAt:   expires,
+	}
+	c := New(backend)
+
+	loads := 0
+	if _, err := c.FetchJSON(ctx, "profile:tw:1", time.Hour, func(context.Context) ([]byte, error) {
+		loads++
+		return []byte(`{"ok":true}`), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if loads != 0 {
+		t.Fatalf("loader ran %d times on an L2 hit", loads)
+	}
+	c.mu.Lock()
+	elem := c.items["profile:tw:1"]
+	c.mu.Unlock()
+	if elem == nil {
+		t.Fatal("expected the L2 hit to populate L1")
+	}
+	entry := elem.Value.(*memEntry)
+	if entry.expiresAt.After(time.Now().Add(10 * time.Second)) {
+		t.Fatalf("L1 TTL was extended to %v instead of preserving %v", entry.expiresAt, expires)
+	}
+}
+
+func TestCacheMemoryByteBudget(t *testing.T) {
+	c := New(newFakeBackend())
+	c.maxBytes = 10
+
+	c.memSet("a", []byte("12345"), "text/plain", time.Minute)
+	c.memSet("b", []byte("67890"), "text/plain", time.Minute)
+	c.memSet("c", []byte("abcde"), "text/plain", time.Minute)
+
+	if _, ok := c.items["a"]; ok {
+		t.Fatal("oldest entry should be evicted when the byte budget is exceeded")
+	}
+	if _, ok := c.items["b"]; !ok {
+		t.Fatal("second entry should remain")
+	}
+	if _, ok := c.items["c"]; !ok {
+		t.Fatal("newest entry should remain")
+	}
+	if got := c.Stats().MemoryBytes; got != 10 {
+		t.Fatalf("memory bytes = %d, want 10", got)
+	}
+
+	c.memSet("big", make([]byte, 11), "text/plain", time.Minute)
+	if _, ok := c.items["big"]; ok {
+		t.Fatal("an item larger than the total budget must not be cached")
 	}
 }

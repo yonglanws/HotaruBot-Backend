@@ -290,7 +290,7 @@ Authorization: Bearer <CLOUD_API_KEY>
   "deckQueueDepth":0,
   "deckQueueCap":16,
   "deckActive":0,
-  "cache":{"memoryHits":120,"storeHits":8,"misses":3,"memoryEntries":31},
+  "cache":{"memoryHits":120,"storeHits":8,"misses":3,"memoryEntries":31,"memoryBytes":184320},
   "upstream":{
     "gatewayRequests":128,
     "gatewayErrors":2,
@@ -304,7 +304,8 @@ Authorization: Bearer <CLOUD_API_KEY>
 ```
 
 `cacheEntries` 是 L2（SQLite）条目数，`cache.*` 是两级缓存命中统计
-（L1 内存 LRU → L2 SQLite）。`upstream.gatewayCircuitOpen` 为 true 时表示
+（L1 内存 LRU → L2 SQLite）。L1 最多 512 条、单条 2 MiB、总计 64 MiB。
+`upstream.gatewayCircuitOpen` 为 true 时表示
 网关熔断中（连续 5 次可重试失败，冷却 30 秒），此期间 hybrid 模式直接走
 开放平台；`gatewayOpenUntil` 给出预计恢复时间。
 

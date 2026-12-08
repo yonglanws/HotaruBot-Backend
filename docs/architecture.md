@@ -34,8 +34,8 @@
   → 写 L2 + L1（默认 10 分钟）
 ```
 
-缓存分两级：进程内 LRU（512 条、单条 2 MiB 上限）做热数据，SQLite `cache` 表
-做重启后仍可用的 L2；`/v1/status` 的 `cache.memoryHits/storeHits/misses` 可看命中率。
+缓存分两级：进程内 LRU（512 条、单条 2 MiB、总计 64 MiB）做热数据，SQLite `cache` 表
+做重启后仍可用的 L2；`/v1/status` 的 `cache.memoryHits/storeHits/misses/memoryBytes` 可看命中率与内存占用。
 
 ### 查榜
 

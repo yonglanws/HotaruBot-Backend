@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"hotarubot/ournotes-cloud/internal/cache"
@@ -20,12 +21,13 @@ import (
 
 // App owns the initialized dependencies and HTTP server lifecycle.
 type App struct {
-	cfg        config.Config
-	version    string
-	store      *store.Store
-	service    *service.Service
-	router     *upstream.Router
-	httpServer *http.Server
+	cfg           config.Config
+	version       string
+	store         *store.Store
+	service       *service.Service
+	router        *upstream.Router
+	httpServer    *http.Server
+	maintenanceWG sync.WaitGroup
 }
 
 func New(cfg config.Config, version string) (*App, error) {
@@ -73,13 +75,18 @@ func New(cfg config.Config, version string) (*App, error) {
 
 func (a *App) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	defer func() {
+		cancel()
+		a.maintenanceWG.Wait()
 		a.service.Close()
 		_ = a.store.Close()
 	}()
 
-	go a.maintenanceLoop(runCtx)
+	a.maintenanceWG.Add(1)
+	go func() {
+		defer a.maintenanceWG.Done()
+		a.maintenanceLoop(runCtx)
+	}()
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -118,13 +125,19 @@ func (a *App) maintenanceLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			ticks++
-			if deleted, err := a.service.PurgeExpired(context.Background()); err != nil {
+			purgeCtx, purgeCancel := context.WithTimeout(ctx, 30*time.Second)
+			deleted, err := a.service.PurgeExpired(purgeCtx)
+			purgeCancel()
+			if err != nil {
 				slog.Warn("cache purge failed", "error", err)
 			} else if deleted > 0 {
 				slog.Info("cache purged", "deleted", deleted)
 			}
 			if ticks%6 == 0 {
-				if deleted, err := a.service.PurgeDeckJobs(context.Background()); err != nil {
+				purgeCtx, purgeCancel = context.WithTimeout(ctx, 30*time.Second)
+				deleted, err = a.service.PurgeDeckJobs(purgeCtx)
+				purgeCancel()
+				if err != nil {
 					slog.Warn("deck job purge failed", "error", err)
 				} else if deleted > 0 {
 					slog.Info("deck jobs purged", "deleted", deleted)
