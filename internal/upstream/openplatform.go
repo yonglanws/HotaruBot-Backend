@@ -14,8 +14,8 @@ type OpenPlatform struct {
 	*HTTPClient
 }
 
-func NewOpenPlatform(base, key string, timeoutSeconds int, concurrency int) *OpenPlatform {
-	return &OpenPlatform{NewHTTPClient("starmoe-open-platform", base, key, timeoutOf(timeoutSeconds), concurrency, 0)}
+func NewOpenPlatform(base, key string, timeoutSeconds int, concurrency int, requestsPerSecond float64) *OpenPlatform {
+	return &OpenPlatform{NewHTTPClient("starmoe-open-platform", base, key, timeoutOf(timeoutSeconds), concurrency, requestsPerSecond)}
 }
 
 func (o *OpenPlatform) moenotesPath(region string) string {

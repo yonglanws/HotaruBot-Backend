@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -21,7 +22,7 @@ func TestGatewayProfilePathAndAuth(t *testing.T) {
 	}))
 	defer server.Close()
 
-	gateway := NewGateway(server.URL, "secret-key", 5, 2)
+	gateway := NewGateway(server.URL, "secret-key", 5, 2, 0)
 	raw, err := gateway.Profile(context.Background(), "tw", "21111111111")
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +48,7 @@ func TestOpenPlatformSavePath(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewOpenPlatform(server.URL, "sm_live_test", 5, 2)
+	client := NewOpenPlatform(server.URL, "sm_live_test", 5, 2, 0)
 	raw, err := client.Save(context.Background(), "intl", "21111111111")
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +71,7 @@ func TestGatewayClassifiesMaintenance(t *testing.T) {
 	}))
 	defer server.Close()
 
-	gateway := NewGateway(server.URL, "secret-key", 5, 2)
+	gateway := NewGateway(server.URL, "secret-key", 5, 2, 0)
 	_, err := gateway.Profile(context.Background(), "tw", "21111111111")
 	var upstreamErr *Error
 	if !asError(err, &upstreamErr) {
@@ -94,7 +95,7 @@ func TestOpenPlatformNotFoundMessage(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewOpenPlatform(server.URL, "sm_live_test", 5, 2)
+	client := NewOpenPlatform(server.URL, "sm_live_test", 5, 2, 0)
 	_, err := client.Save(context.Background(), "intl", "21111111111")
 	var upstreamErr *Error
 	if !asError(err, &upstreamErr) {
@@ -120,7 +121,7 @@ func TestRouterFallsBackOnRetryable(t *testing.T) {
 	}))
 	defer openServer.Close()
 
-	router := NewRouter("hybrid", NewGateway(gatewayServer.URL, "gw", 5, 2), NewOpenPlatform(openServer.URL, "op", 5, 2))
+	router := NewRouter("hybrid", NewGateway(gatewayServer.URL, "gw", 5, 2, 0), NewOpenPlatform(openServer.URL, "op", 5, 2, 0))
 	raw, err := router.Profile(context.Background(), "tw", "21111111111")
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +152,7 @@ func TestRouterDoesNotFallBackOnNotFound(t *testing.T) {
 	}))
 	defer openServer.Close()
 
-	router := NewRouter("hybrid", NewGateway(gatewayServer.URL, "gw", 5, 2), NewOpenPlatform(openServer.URL, "op", 5, 2))
+	router := NewRouter("hybrid", NewGateway(gatewayServer.URL, "gw", 5, 2, 0), NewOpenPlatform(openServer.URL, "op", 5, 2, 0))
 	_, err := router.Profile(context.Background(), "tw", "21111111111")
 	if !IsNotFound(err) {
 		t.Fatalf("expected 404, got %v", err)
@@ -162,7 +163,7 @@ func TestRouterDoesNotFallBackOnNotFound(t *testing.T) {
 }
 
 func TestGatewayHasNoSave(t *testing.T) {
-	gateway := NewGateway("http://127.0.0.1:1", "gw", 1, 1)
+	gateway := NewGateway("http://127.0.0.1:1", "gw", 1, 1, 0)
 	_, err := gateway.Save(context.Background(), "intl", "1")
 	var upstreamErr *Error
 	if !asError(err, &upstreamErr) || upstreamErr.Code != "unsupported" {
@@ -191,7 +192,7 @@ func TestRouterCircuitBreakerOpensAndRecovers(t *testing.T) {
 	}))
 	defer openServer.Close()
 
-	router := NewRouter("hybrid", NewGateway(gatewayServer.URL, "gw", 5, 2), NewOpenPlatform(openServer.URL, "op", 5, 2))
+	router := NewRouter("hybrid", NewGateway(gatewayServer.URL, "gw", 5, 2, 0), NewOpenPlatform(openServer.URL, "op", 5, 2, 0))
 	router.breaker = newCircuitBreaker(2, 40*time.Millisecond)
 
 	for i := 0; i < 2; i++ {
@@ -235,4 +236,82 @@ func asError(err error, target **Error) bool {
 		*target = value
 	}
 	return ok
+}
+
+func TestLimiterIsNilWhenDisabled(t *testing.T) {
+	if NewGateway("http://127.0.0.1:1", "gw", 1, 1, 0).limiter != nil {
+		t.Fatal("expected no limiter when requestsPerSecond is 0")
+	}
+	if NewOpenPlatform("http://127.0.0.1:1", "op", 1, 1, 0).limiter != nil {
+		t.Fatal("expected no limiter when requestsPerSecond is 0")
+	}
+}
+
+func TestLimiterIsConfiguredWhenEnabled(t *testing.T) {
+	gateway := NewGateway("http://127.0.0.1:1", "gw", 1, 1, 4)
+	if gateway.limiter == nil {
+		t.Fatal("expected a limiter when requestsPerSecond is positive")
+	}
+	if got := gateway.limiter.Limit(); got != 4 {
+		t.Fatalf("unexpected limit: %v", got)
+	}
+	if got := gateway.limiter.Burst(); got != 1 {
+		t.Fatalf("unexpected burst: %d", got)
+	}
+}
+
+func TestLimiterSpacesRequests(t *testing.T) {
+	const rps = 20.0
+	var mu sync.Mutex
+	var stamps []time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		stamps = append(stamps, time.Now())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"playerProfile":{"id":"p"}}`)
+	}))
+	defer server.Close()
+
+	gateway := NewGateway(server.URL, "gw", 5, 4, rps)
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		if _, err := gateway.Profile(ctx, "tw", "21111111111"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(stamps) != 3 {
+		t.Fatalf("expected 3 requests, got %d", len(stamps))
+	}
+	minGap := time.Duration(float64(time.Second) / rps)
+	// Allow a small scheduling slack below the theoretical interval.
+	slack := 15 * time.Millisecond
+	for i := 1; i < len(stamps); i++ {
+		gap := stamps[i].Sub(stamps[i-1])
+		if gap < minGap-slack {
+			t.Fatalf("request %d arrived after %v, want at least %v", i, gap, minGap)
+		}
+	}
+}
+
+func TestLimiterRespectsContextCancellation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"playerProfile":{"id":"p"}}`)
+	}))
+	defer server.Close()
+
+	gateway := NewGateway(server.URL, "gw", 5, 4, 0.5)
+	// Consume the single burst token.
+	if _, err := gateway.Profile(context.Background(), "tw", "21111111111"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := gateway.Profile(ctx, "tw", "21111111111"); err == nil {
+		t.Fatal("expected the limiter wait to fail on a cancelled context")
+	}
 }

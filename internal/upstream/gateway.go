@@ -14,8 +14,8 @@ type Gateway struct {
 	*HTTPClient
 }
 
-func NewGateway(base, key string, timeoutSeconds int, concurrency int) *Gateway {
-	return &Gateway{NewHTTPClient("moenotes-api", base, key, timeoutOf(timeoutSeconds), concurrency, 0)}
+func NewGateway(base, key string, timeoutSeconds int, concurrency int, requestsPerSecond float64) *Gateway {
+	return &Gateway{NewHTTPClient("moenotes-api", base, key, timeoutOf(timeoutSeconds), concurrency, requestsPerSecond)}
 }
 
 func (g *Gateway) Profile(ctx context.Context, region, profileID string) (json.RawMessage, error) {
