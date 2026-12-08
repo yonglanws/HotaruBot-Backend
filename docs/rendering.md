@@ -401,6 +401,13 @@ Q1+Q2 合计可把「最坏情况请求体」从 **70.3 MiB 降到 ≈ 1.7 MiB�
 
 ### 5.2 中期（1–2 周）
 
+> **落地状态（2026-12-09，X-07）**：M1–M6 已落地（插件仓库 v1.12.0）。M1 缓存键包含
+> `resource_version` 与字体/图标指纹；M2 名片 data URI 按内容摘要缓存；M3 脚本新增
+> `--region` / `--static-weight`，jp 静态 400 子集 base64 约 464 KB（默认全区服可变
+> 1,553,736 B）；M4 详情/组卡改 WebP q90；M5 两套后端共用 `screenshot_options()`；
+> M6 由 `tests/test_render_cache.py` 等渲染测试覆盖。默认仍使用全区服可变字体，
+> 保留 600–800 真实字重；按区服字体是部署选项，不是默认。
+
 | # | 动作 | 说明 |
 |---|---|---|
 | M1 | 插件内渲染结果 LRU（R-04） | `help/catalog/event_list` 长 TTL；详情页按 `masterdata_version` 失效；命中直接返回文件 |
@@ -433,6 +440,10 @@ Q1+Q2 合计可把「最坏情况请求体」从 **70.3 MiB 降到 ≈ 1.7 MiB�
 | A8 | 字体文件缺失时页面仍渲染且日志有 1 条 WARN | 单测：临时改 `_font_package_dir` |
 | A9 | `_inject_font_face` 对 U+0130 输入仍保留 `</head>` | 单测：断言 `html.count("</head>") == 1` |
 | A10 | 测试全绿且渲染相关测试 ≥ 15 个（当前 12：修复前 9 + §8 新增 3） | `pytest -q` 计数 |
+
+**验收结果（2026-12-09，X-07）**：A1–A5、A7–A9 由 `test_render_budget.py` / `test_render_fixes.py`
+覆盖；A6 由 `test_render_cache.py::test_static_page_hits_the_render_cache` 覆盖（第二次渲染
+0 次 t2i 调用）；A10 渲染相关测试已超过 15 个，插件全套 `197 passed`。
 
 ---
 
