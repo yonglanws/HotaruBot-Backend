@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"hotarubot/ournotes-cloud/internal/model"
+	"hotarubot/ournotes-cloud/internal/store"
 )
 
 const (
@@ -118,6 +119,49 @@ func (s *Service) Inventory(ctx context.Context, bindingID int64) (model.Invento
 	}
 	_, summary, err := s.store.GetSaveImport(ctx, bindingID)
 	return summary, err
+}
+
+func (s *Service) SaveProgression(ctx context.Context, bindingID int64, refresh, autoImport bool) (model.SaveProgression, error) {
+	if bindingID <= 0 {
+		return model.SaveProgression{}, &ValidationError{Field: "bindingId", Message: "must be positive"}
+	}
+	if refresh {
+		if _, err := s.importSaveSingleflight(ctx, bindingID); err != nil {
+			return model.SaveProgression{}, err
+		}
+	}
+	blob, summary, err := s.store.GetSaveImport(ctx, bindingID)
+	if errors.Is(err, store.ErrNotFound) && autoImport && !refresh {
+		if _, importErr := s.importSaveSingleflight(ctx, bindingID); importErr != nil {
+			return model.SaveProgression{}, importErr
+		}
+		blob, summary, err = s.store.GetSaveImport(ctx, bindingID)
+	}
+	if err != nil {
+		return model.SaveProgression{}, err
+	}
+	plain, err := s.box.Decrypt(blob)
+	if err != nil {
+		return model.SaveProgression{}, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(plain))
+	decoder.UseNumber()
+	var player map[string]any
+	if err := decoder.Decode(&player); err != nil {
+		return model.SaveProgression{}, err
+	}
+	return buildSaveProgression(player, summary), nil
+}
+
+func (s *Service) importSaveSingleflight(ctx context.Context, bindingID int64) (model.InventorySummary, error) {
+	key := fmt.Sprintf("import:%d", bindingID)
+	v, err, _ := s.importGroup.Do(key, func() (any, error) {
+		return s.ImportSave(ctx, bindingID)
+	})
+	if err != nil {
+		return model.InventorySummary{}, err
+	}
+	return v.(model.InventorySummary), nil
 }
 
 // playerObject returns the decrypted _player JSON for the deck worker.
@@ -257,11 +301,4 @@ func scalarInt64(value any) int64 {
 	default:
 		return 0
 	}
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

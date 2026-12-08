@@ -106,6 +106,7 @@ func newTestService(t *testing.T, fake *fakeProvider) (*Service, config.Config) 
 		t.Fatal(err)
 	}
 	svc := New(cfg, st, cache.New(st), box, fake)
+	t.Cleanup(svc.Close)
 	return svc, cfg
 }
 
@@ -311,5 +312,83 @@ func TestUpstreamErrorIsNotValidation(t *testing.T) {
 	var validation *ValidationError
 	if err == nil || errors.As(err, &validation) {
 		t.Fatalf("expected upstream error, got %v", err)
+	}
+}
+
+func TestSaveProgressionAutoImportAndExtract(t *testing.T) {
+	fake := &fakeProvider{
+		profileJSON: []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111111","name":"Tomori"}}`),
+		saveGzip: gzipJSON(t, map[string]any{
+			"_player": map[string]any{
+				"_profileId": 21111111111,
+				"_name":      "Tomori",
+				"_characters": []any{
+					map[string]any{"_masterId": 10, "_exp": 1500},
+				},
+				"_liveMusics": []any{
+					map[string]any{
+						"_liveMusicId": 100001,
+						"_difficulties": []any{
+							map[string]any{"_difficulty": 3, "_isAllPerfect": true, "_highScore": 900000, "_highScoreRating": 120},
+						},
+					},
+				},
+				"_topHighScoreRatings": []any{
+					map[string]any{"_mstLiveMusicId": 100001, "_highScoreRating": 125},
+				},
+				"_memberCards": []any{
+					map[string]any{"_masterId": 64, "_exp": 5000, "_awakeCount": 2, "_rank": 3},
+				},
+				"_supportCards": []any{
+					map[string]any{"_masterId": 51, "_exp": 1000, "_rank": 2},
+				},
+				"_arenaLeagues": []any{
+					map[string]any{"_bandId": 1, "_rank": 4, "_lp": 320},
+				},
+				"_missionLiveStages": []any{
+					map[string]any{"_bandId": 1},
+					map[string]any{"_bandId": 1},
+				},
+			},
+		}),
+	}
+	svc, _ := newTestService(t, fake)
+	ctx := context.Background()
+	binding, err := svc.CreateBinding(ctx, "qq", "user-1", "tw", "21111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog, err := svc.SaveProgression(ctx, binding.ID, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fake.saveHits != 1 {
+		t.Fatalf("expected 1 save fetch on autoImport, got %d", fake.saveHits)
+	}
+	if prog.CharacterExps["10"] != 1500 {
+		t.Fatalf("unexpected characterExps: %+v", prog.CharacterExps)
+	}
+	if len(prog.SongProgress) != 1 || prog.SongProgress[0].Difficulty != "expert" || prog.SongProgress[0].Status != 3 {
+		t.Fatalf("unexpected songProgress: %+v", prog.SongProgress)
+	}
+	if prog.TopHighScoreRatings["100001"] != 125 || prog.SongHighScoreRatings["100001"] != 120 {
+		t.Fatalf("unexpected ratings: top=%+v song=%+v", prog.TopHighScoreRatings, prog.SongHighScoreRatings)
+	}
+	if len(prog.MemberCards) != 1 || prog.MemberCards[0].Awake != 2 {
+		t.Fatalf("unexpected memberCards: %+v", prog.MemberCards)
+	}
+	if !prog.ArenaPresent || prog.ArenaRanks["1"] != 4 || prog.ArenaLP["1"] != 320 {
+		t.Fatalf("unexpected arena: present=%v ranks=%+v lp=%+v", prog.ArenaPresent, prog.ArenaRanks, prog.ArenaLP)
+	}
+	if prog.MissionStageCounts["1"] != 2 {
+		t.Fatalf("unexpected missionStageCounts: %+v", prog.MissionStageCounts)
+	}
+
+	// Second call without refresh should reuse encrypted DB copy.
+	if _, err := svc.SaveProgression(ctx, binding.ID, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if fake.saveHits != 1 {
+		t.Fatalf("expected cached save hit count 1, got %d", fake.saveHits)
 	}
 }
