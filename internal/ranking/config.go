@@ -1,0 +1,207 @@
+package ranking
+
+import (
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config is the moenotes-ranking process configuration. Every field comes from
+// an environment variable; values are never written to logs.
+type Config struct {
+	ListenAddr string
+	DataDir    string
+	DBPath     string
+
+	APIKey   string
+	AdminKey string
+
+	GatewayBase string
+	GatewayKey  string
+
+	MaxRPS        float64
+	SampleWorkers int
+	Timeout       time.Duration
+	RetryMax      int
+
+	SampleInterval time.Duration
+	FastInterval   time.Duration
+	FinalInterval  time.Duration
+	MinInterval    time.Duration
+	MaxInterval    time.Duration
+	Heartbeat      time.Duration
+
+	Tiers []int
+
+	RetentionRaw     time.Duration
+	RetentionPollLog time.Duration
+
+	LogLevel string
+}
+
+// LoadConfig reads RANKING_* environment variables. Invalid numbers fail
+// startup instead of silently degrading the sampler to an unsafe default.
+func LoadConfig() (Config, error) {
+	dataDir := envString("RANKING_DATA_DIR", "./data")
+	cfg := Config{
+		ListenAddr:  envString("RANKING_LISTEN_ADDR", ":8083"),
+		DataDir:     dataDir,
+		DBPath:      envString("RANKING_DB_PATH", filepath.Join(dataDir, "ranking.db")),
+		APIKey:      strings.TrimSpace(os.Getenv("RANKING_API_KEY")),
+		AdminKey:    strings.TrimSpace(os.Getenv("RANKING_ADMIN_KEY")),
+		GatewayBase: envString("RANKING_GATEWAY_BASE", "http://127.0.0.1:8080"),
+		GatewayKey:  strings.TrimSpace(os.Getenv("RANKING_GATEWAY_KEY")),
+		LogLevel:    envString("RANKING_LOG_LEVEL", "info"),
+	}
+
+	if cfg.APIKey == "" {
+		return Config{}, fmt.Errorf("RANKING_API_KEY is required")
+	}
+
+	var err error
+	if cfg.MaxRPS, err = envFloat("RANKING_MAX_RPS", 0.25); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxRPS <= 0 {
+		return Config{}, fmt.Errorf("RANKING_MAX_RPS must be greater than 0")
+	}
+	if cfg.SampleWorkers, err = envInt("RANKING_SAMPLE_WORKERS", 2); err != nil {
+		return Config{}, err
+	}
+	if cfg.SampleWorkers < 1 {
+		return Config{}, fmt.Errorf("RANKING_SAMPLE_WORKERS must be at least 1")
+	}
+	if cfg.Timeout, err = envDuration("RANKING_TIMEOUT", 10*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.RetryMax, err = envInt("RANKING_RETRY_MAX", 3); err != nil {
+		return Config{}, err
+	}
+	if cfg.RetryMax < 0 {
+		return Config{}, fmt.Errorf("RANKING_RETRY_MAX must not be negative")
+	}
+	if cfg.SampleInterval, err = envDuration("RANKING_SAMPLE_INTERVAL", 60*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.FastInterval, err = envDuration("RANKING_SAMPLE_FAST_INTERVAL", 30*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.FinalInterval, err = envDuration("RANKING_SAMPLE_FINAL_INTERVAL", 15*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.MinInterval, err = envDuration("RANKING_MIN_INTERVAL", 10*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxInterval, err = envDuration("RANKING_MAX_INTERVAL", 300*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.Heartbeat, err = envDuration("RANKING_HEARTBEAT", 30*time.Minute); err != nil {
+		return Config{}, err
+	}
+	if cfg.RetentionRaw, err = envDuration("RANKING_RETENTION_RAW", 1440*time.Hour); err != nil {
+		return Config{}, err
+	}
+	if cfg.RetentionPollLog, err = envDuration("RANKING_RETENTION_POLL_LOG", 1440*time.Hour); err != nil {
+		return Config{}, err
+	}
+
+	cfg.Tiers = CopyRanks(DefaultTiers)
+	if raw := strings.TrimSpace(os.Getenv("RANKING_TIERS")); raw != "" {
+		tiers, err := ParseRanks(raw, MaxRanks)
+		if err != nil {
+			return Config{}, fmt.Errorf("RANKING_TIERS: %w", err)
+		}
+		cfg.Tiers = tiers
+	}
+	if cfg.MinInterval > cfg.MaxInterval {
+		return Config{}, fmt.Errorf("RANKING_MIN_INTERVAL must not exceed RANKING_MAX_INTERVAL")
+	}
+	for _, interval := range []time.Duration{cfg.SampleInterval, cfg.FastInterval, cfg.FinalInterval} {
+		if interval < cfg.MinInterval || interval > cfg.MaxInterval {
+			return Config{}, fmt.Errorf("sampling intervals must be within RANKING_MIN_INTERVAL..RANKING_MAX_INTERVAL")
+		}
+	}
+	return cfg, nil
+}
+
+// SamplerConfig projects the process config onto the sampler.
+func (c Config) SamplerConfig() SamplerConfig {
+	return SamplerConfig{
+		Tiers:           CopyRanks(c.Tiers),
+		DefaultInterval: c.SampleInterval,
+		FastInterval:    c.FastInterval,
+		FinalInterval:   c.FinalInterval,
+		MinInterval:     c.MinInterval,
+		MaxInterval:     c.MaxInterval,
+		Heartbeat:       c.Heartbeat,
+		MaxRetries:      c.RetryMax,
+		RetryBase:       5 * time.Second,
+		MaxRPS:          c.MaxRPS,
+		Workers:         c.SampleWorkers,
+		JitterRatio:     0.1,
+	}
+}
+
+// LogLevelValue maps RANKING_LOG_LEVEL to slog.Level.
+func (c Config) LogLevelValue() slog.Level {
+	switch strings.ToLower(strings.TrimSpace(c.LogLevel)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+func envString(key, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", key, err)
+	}
+	return value, nil
+}
+
+func envFloat(key string, fallback float64) (float64, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a number: %w", key, err)
+	}
+	return value, nil
+}
+
+func envDuration(key string, fallback time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a duration such as 60s or 10m: %w", key, err)
+	}
+	if value <= 0 {
+		return 0, fmt.Errorf("%s must be greater than 0", key)
+	}
+	return value, nil
+}

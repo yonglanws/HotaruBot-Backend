@@ -1,0 +1,766 @@
+package ranking
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"hotarubot/ournotes-cloud/internal/model"
+)
+
+// Version is reported by GET /v1/health.
+const Version = "0.1.0"
+
+const maxRequestBytes = 1 << 20
+
+// stopSamplingAt parks a manually stopped event far in the future.
+const stopSamplingAt = int64(1) << 62
+
+// Server serves the ranking read API and the admin endpoints.
+type Server struct {
+	store   *Store
+	cfg     Config
+	logger  *slog.Logger
+	now     func() time.Time
+	started time.Time
+	mux     *http.ServeMux
+}
+
+func NewServer(store *Store, cfg Config, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	s := &Server{
+		store:   store,
+		cfg:     cfg,
+		logger:  logger,
+		now:     time.Now,
+		started: time.Now(),
+		mux:     http.NewServeMux(),
+	}
+	s.routes()
+	return s
+}
+
+// Handler wraps the mux with auth and request logging.
+func (s *Server) Handler() http.Handler {
+	return s.withAuth(s.withLogging(s.mux))
+}
+
+func (s *Server) routes() {
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
+
+	s.mux.HandleFunc("GET /v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /v1/events/{region}", s.handleEvents)
+	s.mux.HandleFunc("GET /v1/events/{region}/{eventID}/line", s.handleLine)
+	s.mux.HandleFunc("GET /v1/events/{region}/{eventID}/history", s.handleHistory)
+
+	s.mux.HandleFunc("POST /v1/admin/events/import", s.handleAdminImportEvents)
+	s.mux.HandleFunc("PUT /v1/admin/tiers/{region}", s.handleAdminTiers)
+	s.mux.HandleFunc("POST /v1/admin/sampling/{region}/{eventID}", s.handleAdminSampling)
+}
+
+func (s *Server) withAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v1/admin/"):
+			if s.cfg.AdminKey == "" {
+				writeJSONError(w, http.StatusForbidden, "admin_disabled", "admin endpoints are disabled")
+				return
+			}
+			if !bearerMatches(r, s.cfg.AdminKey) {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized", "invalid admin bearer token")
+				return
+			}
+		case strings.HasPrefix(r.URL.Path, "/v1/"):
+			if s.cfg.APIKey == "" {
+				writeJSONError(w, http.StatusServiceUnavailable, "api_key_not_configured", "RANKING_API_KEY is not configured")
+				return
+			}
+			if !bearerMatches(r, s.cfg.APIKey) {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized", "invalid bearer token")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) withLogging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(recorder, r)
+		s.logger.Info("ranking http", "method", r.Method, "path", r.URL.Path,
+			"status", recorder.status, "duration_ms", time.Since(started).Milliseconds())
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(status int) {
+	r.status = status
+	r.ResponseWriter.WriteHeader(status)
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := s.store.Ping(ctx); err != nil {
+		s.logger.Warn("ranking: readyz ping", "error", err)
+		writeJSONError(w, http.StatusServiceUnavailable, "not_ready", "database is not ready")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	status := "ok"
+	database := "ok"
+	if err := s.store.Ping(ctx); err != nil {
+		status = "degraded"
+		database = "error"
+	}
+	counts, err := s.store.HealthCounts(ctx, s.now().Unix())
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	type events struct {
+		Known    int `json:"known"`
+		Active   int `json:"active"`
+		Sampling int `json:"sampling"`
+		Stale    int `json:"stale"`
+		Degraded int `json:"degraded"`
+	}
+	type sampler struct {
+		LastSuccessAt       int64 `json:"lastSuccessAt"`
+		ConsecutiveFailures int   `json:"consecutiveFailures"`
+	}
+	type prediction struct {
+		Enabled bool   `json:"enabled"`
+		Model   string `json:"model"`
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Status        string     `json:"status"`
+		Version       string     `json:"version"`
+		Database      string     `json:"database"`
+		Events        events     `json:"events"`
+		Sampler       sampler    `json:"sampler"`
+		Prediction    prediction `json:"prediction"`
+		UptimeSeconds int64      `json:"uptimeSeconds"`
+	}{
+		Status: status, Version: Version, Database: database,
+		Events: events{Known: counts.Known, Active: counts.Active, Sampling: counts.Sampling,
+			Stale: counts.Stale, Degraded: counts.Degraded},
+		Sampler:       sampler{LastSuccessAt: counts.LastSuccessAt, ConsecutiveFailures: counts.MaxFailures},
+		Prediction:    prediction{Enabled: false, Model: "baseline-v1"},
+		UptimeSeconds: int64(s.now().Sub(s.started).Seconds()),
+	})
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	region, ok := regionFromPath(w, r)
+	if !ok {
+		return
+	}
+	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+	switch status {
+	case "":
+		status = "all"
+	case "upcoming", "ongoing", "ended", "all":
+	default:
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "status must be upcoming, ongoing, ended or all")
+		return
+	}
+	limit, ok := parseLimit(w, r, 20, 100)
+	if !ok {
+		return
+	}
+	events, err := s.store.ListEvents(r.Context(), region, status, s.now().Unix(), limit)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if events == nil {
+		events = []Event{}
+	}
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	writeJSON(w, http.StatusOK, struct {
+		Region string  `json:"region"`
+		Events []Event `json:"events"`
+	}{Region: region, Events: events})
+}
+
+func (s *Server) handleLine(w http.ResponseWriter, r *http.Request) {
+	region, ok := regionFromPath(w, r)
+	if !ok {
+		return
+	}
+	eventID, ok := eventIDFromPath(w, r)
+	if !ok {
+		return
+	}
+	ranks, ok := ranksFromQuery(w, r, "1,10,100")
+	if !ok {
+		return
+	}
+	event, known, err := s.store.Event(r.Context(), region, eventID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	latest, err := s.store.LatestSamples(r.Context(), region, eventID, ranks)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	state, hasState, err := s.store.State(r.Context(), region, eventID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+
+	now := s.now().Unix()
+	response := LineResponse{Region: region, EventID: eventID, WindowKnown: known}
+	if known {
+		response.EventName = event.Name
+		response.StartAt = event.StartAt
+		response.EndAt = event.EndAt
+	}
+	response.Tiers = make([]LineTier, 0, len(ranks))
+	var sampledAt int64
+	for _, rank := range ranks {
+		tier := LineTier{Rank: rank}
+		sample, found := latest[rank]
+		if !found {
+			tier.Missing = true
+			response.Tiers = append(response.Tiers, tier)
+			continue
+		}
+		score := sample.Score
+		at := sample.SampledAt
+		tier.Score = &score
+		tier.SampledAt = &at
+		if at > sampledAt {
+			sampledAt = at
+		}
+		previous, ok, err := s.store.SampleAtOrBefore(r.Context(), region, eventID, rank, at-3600)
+		if err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		if ok && previous.SampledAt < at {
+			prevScore := previous.Score
+			prevAt := previous.SampledAt
+			delta := score - prevScore
+			tier.PrevScore = &prevScore
+			tier.PrevScoreAt = &prevAt
+			tier.Delta = &delta
+			if at > prevAt {
+				speed := delta * 3600 / (at - prevAt)
+				tier.SpeedPerHour = &speed
+			}
+		}
+		response.Tiers = append(response.Tiers, tier)
+	}
+	response.SampledAt = sampledAt
+
+	lastSuccess := int64(0)
+	interval := 60
+	if hasState {
+		lastSuccess = state.LastSuccessAt
+		if state.IntervalSecond > 0 {
+			interval = state.IntervalSecond
+		}
+	}
+	response.Stale = lastSuccess == 0 || now-lastSuccess > staleWindow(interval)
+	if lastSuccess > 0 {
+		response.StaleSeconds = now - lastSuccess
+	}
+	w.Header().Set("Cache-Control", "private, max-age=10")
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
+	region, ok := regionFromPath(w, r)
+	if !ok {
+		return
+	}
+	eventID, ok := eventIDFromPath(w, r)
+	if !ok {
+		return
+	}
+	ranks, ok := ranksFromQuery(w, r, "1,10,100")
+	if !ok {
+		return
+	}
+	step := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("step")))
+	if step == "" {
+		step = "1h"
+	}
+	width, ok := stepWidth(step)
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "step must be raw, 5m, 1h or 1d")
+		return
+	}
+	event, known, err := s.store.Event(r.Context(), region, eventID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	now := s.now().Unix()
+	from, to, ok := parseWindow(w, r, event, known, now)
+	if !ok {
+		return
+	}
+
+	samples, err := s.store.SamplesRange(r.Context(), region, eventID, ranks, from, to)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	byRank := make(map[int][]HistoryPoint, len(ranks))
+	if step == "raw" {
+		for _, sample := range samples {
+			byRank[sample.Rank] = append(byRank[sample.Rank], HistoryPoint{T: sample.SampledAt, Score: sample.Score})
+		}
+	} else {
+		byRank = bucketize(samples, width)
+	}
+	response := HistoryResponse{Region: region, EventID: eventID, Step: step, From: from, To: to}
+	response.Series = make([]HistorySeries, 0, len(ranks))
+	for _, rank := range ranks {
+		points := byRank[rank]
+		if points == nil {
+			points = []HistoryPoint{}
+		}
+		if step == "raw" {
+			var downsampled bool
+			points, downsampled = downsample(points, 5000)
+			response.Downsampled = response.Downsampled || downsampled
+		}
+		response.Series = append(response.Series, HistorySeries{Rank: rank, Points: points})
+	}
+
+	logs, err := s.store.PollLogs(r.Context(), region, eventID, from, to)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	response.Coverage, response.Gaps, response.GapsAvailable = coverageAndGaps(logs, from, to)
+	if response.Gaps == nil {
+		response.Gaps = []Gap{}
+	}
+	w.Header().Set("Cache-Control", "private, max-age=60")
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (s *Server) handleAdminImportEvents(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var body struct {
+		Region string `json:"region"`
+		Source string `json:"source"`
+		Events []struct {
+			EventID        int64  `json:"eventId"`
+			Name           string `json:"name"`
+			EventType      int    `json:"eventType"`
+			StartAt        int64  `json:"startAt"`
+			EndAt          int64  `json:"endAt"`
+			DisplayEndAt   int64  `json:"displayEndAt"`
+			RankingEnabled *bool  `json:"rankingEnabled"`
+		} `json:"events"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	region, ok := model.NormalizeRegion(body.Region)
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "region must be tw, jp, en or kr")
+		return
+	}
+	if len(body.Events) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "events must not be empty")
+		return
+	}
+	source := strings.TrimSpace(body.Source)
+	if source == "" {
+		source = "plugin-masterdata"
+	}
+	now := s.now().Unix()
+	events := make([]Event, 0, len(body.Events))
+	for _, item := range body.Events {
+		if item.EventID <= 0 {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request", "eventId must be positive")
+			return
+		}
+		if item.StartAt <= 0 || item.EndAt <= item.StartAt {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request",
+				fmt.Sprintf("event %d needs startAt > 0 and endAt > startAt", item.EventID))
+			return
+		}
+		enabled := true
+		if item.RankingEnabled != nil {
+			enabled = *item.RankingEnabled
+		}
+		events = append(events, Event{
+			Region: region, EventID: item.EventID, Name: item.Name, EventType: item.EventType,
+			StartAt: item.StartAt, EndAt: item.EndAt, DisplayEndAt: item.DisplayEndAt,
+			RankingEnabled: enabled, Source: source, UpdatedAt: now,
+		})
+	}
+	upserted, err := s.store.UpsertEvents(r.Context(), events)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"upserted": upserted})
+}
+
+func (s *Server) handleAdminTiers(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	region, ok := regionFromPath(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Ranks []int `json:"ranks"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	ranks, err := NormalizeRanks(body.Ranks, MaxRanks)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if err := s.store.SetTiers(r.Context(), region, ranks); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Region string `json:"region"`
+		Ranks  int    `json:"ranks"`
+	}{Region: region, Ranks: len(ranks)})
+}
+
+func (s *Server) handleAdminSampling(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	region, ok := regionFromPath(w, r)
+	if !ok {
+		return
+	}
+	eventID, ok := eventIDFromPath(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Action          string `json:"action"`
+		IntervalSeconds int    `json:"intervalSeconds"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	now := s.now().Unix()
+	state, found, err := s.store.State(r.Context(), region, eventID)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	if !found {
+		state = State{Region: region, EventID: eventID,
+			IntervalSecond: int(s.cfg.SampleInterval / time.Second)}
+	}
+	action := strings.ToLower(strings.TrimSpace(body.Action))
+	switch action {
+	case "start":
+		if body.IntervalSeconds > 0 {
+			state.IntervalSecond = body.IntervalSeconds
+		}
+		if state.IntervalSecond <= 0 {
+			state.IntervalSecond = 60
+		}
+		state.NextDueAt = now
+	case "stop":
+		state.NextDueAt = stopSamplingAt
+	default:
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "action must be start or stop")
+		return
+	}
+	if err := s.store.SaveState(r.Context(), state); err != nil {
+		writeServerError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Region    string `json:"region"`
+		EventID   int64  `json:"eventId"`
+		Action    string `json:"action"`
+		NextDueAt int64  `json:"nextDueAt"`
+	}{Region: region, EventID: eventID, Action: action, NextDueAt: state.NextDueAt})
+}
+
+func regionFromPath(w http.ResponseWriter, r *http.Request) (string, bool) {
+	region, ok := model.NormalizeRegion(r.PathValue("region"))
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "region must be tw, jp, en or kr")
+		return "", false
+	}
+	return region, true
+}
+
+func eventIDFromPath(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	eventID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("eventID")), 10, 64)
+	if err != nil || eventID <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "eventID must be a positive integer")
+		return 0, false
+	}
+	return eventID, true
+}
+
+func ranksFromQuery(w http.ResponseWriter, r *http.Request, fallback string) ([]int, bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get("ranks"))
+	if raw == "" {
+		raw = fallback
+	}
+	ranks, err := ParseRanks(raw, MaxRanks)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return nil, false
+	}
+	return ranks, true
+}
+
+func parseLimit(w http.ResponseWriter, r *http.Request, fallback, max int) (int, bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get("limit"))
+	if raw == "" {
+		return fallback, true
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "limit must be a positive integer")
+		return 0, false
+	}
+	if value > max {
+		value = max
+	}
+	return value, true
+}
+
+// parseWindow resolves from/to, defaulting to the event window or the last 24h.
+func parseWindow(w http.ResponseWriter, r *http.Request, event Event, known bool, now int64) (int64, int64, bool) {
+	fromRaw := strings.TrimSpace(r.URL.Query().Get("from"))
+	toRaw := strings.TrimSpace(r.URL.Query().Get("to"))
+	from := event.StartAt
+	to := now
+	if known {
+		if event.EndAt < to {
+			to = event.EndAt
+		}
+	} else {
+		from = now - 24*60*60
+	}
+	if fromRaw != "" {
+		value, err := parseUnix(fromRaw)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request", "from must be Unix seconds or RFC3339")
+			return 0, 0, false
+		}
+		from = value
+	}
+	if toRaw != "" {
+		value, err := parseUnix(toRaw)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request", "to must be Unix seconds or RFC3339")
+			return 0, 0, false
+		}
+		to = value
+	}
+	// An upcoming event's default window has not started yet; show the last day
+	// instead of rejecting the request.
+	if fromRaw == "" && from >= to {
+		from = to - 24*60*60
+	}
+	if from <= 0 || to <= 0 || from >= to {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "from must be positive and earlier than to")
+		return 0, 0, false
+	}
+	return from, to, true
+}
+
+func parseUnix(raw string) (int64, error) {
+	if value, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		return value, nil
+	}
+	parsed, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return 0, err
+	}
+	return parsed.Unix(), nil
+}
+
+func stepWidth(step string) (int64, bool) {
+	switch step {
+	case "raw":
+		return 0, true
+	case "5m":
+		return 300, true
+	case "1h":
+		return 3600, true
+	case "1d":
+		return 86400, true
+	default:
+		return 0, false
+	}
+}
+
+func bucketize(samples []Sample, width int64) map[int][]HistoryPoint {
+	out := make(map[int][]HistoryPoint)
+	if width <= 0 {
+		return out
+	}
+	for _, sample := range samples {
+		bucket := sample.SampledAt - sample.SampledAt%width
+		points := out[sample.Rank]
+		if n := len(points); n > 0 && points[n-1].T == bucket {
+			points[n-1].Score = sample.Score
+			out[sample.Rank] = points
+			continue
+		}
+		out[sample.Rank] = append(points, HistoryPoint{T: bucket, Score: sample.Score})
+	}
+	return out
+}
+
+// downsample keeps at most limit points and always keeps the newest one.
+func downsample(points []HistoryPoint, limit int) ([]HistoryPoint, bool) {
+	if len(points) <= limit {
+		return points, false
+	}
+	stride := (len(points) + limit - 1) / limit
+	out := make([]HistoryPoint, 0, limit)
+	for i := 0; i < len(points); i += stride {
+		out = append(out, points[i])
+	}
+	last := points[len(points)-1]
+	if out[len(out)-1].T != last.T {
+		out[len(out)-1] = last
+	}
+	return out, true
+}
+
+// coverageAndGaps derives coverage and gaps from the poll log. A gap is a
+// stretch between successful polls longer than 3×interval; tier heartbeats do
+// not affect it.
+func coverageAndGaps(logs []PollLog, from, to int64) (float64, []Gap, bool) {
+	const bucket = int64(300)
+	total := (to - from + bucket - 1) / bucket
+	if total <= 0 {
+		total = 1
+	}
+	successes := make([]PollLog, 0, len(logs))
+	seen := make(map[int64]struct{})
+	for _, entry := range logs {
+		if entry.Result != "ok" {
+			continue
+		}
+		successes = append(successes, entry)
+		seen[entry.PolledAt-entry.PolledAt%bucket] = struct{}{}
+	}
+	coverage := float64(len(seen)) / float64(total)
+	if coverage > 1 {
+		coverage = 1
+	}
+	if len(logs) == 0 {
+		return 0, []Gap{}, false
+	}
+	if len(successes) == 0 {
+		return 0, []Gap{{From: from, To: to}}, true
+	}
+	gaps := make([]Gap, 0)
+	for i := 1; i < len(successes); i++ {
+		interval := successes[i-1].IntervalSecond
+		if successes[i].IntervalSecond > interval {
+			interval = successes[i].IntervalSecond
+		}
+		if interval <= 0 {
+			interval = 60
+		}
+		if successes[i].PolledAt-successes[i-1].PolledAt > int64(3*interval) {
+			gaps = append(gaps, Gap{From: successes[i-1].PolledAt, To: successes[i].PolledAt})
+		}
+	}
+	return coverage, gaps, true
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(target); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return false
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return false
+	}
+	return true
+}
+
+func bearerMatches(r *http.Request, key string) bool {
+	header := strings.TrimSpace(r.Header.Get("Authorization"))
+	const prefix = "bearer "
+	if len(header) <= len(prefix) || !strings.EqualFold(header[:len(prefix)], prefix) {
+		return false
+	}
+	token := strings.TrimSpace(header[len(prefix):])
+	return subtle.ConstantTimeCompare([]byte(token), []byte(key)) == 1
+}
+
+func writeServerError(w http.ResponseWriter, r *http.Request, err error) {
+	slog.Error("ranking request failed", "path", r.URL.Path, "error", err)
+	writeJSONError(w, http.StatusInternalServerError, "internal", "internal server error")
+}
+
+type errorBody struct {
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func writeJSONError(w http.ResponseWriter, status int, code, message string) {
+	var body errorBody
+	body.Error.Code = code
+	body.Error.Message = message
+	writeJSON(w, status, body)
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if value == nil {
+		return
+	}
+	_ = json.NewEncoder(w).Encode(value)
+}
