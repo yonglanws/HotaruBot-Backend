@@ -25,11 +25,14 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 
 	s.mux.Handle("GET /v1/status", s.auth(http.HandlerFunc(s.handleStatus)))
 	s.mux.Handle("GET /v1/openplatform/invite", s.auth(http.HandlerFunc(s.handleOpenPlatformInvite)))
 	s.mux.Handle("GET /v1/profile/{region}/{profileID}", s.auth(http.HandlerFunc(s.handleProfile)))
 	s.mux.Handle("GET /v1/profile/{region}/{profileID}/card/{page}", s.auth(http.HandlerFunc(s.handleProfileCard)))
+	s.mux.Handle("GET /v1/profiles/{region}", s.auth(http.HandlerFunc(s.handleProfiles)))
+	s.mux.Handle("GET /v1/player/{region}/{playerID}/favorites", s.auth(http.HandlerFunc(s.handleFavorites)))
 	s.mux.Handle("GET /v1/event/{region}/{eventID}/ranking", s.auth(http.HandlerFunc(s.handleEventRanking)))
 	s.mux.Handle("GET /v1/event/{region}/{eventID}/deck/{playerID}", s.auth(http.HandlerFunc(s.handleEventDeck)))
 	s.mux.Handle("GET /v1/gacha/{region}/{gachaID}/rates", s.auth(http.HandlerFunc(s.handleGachaRates)))
@@ -40,6 +43,7 @@ func (s *Server) routes() {
 	s.mux.Handle("DELETE /v1/bindings/{bindingID}", s.auth(http.HandlerFunc(s.handleDeleteBinding)))
 
 	s.mux.Handle("POST /v1/saves/import", s.auth(http.HandlerFunc(s.handleImportSave)))
+	s.mux.Handle("GET /v1/saves/progression/{bindingID}", s.auth(http.HandlerFunc(s.handleSaveProgression)))
 	s.mux.Handle("GET /v1/inventory/{bindingID}", s.auth(http.HandlerFunc(s.handleInventory)))
 
 	s.mux.Handle("POST /v1/deck/jobs", s.auth(http.HandlerFunc(s.handleCreateDeckJob)))

@@ -103,6 +103,7 @@ func newTestServer(t *testing.T, provider *stubProvider, mutate ...func(*config.
 		t.Fatal(err)
 	}
 	svc := service.New(cfg, st, cache.New(st), box, provider)
+	t.Cleanup(svc.Close)
 	server := httptest.NewServer(New(cfg, svc).Handler())
 	t.Cleanup(server.Close)
 	return server, cfg
@@ -145,6 +146,52 @@ func TestHealthIsPublic(t *testing.T) {
 	resp, body := request(t, server.Client(), http.MethodGet, server.URL+"/healthz", "", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+}
+
+func TestReadyzReportsReady(t *testing.T) {
+	server, _ := newTestServer(t, &stubProvider{})
+	resp, body := request(t, server.Client(), http.MethodGet, server.URL+"/readyz", "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+	if !bytes.Contains(body, []byte(`"ready"`)) {
+		t.Fatalf("unexpected body: %s", body)
+	}
+}
+
+func TestReadyzReportsUnavailableWhenStoreClosed(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Config{
+		DataDir:                dir,
+		DBPath:                 filepath.Join(dir, "test.db"),
+		APIKey:                 "test-key",
+		UpstreamMode:           "gateway",
+		UpstreamTimeout:        5 * time.Second,
+		UpstreamMaxConcurrency: 1,
+	}
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := secret.New("", filepath.Join(dir, "save.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := service.New(cfg, st, cache.New(st), box, &stubProvider{})
+	t.Cleanup(svc.Close)
+	server := httptest.NewServer(New(cfg, svc).Handler())
+	t.Cleanup(server.Close)
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, body := request(t, server.Client(), http.MethodGet, server.URL+"/readyz", "", nil)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+	if !bytes.Contains(body, []byte("not_ready")) {
+		t.Fatalf("unexpected body: %s", body)
 	}
 }
 
@@ -310,4 +357,53 @@ func TestDeckCatalogProxiesAndCaches(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for bad region, got %d", resp.StatusCode)
 	}
+}
+
+func TestProfilesFavoritesAndSaveProgressionEndpoints(t *testing.T) {
+	provider := &stubProvider{
+		profile: []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111111","name":"Tomori"}}`),
+		save: gzipJSON(t, map[string]any{
+			"_player": map[string]any{
+				"_profileId":  21111111111,
+				"_characters": []any{map[string]any{"_masterId": 10, "_exp": 800}},
+			},
+		}),
+	}
+	server, _ := newTestServer(t, provider)
+
+	resp, body := request(t, server.Client(), http.MethodGet, server.URL+"/v1/profiles/tw?accountIds=21111111111", "test-key", nil)
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte("players")) {
+		t.Fatalf("profiles status=%d body=%s", resp.StatusCode, body)
+	}
+	resp, body = request(t, server.Client(), http.MethodGet, server.URL+"/v1/player/tw/player-1/favorites", "test-key", nil)
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte("totalFavorite")) {
+		t.Fatalf("favorites status=%d body=%s", resp.StatusCode, body)
+	}
+
+	resp, body = request(t, server.Client(), http.MethodPost, server.URL+"/v1/bindings", "test-key", map[string]any{
+		"platform":       "qq",
+		"platformUserId": "u1",
+		"region":         "tw",
+		"profileId":      "21111111111",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create binding status=%d body=%s", resp.StatusCode, body)
+	}
+	var binding struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(body, &binding); err != nil {
+		t.Fatal(err)
+	}
+	resp, body = request(t, server.Client(), http.MethodGet, server.URL+"/v1/saves/progression/"+strconvFormat(binding.ID)+"?autoImport=1", "test-key", nil)
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"10":800`)) {
+		t.Fatalf("progression status=%d body=%s", resp.StatusCode, body)
+	}
+}
+
+func strconvFormat(v int64) string {
+	return json.Number(string(bytes.TrimSpace([]byte(func() string {
+		b, _ := json.Marshal(v)
+		return string(b)
+	}())))).String()
 }

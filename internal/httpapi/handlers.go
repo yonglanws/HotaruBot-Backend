@@ -15,6 +15,14 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if err := s.svc.Ready(r.Context()); err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "not_ready", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ready"})
+}
+
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	status, err := s.svc.Status(r.Context())
 	if err != nil {
@@ -58,6 +66,33 @@ func (s *Server) handleProfileCard(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(payload)
+}
+
+func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
+	raw := strings.TrimSpace(r.URL.Query().Get("accountIds"))
+	var ids []string
+	if raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				ids = append(ids, p)
+			}
+		}
+	}
+	payload, err := s.svc.Profiles(r.Context(), r.PathValue("region"), ids)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleFavorites(w http.ResponseWriter, r *http.Request) {
+	payload, err := s.svc.Favorites(r.Context(), r.PathValue("region"), r.PathValue("playerID"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleEventRanking(w http.ResponseWriter, r *http.Request) {
@@ -189,6 +224,35 @@ func (s *Server) handleInventory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, summary)
+}
+
+func parseBoolParam(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) handleSaveProgression(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePositiveInt64(r.PathValue("bindingID"), "bindingId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	q := r.URL.Query()
+	progression, err := s.svc.SaveProgression(
+		r.Context(),
+		id,
+		parseBoolParam(q.Get("refresh")),
+		parseBoolParam(q.Get("autoImport")),
+	)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, progression)
 }
 
 type createDeckJobRequest struct {

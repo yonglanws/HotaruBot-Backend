@@ -31,8 +31,16 @@ services:
     depends_on:
       moenotes-api:
         condition: service_started
+      # The worker is optional (deck jobs report unavailable without it), so do
+      # not block cloud startup on its dataset download / healthcheck.
       haneoka-worker:
         condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     networks: [internal]
 
   # Haneoka WASM deck solver. Downloads and verifies the engine + deck data on
