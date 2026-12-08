@@ -324,3 +324,36 @@ Authorization: Bearer <CLOUD_API_KEY>
 ```
 
 `prefix` 为空时清理过期项；返回 `{"deleted":N}`。
+
+## 榜线历史服务（独立进程，非 cloud）
+
+`moenotes-ranking`（`cmd/moenotes-ranking`）是独立进程，P0 契约如下。cloud 尚未代理
+这些端点（路线图 X-02），插件也还没有对应指令（X-03）。字段语义与完整示例见
+[`ranking-service.md`](ranking-service.md) §4。
+
+- Base URL：`http://moenotes-ranking:8083`。
+- 鉴权：`/v1/*` 用 `Authorization: Bearer <RANKING_API_KEY>`；`/v1/admin/*` 用
+  `RANKING_ADMIN_KEY`；`/healthz`、`/readyz` 不需要鉴权。
+- 错误格式与 cloud 一致：`{"error":{"code":"…","message":"…"}}`。
+- 时间一律 Unix 秒（UTC）；`from`/`to` 也接受 RFC3339。
+- `ranks` 逗号分隔，服务端排序去重，最多 100 个，默认 `1,10,100`。
+- 缓存：`line` `max-age=10`，`history` `max-age=60`，`events` `max-age=300`。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/v1/events/{region}?status=&limit=` | 活动日历；`status` 为 `upcoming`/`ongoing`/`ended`/`all` |
+| GET | `/v1/events/{region}/{eventID}/line?ranks=` | 当前线：点数、1h 增量、时速、`stale`、`missing` |
+| GET | `/v1/events/{region}/{eventID}/history?ranks=&from=&to=&step=` | 历史曲线；`step` 为 `raw`/`5m`/`1h`/`1d` |
+| GET | `/v1/health` | 事件/采样摘要 |
+| GET | `/healthz` / `/readyz` | 进程 / SQLite 探针 |
+| POST | `/v1/admin/events/import` | 导入活动日历（Unix 秒） |
+| PUT | `/v1/admin/tiers/{region}` | 覆盖档位梯子 |
+| POST | `/v1/admin/sampling/{region}/{eventID}` | 手动 `start`/`stop` 采样 |
+
+关键语义：
+
+- `line.tiers[].missing=true` 表示该档位没有样本，`score` 为 `null`；**不返回邻居点数**。
+- `history.gaps` 只来自 `ranking_poll_log`（采样器断档），不受“档位没变化”的心跳影响；
+  没有 poll log 时 `gapsAvailable=false`。
+- `stale` 的判定是 `now - lastSuccessAt > max(3 × interval, 180s)`。
+- 预测/订阅/回测/`/metrics` 尚未实现（P1/P2、X-08）。

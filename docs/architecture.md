@@ -15,6 +15,7 @@
 | AstrBot | 消息平台接入、指令解析、展示 | 现有 .55 |
 | `astrbot_plugin_bdon` | 薄客户端，调 cloud | AstrBot 插件目录 |
 | `ournotes-cloud`（本仓库） | API、缓存、绑定、存档、组卡队列 | Go，Docker/本机 |
+| `moenotes-ranking`（本仓库 `cmd/moenotes-ranking`） | 榜线历史：采样、SQLite、`line`/`history`/`events` | Go，独立进程，内网 `:8083` |
 | `moenotes-api`（自建） | 游戏协议网关 | Docker，内网 |
 | StarMoe Open Platform | 存档下载 + 查询兜底 | bdon.moe（官方） |
 | Haneoka worker（本仓库 `worker/`） | 组卡搜索：WASM 引擎 + 数据集 + 线程池 | Node，Docker/本机，内网 |
@@ -46,6 +47,22 @@
 ```
 
 榜线是共享数据，所有用户读同一份；不要把 `ranks` 拆成每用户请求。
+
+### 榜线历史
+
+```text
+ranking 采样器 → moenotes-api gateway（只走 gateway，默认 0.25 rps）
+  → 解析 rank/point（丢弃玩家名/ID）
+  → ranking.db：变化样本 + 30 分钟心跳 + 每次 poll 一行 poll_log
+插件（X-03）→ cloud /v1/ranking/*（X-02）→ ranking /v1/events/.../line|history
+```
+
+- 历史与实时是两条链路：cloud 的 `/v1/event/.../ranking` 仍是 30 秒缓存的实时快照；
+  `moenotes-ranking` 只提供历史/当前线，不替换它。
+- `line` 的缺失档位返回 `missing:true`，绝不拿相邻档位顶替；`history.gaps` 只来自
+  `ranking_poll_log`，档位心跳不算断档。
+- 采样器与 cloud 共用同一个游戏账号时按 0.25 rps 限速；独立账号可单独配置。
+  详见 [`ranking-service.md`](ranking-service.md) §2.5。
 
 ### 绑定存档
 
@@ -196,11 +213,13 @@ SQLite WAL，四张表：
 - `GET /readyz`：`Ping` SQLite；docker compose 的 cloud healthcheck 用它。
 - `GET /v1/status` / `/v1/admin/status`：缓存命中、组卡队列深度/在跑数、上游
   请求/错误/回退/熔断状态。
+- `moenotes-ranking`：`/healthz`、`/readyz`、`/v1/health`（事件/采样摘要）；
+  Prometheus `/metrics` 属 X-08，尚未实现。
 
 ## 不在本仓库
 
-- `moenotes-ranking` 历史榜线服务（可单独自建，cloud 只需换一个上游 URL）
-- `moenotes-ranking` 设计稿见 [`ranking-service.md`](ranking-service.md)：**远期、独立服务**，当前无实现
+- `moenotes-ranking` 的 P1/P2：预测、订阅、回测、Prometheus 指标（P0 核心已在本仓库
+  `cmd/moenotes-ranking` + `internal/ranking`）
 - 订阅推送/管理后台/压测脚本
 - t2i 渲染模板（沿用现有 AstrBot 渲染）
 - 游戏素材与账号

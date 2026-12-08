@@ -4,7 +4,8 @@
 >
 > 阅读基线：cloud `main`（`a74c7ed`）加 2026-12-09 工作树中的未提交文件；插件 `astrbot_plugin_bdon` v1.10.1 加未提交改动（未 commit）。本文引用的是**工作树当前内容**，不是已发布版本。
 >
-> **落地状态（2026-12-09，Now 阶段）**：N-01..N-09 全部完成，见 §2.5。
+> **落地状态（2026-12-09）**：Now 阶段 N-01..N-09 全部完成，见 §2.5；Next 阶段的 X-01
+> （榜线服务 P0 核心）已完成，见 §2.3 末尾的落地记录。
 >
 > 标注约定：**【事实】** = 本次读到代码/文档或实际运行；**【推断】** = 由代码与运行形态推断，未实测；**【建议】** = 面向维护者的落地建议。工作量单位是**人日**，估算假设 1 名熟悉本仓库的开发者，不含等待活动周期、产品决策与美术时间；这是【推断】，不是实测。
 >
@@ -112,7 +113,7 @@ N-01..N-09 已全部完成；下表只记实际结果与证据，细节见各仓
 
 | ID | 事项 | 目标与交付物 | 依赖 | 主要风险 | 验收标准 | 工作量 |
 |---|---|---|---|---|---|---|
-| **X-01** | 榜线服务 P0 核心（独立 `cmd/moenotes-ranking`，规划） | 按 `ranking-service.md` §8.1 的 P0-1..P0-3 落地：`ranking_events`/`ranking_tiers`/`ranking_samples`/`ranking_sampler_state`/`ranking_poll_log` + 迁移 + 采样器 + `line`/`history`/`events`/`health` API；复用 `internal/upstream`、`internal/model`；独立 SQLite `ranking.db`。 | D-01 选型；gateway 凭据；`moenotes-api` 可用 | 上游不接受多档位、`point` 类型异常、采样挤占查询预算、SQLite 写放大（`ranking-service.md` §8.4 R1/R2/R3/R7）。 | §8.1 中采样/存储/查询部分的验收：3 次轮询写 2 条 change + 1 条 heartbeat；`missing` 不返回邻居点数；`poll_log` 能标出人为断档；新增包测试通过。 | 6–8 人日 |
+| **X-01** | 榜线服务 P0 核心（独立 `cmd/moenotes-ranking`，**已完成 2026-12-09**） | 按 `ranking-service.md` §8.1 的 P0-1..P0-3 落地：`ranking_events`/`ranking_tiers`/`ranking_samples`/`ranking_sampler_state`/`ranking_poll_log` + 迁移 + 采样器 + `line`/`history`/`events`/`health` API；复用 `internal/upstream`、`internal/model`；独立 SQLite `ranking.db`。 | D-01 选型；gateway 凭据；`moenotes-api` 可用 | 上游不接受多档位、`point` 类型异常、采样挤占查询预算、SQLite 写放大（`ranking-service.md` §8.4 R1/R2/R3/R7）。 | §8.1 中采样/存储/查询部分的验收：3 次轮询写 2 条 change + 1 条 heartbeat；`missing` 不返回邻居点数；`poll_log` 能标出人为断档；新增包测试通过。 | 6–8 人日 |
 | **X-02** | cloud 代理 `/v1/ranking/*` | 新增 ranking 客户端、`RANKING_BASE`/`RANKING_API_KEY` 等配置（`ranking-service.md` §6.1）、路由、缓存键、错误映射与轻量熔断；`RANKING_BASE` 为空时 503 `ranking_disabled`；旧 `/v1/event/.../ranking` 保持不变。 | X-01 | 超时被错误映射成 502（需显式 504）；鉴权与缓存键排序；新旧端点语义混淆。 | 404/429/503/504 映射符合 §6.1；`RANKING_BASE` 空时 503；旧端点行为不变；`docs/api.md` 已更新；测试通过。 | 2–3 人日 |
 | **X-03** | 插件榜线文本输出 | `bdon/cloud.py` 增加 ranking 客户端；`查线`/`榜线历史` 文本输出；ranking 502/503/504 时回退旧 `/v1/event/.../ranking`，400/404 不回退；cloud 不自己回退。 | X-02 | 指令冲突；回退循环；旧端点也失败时的错误文案。 | §8.1 插件验收：新端点失败回退旧端点仍能出文本；旧端点也失败给明确错误；`COMMAND_RE` 不抢词。 | 1–2 人日 |
 | **X-04** | 榜线图 `ranking.html` | 新增 `bdon/templates/ranking.html`（当前不存在，属【规划】）；图优先、文本兜底；默认隐藏玩家名；显示档位/点数/与上一档差值/采样时间。 | X-03；N-07 | 页面高度与数据量；字体成本；默认隐藏名字与现有用户习惯冲突。 | 图能出且文本兜底；默认不显示玩家名；`rendering.md` A1/A2 仍满足；测试通过。 | 2 人日 |
@@ -123,6 +124,24 @@ N-01..N-09 已全部完成；下表只记实际结果与证据，细节见各仓
 | **X-09** | CI 与测试补强 | 增加 ranking 采样/缺口/排序去重测试、限速测试、`:memory:` 用例、渲染体积预算测试；评估跨仓库插件契约测试（定时或手动触发）。 | X-01..X-08 | 跨仓库 CI 需要凭据；测试运行时间变长。 | CI 的 `go test -race`、`node --test` 通过；新增测试覆盖上述分支；插件 pytest 通过。 | 2–3 人日 |
 
 > X-01..X-03 加 X-09 中的 P0 测试合计约 10–14 人日，与 `ranking-service.md` §8.1 的 P0 估算一致；X-04..X-08 属于 P1/运维增强，不计入这个数。
+
+**X-01 落地记录（2026-12-09）**：P0-1..P0-3 的服务端部分完成。
+
+- 代码：`cmd/moenotes-ranking` + `internal/ranking`（`store.go`、`config.go`、`sampler.go`、
+  `api.go`、`parse.go`、`maintenance.go`）。
+- 存储：5 张 P0 表（`ranking_events`/`ranking_tiers`/`ranking_samples`/`ranking_sampler_state`/
+  `ranking_poll_log`）+ `schema_migrations`；独立 `ranking.db`，写池 1 条、读池 4 条。
+- 采样：固定 34 档、`RANKING_MAX_RPS=0.25` 令牌桶、可重试错误退避、只写变化 + 30 分钟心跳、
+  每次 poll 写 `ranking_poll_log`；手动 `start`/`stop` 走 `next_due_at`。
+- API：`GET /v1/events/{region}`、`.../line`、`.../history`、`/v1/health`；管理
+  `POST /v1/admin/events/import`、`PUT /v1/admin/tiers/{region}`、
+  `POST /v1/admin/sampling/{region}/{eventID}`；Bearer 鉴权与统一错误格式。
+- 验收：`TestSampleEventWritesChangeAndHeartbeat`（3 次轮询 → 2 change + 1 heartbeat）、
+  `TestLineMissingDoesNotBorrowNeighbour`、`TestHistoryGapsFromPollLog`、
+  `TestHistoryWithoutPollLogMarksGapsUnavailable`、`TestAdminSampling` 等通过；
+  `go test ./internal/ranking` 与全量 `go test ./...` 通过。
+- 未做：cloud 代理（X-02）、插件文本输出（X-03）、`/metrics`（X-08）、预测/订阅/回测（P1/P2）。
+  配置模板在 `deploy/ranking.env.example`，运行说明在 `docs/deployment.md` §9。
 
 **Next 阶段出口（90 天检查表）**：
 

@@ -50,7 +50,8 @@ ournotes-cloud（本仓库）
 
 ```text
 HotaruBot/
-├── cmd/ournotes-cloud/main.go     # 唯一入口：加载配置、装配、等信号
+├── cmd/ournotes-cloud/main.go     # cloud 入口：加载配置、装配、等信号
+├── cmd/moenotes-ranking/main.go   # 榜线历史服务入口：采样器 + 只读 API
 ├── internal/
 │   ├── bootstrap/app.go           # 组合根：store/key/router/service/httpapi + 维护循环
 │   ├── config/config.go           # 环境变量（.env 优先）→ Config
@@ -58,6 +59,7 @@ HotaruBot/
 │   ├── service/                   # 业务层：query / binding / save / save_progression / deck
 │   ├── store/                     # SQLite：store.go、bindings.go、saves.go、cache_store.go、deck_jobs.go
 │   ├── cache/cache.go             # 两级 TTL 缓存 + singleflight
+│   ├── ranking/                   # 榜线服务：store/config/sampler/api/parse（独立 SQLite）
 │   ├── secret/secret.go           # 存档 AES-256-GCM
 │   ├── upstream/                  # httpclient / gateway / openplatform / router / circuit
 │   └── model/model.go             # 领域模型、region 与 profile ID 规则
@@ -65,7 +67,7 @@ HotaruBot/
 │   ├── src/{server,pool,thread,engine,runtime,adapter,catalog,config}.mjs
 │   ├── scripts/smoke.mjs
 │   └── test/{adapter,runtime}.test.mjs
-├── deploy/                        # docker-compose、.env.example、moenotes-api 配置模板
+├── deploy/                        # docker-compose、.env.example、ranking.env.example、moenotes-api 配置模板
 ├── docs/                          # api / architecture / deployment / 对标、设计、审计
 ├── scripts/                       # check.sh、build.sh、dev.sh
 ├── .github/workflows/ci.yml       # Go + worker 两段 CI
@@ -80,6 +82,7 @@ HotaruBot/
 | `internal/service` | 参数校验、region 归一化、缓存键、上游调用、存档导入/派生、组卡任务与 worker 池 | `service.New`（`internal/service/service.go:66`） |
 | `internal/store` | SQLite 读写池、四张表、按领域拆分的 CRUD | `store.Open`（`internal/store/store.go:28`） |
 | `internal/cache` | L1 LRU（512 条 / 单条 2 MiB / 总 64 MiB）+ L2 SQLite + 按 key singleflight | `Cache.FetchJSON`（`internal/cache/cache.go:88`） |
+| `internal/ranking` | 榜线历史：独立 SQLite（5 张 P0 表）、gateway 采样器、`events`/`line`/`history`/`health` API | `ranking.Open`、`NewSampler`、`NewServer`（`internal/ranking/store.go`、`sampler.go`、`api.go`） |
 | `internal/secret` | AES-256-GCM 加密存档；密钥来自 `SAVE_ENCRYPTION_KEY` 或 `DATA_DIR/save.key` | `secret.New`（`internal/secret/secret.go:22`） |
 | `internal/upstream` | 网关 / 开放平台两个 Provider、hybrid 路由、熔断、错误分类 | `upstream.NewRouter`（`internal/upstream/router.go:39`） |
 | `internal/model` | `Binding`、`Profile`、`InventorySummary`、`SaveProgression`、`DeckJob`；region 与 ID 校验 | `model.NormalizeRegion`（`internal/model/model.go:163`） |
@@ -237,6 +240,22 @@ python -m pytest tests -q
   留空继承、显式 `0` 关闭）。三者都由 `overrideRPS` 解析，**非数字或负值启动即报错**，
   不会静默退化成无限速（`internal/config/config.go`）。
 - 改限速相关配置要同步 `deploy/.env.example` 与 `docs/deployment.md`。
+
+### 4.4.2 榜线服务采样（`internal/ranking`）
+
+- 独立进程 `cmd/moenotes-ranking`，独立 SQLite `ranking.db`；**不要**把它塞进 cloud 的
+  `internal/store`（cloud 的写池只有 1 条连接，见 §4.8）。
+- 采样只走 `upstream.Gateway`，不走 Open Platform；令牌桶默认 `0.25 rps`
+  （`RANKING_MAX_RPS`），与 cloud 共用游戏账号时给用户查询留余量。
+- 只写变化 + 每 30 分钟心跳（`RANKING_HEARTBEAT`）；每次 poll 必写 `ranking_poll_log`，
+  `history.gaps` 只从 poll log 计算，档位心跳不算断档。
+- `line` 缺失档位返回 `missing:true`，**不拿相邻档位顶替**；样本只存 rank/score，
+  不存玩家名/ID。
+- 失败退避：可重试错误按 `5s × 2^(n-1)`、上限 300 秒；`RANKING_RETRY_MAX` 只控制单次
+  采样内部的重试次数。频率自适应见 `docs/ranking-service.md` §2.6。
+- 时间一律 Unix 秒；`from`/`to` 接受 RFC3339，但入库只用 Unix 秒。
+- 改配置同步 `deploy/ranking.env.example` 与 `docs/deployment.md`；改 API 同步
+  `docs/api.md` 与 `docs/ranking-service.md`。
 
 ### 4.5 存档 AES-256-GCM 与明文生命周期
 
@@ -540,8 +559,12 @@ race，需要先装 MinGW/GCC 并设 `CGO_ENABLED=1`，但项目不要求这样�
   改成缓存空值（会把 404 永久化）。
 - **`Save` 不走网关**：网关的 `Save` 是 `501 unsupported`；走错会得到 502/501。
 - **队列满不是 500**：它是 429 + `Retry-After`，任务已标记 `failed`；客户端应提示稍后重试。
-- **工作树中的对标/设计/审计文档**（`docs/comparison-haruki.md`、`docs/ranking-service.md`、
-  `docs/rendering.md`）未纳入版本控制；不要把它们当权威架构文档引用。
+- **设计与审计文档**（`docs/comparison-haruki.md`、`docs/ranking-service.md`、
+  `docs/rendering.md`、`docs/roadmap.md`）已纳入版本控制，但仍是分析与计划，不是架构契约；
+  与代码冲突时以代码为准，并在同一次改动里更新文档。
+- **榜线服务不要复用 cloud 的 `internal/store`**：它有独立的 `ranking.db` 与迁移
+  （`internal/ranking/store.go`）。`history` 的 `1h`/`1d` 当前直接从 `ranking_samples`
+  聚合，没有 `ranking_tier_hourly`/`daily` 表；P1 引入汇总表时再切换。
 - **模块路径**是 `hotarubot/ournotes-cloud`；新增包按 `internal/<domain>` 放，不要引入
   循环依赖（`service` 依赖 `store`/`cache`/`secret`/`upstream`/`model`，反向不依赖）。
 
@@ -557,6 +580,8 @@ race，需要先装 MinGW/GCC 并设 `CGO_ENABLED=1`，但项目不要求这样�
 - [ ] `D:/Users/桌面/mzkbot/HotaruBot/.toolchain/go/bin/go.exe -C D:/Users/桌面/mzkbot/HotaruBot fmt ./...`
       无输出（有输出说明有文件被格式化，提交格式化结果）；不要在本机用 `gofmt -l .`（见 §7.5）
 - [ ] 改了 `worker/`：`cd D:/Users/桌面/mzkbot/HotaruBot/worker && node --test "test/*.test.mjs"`
+- [ ] 改了 `internal/ranking` 或 `cmd/moenotes-ranking`：`go test ./internal/ranking` 通过；
+      配置/API 变更同步 `deploy/ranking.env.example`、`docs/api.md`、`docs/deployment.md`
 - [ ] 改了 API 契约：插件仓库 `python -m pytest tests -q` 仍通过，且 `docs/api.md` 已更新
 - [ ] 改了缓存/队列/配置：`deploy/.env.example`、`docs/architecture.md`、`docs/deployment.md`
       已同步
@@ -581,10 +606,10 @@ race，需要先装 MinGW/GCC 并设 `CGO_ENABLED=1`，但项目不要求这样�
 | [`deploy/moenotes-api/README.md`](deploy/moenotes-api/README.md) | 自建 `moenotes-api` 的配置与账号 |
 | [`worker/README.md`](worker/README.md) | worker 接口、`goal.kind`、环境变量、许可与署名 |
 | [`worker/NOTICE`](worker/NOTICE) | Haneoka 引擎的许可与署名义务 |
-| [`docs/comparison-haruki.md`](docs/comparison-haruki.md) | 与 Haruki/lunabot/moebot 的对标分析（工作树文件，未提交） |
-| [`docs/ranking-service.md`](docs/ranking-service.md) | `moenotes-ranking` 榜线服务设计稿（远期计划，不是现状；工作树文件，未提交） |
-| [`docs/rendering.md`](docs/rendering.md) | 插件渲染系统审计与优化建议（工作树文件，未提交） |
-| [`docs/roadmap.md`](docs/roadmap.md) | Now/Next/Later 路线图、里程碑、验收标准与风险（工作树文件，未提交） |
+| [`docs/comparison-haruki.md`](docs/comparison-haruki.md) | 与 Haruki/lunabot/moebot 的对标分析 |
+| [`docs/ranking-service.md`](docs/ranking-service.md) | `moenotes-ranking` 榜线服务设计（P0 已落地，P1/P2 仍为设计） |
+| [`docs/rendering.md`](docs/rendering.md) | 插件渲染系统审计与优化建议 |
+| [`docs/roadmap.md`](docs/roadmap.md) | Now/Next/Later 路线图、里程碑、验收标准与风险 |
 | [`LICENSE`](LICENSE) | 本仓库 MIT；Haneoka 引擎另行遵守 AGPL-3.0-only |
 
 插件仓库的协作说明在

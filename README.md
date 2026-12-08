@@ -150,13 +150,14 @@ export GOTOOLCHAIN=local
 - ✅ 组卡参数：平均/最高、时间上限、准确率、固定/排除卡、多曲、房间、激奏名次
 - ✅ 组卡结果页（曲绘/乐队配色、最佳卡组、候选表、成员+支援卡面）与一键出图
 - ✅ cloud 侧组卡并发上限、重启恢复、旧任务回收
-- ⏳ 历史榜线服务（可接自建 `moenotes-ranking`）
-- ⏳ 订阅推送、管理后台、压测
+- ✅ 榜线历史核心服务 `moenotes-ranking`：独立进程、采样器、`events`/`line`/`history`/`health`
+  （cloud 代理与插件指令属 X-02/X-03，尚未接线）
+- ⏳ 榜线预测/订阅、管理后台、压测
 
 ## 设计与规划
 
 - [docs/comparison-haruki.md](docs/comparison-haruki.md)：与 Haruki / lunabot / moebot-sekai 的体验对标分析
-- [docs/ranking-service.md](docs/ranking-service.md)：`moenotes-ranking` 榜线服务设计稿（远期、独立服务）
+- [docs/ranking-service.md](docs/ranking-service.md)：`moenotes-ranking` 榜线服务设计（P0 已落地，P1/P2 仍为设计）
 - [docs/rendering.md](docs/rendering.md)：插件渲染系统审计与优化建议
 - [docs/roadmap.md](docs/roadmap.md)：分阶段路线图与工作量估算
 - [AGENTS.md](AGENTS.md)：仓库协作说明（面向 AI 助手与维护者）

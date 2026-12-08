@@ -1,10 +1,14 @@
 # 榜线服务（`moenotes-ranking`）设计
 
-> **状态**：设计稿，远期计划。当前仓库没有 `moenotes-ranking` 的实现；`README.md:153` 把它列为待办，`docs/architecture.md:186-190` 把它列为“不在本仓库”。本文描述的是落地时应新建的独立服务，不是现状。
+> **状态**：P0 核心已落地（2026-12-09）：`cmd/moenotes-ranking` + `internal/ranking` 提供
+> 5 张 P0 表、采样器与 `events`/`line`/`history`/`health` API（含 `admin/events/import`、
+> `admin/tiers`、`admin/sampling`）。预测、订阅、回测、Prometheus 指标仍是设计稿（P1/P2）。
+> 实现与本文的差异集中在 §8.1 末尾的“P0 落地差异”。
 >
 > **证据约定**：【事实】= 本次读到的代码/文档/数据；【推断】= 由现状推导、未实测；【建议】= 设计选择。JSON 里的数字均为**格式示例**；环境变量、DDL 默认值与标“建议默认值”的数字是设计参数，不是生产数据。
 >
-> **路径约定**：本文引用的“现有路径”均已核对存在；标 **【规划】** 的包、文件、表、端点尚未创建，落地时按本文新建。密钥只写环境变量名，不写值。
+> **路径约定**：本文引用的“现有路径”均已核对存在；标 **【规划】** 的包、文件、表、端点
+> 在 P0 中已按 §8.1 落地一部分，尚未落地的仍按本文新建。密钥只写环境变量名，不写值。
 >
 > **与现有 cloud 的关系**：cloud 的 `GET /v1/event/{region}/{eventId}/ranking` 继续保留，作为实时榜线的降级路径；`moenotes-ranking` 只新增“历史 + 预测 + 订阅”，不替换它。
 
@@ -1606,6 +1610,19 @@ groups:
 - `history` 的 `gaps` 能标出人为制造的成功 poll 断档（例如停采样 10 分钟）。
 - 插件在 ranking 502/503/504 时回退旧端点，仍能出文本；cloud 不自己回退。
 - `go test -count=1 ./...` 通过；新增包有测试。
+
+**P0 落地差异（2026-12-09）**：
+
+- 已落地 P0-1..P0-3 与 P0-6 的服务端部分（`internal/ranking`、`cmd/moenotes-ranking`）；
+  P0-4/P0-5（cloud 代理、插件输出）属于路线图的 X-02/X-03，尚未开始。
+- `history` 的 `1h`/`1d` 直接从 `ranking_samples` 聚合，未创建 `ranking_tier_hourly` /
+  `ranking_tier_daily`；P1 引入汇总表后再切换。`5m` 同样按 300 秒桶聚合。
+- `no_change` 退避计数只在内存中，重启归零；`interval_seconds` 与 `next_due_at`
+  持久化在 `ranking_sampler_state`。
+- 新增 `RANKING_HEARTBEAT`（默认 `30m`）：连续无变化时按该间隔写心跳。
+- 手动采样用 `ranking_sampler_state.next_due_at` 实现；无日历行的事件由
+  `ActiveEvents` 的 UNION 分支纳入采样，`stop` 把 `next_due_at` 推到远期。
+- `/metrics` 未实现（X-08）；`admin/backtest`、`admin/backup` 未实现（P1/P2）。
 
 ### 8.2 P1：预测、日历、订阅、出图（12–18 人日）
 

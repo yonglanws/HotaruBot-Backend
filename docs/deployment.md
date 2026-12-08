@@ -218,3 +218,34 @@ docker compose logs -f haneoka-worker
 - `moenotes-api` 固定镜像 digest；升级前读 release notes 与 `docs/api-stability.md`。
 - cloud 是单二进制，直接替换镜像；SQLite schema 只做追加。
 - Haneoka 引擎/数据版本与 worker 一起升级。
+
+## 9. 榜线服务（可选，`moenotes-ranking`）
+
+榜线历史是**独立进程**，不替换 cloud 的实时榜线端点。P0 只提供
+`events`/`line`/`history`/`health` 与管理导入；cloud 代理和插件指令属于路线图的
+X-02/X-03，尚未接线，所以目前只能用 `curl` 验证。
+
+```bash
+cd D:/Users/桌面/mzkbot/HotaruBot
+./.toolchain/go/bin/go.exe -C . build -o bin/moenotes-ranking.exe ./cmd/moenotes-ranking
+
+# 本机运行（Git Bash）
+set -a; . deploy/ranking.env; set +a
+./bin/moenotes-ranking.exe
+```
+
+- 配置模板：`deploy/ranking.env.example`；复制成 `deploy/ranking.env`（已被
+  `.gitignore` 忽略）。密钥只写变量名，不要贴进聊天或提交。
+- 端口默认 `:8083`，只绑内网；`RANKING_API_KEY` 必填，`RANKING_ADMIN_KEY` 为空时
+  管理端点返回 403。`RANKING_GATEWAY_KEY` 为空时服务仍可读历史，但采样器不启动。
+- 数据文件：`$RANKING_DATA_DIR/ranking.db`（WAL）。备份与 cloud 一样要停机或
+  用 `VACUUM INTO`；`ranking.db-wal` / `ranking.db-shm` 不要单独拷。
+- 采样预算：默认 `RANKING_MAX_RPS=0.25`，与 cloud 共用同一个游戏账号的 1 req/s；
+  采样器只走 gateway，不消耗开放平台配额。
+- 活动日历：`POST /v1/admin/events/import`（Admin key）导入 Unix 秒；没有
+  `startAt`/`endAt` 的活动不要导入。`rankingEnabled=false` 的活动不采样。
+- 手动采样：`POST /v1/admin/sampling/{region}/{eventID}`，`{"action":"start"}` /
+  `{"action":"stop"}`；`stop` 只停新采样，不删历史。
+- 观测：`GET /healthz`（进程）、`GET /readyz`（SQLite）、`GET /v1/health`
+  （采样摘要，需要 API key）。Prometheus `/metrics` 属 X-08，尚未实现。
+
