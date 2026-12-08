@@ -48,7 +48,9 @@ func (f *fakeProvider) Favorites(context.Context, string, string) (json.RawMessa
 	return json.RawMessage(`{"totalFavorite":1}`), nil
 }
 
-func (f *fakeProvider) EventRanking(context.Context, string, int64, []int) (json.RawMessage, error) {
+func (f *fakeProvider) EventRanking(_ context.Context, _ string, _ int64, ranks []int) (json.RawMessage, error) {
+	f.rankingHits++
+	f.rankingCalls = append(f.rankingCalls, append([]int(nil), ranks...))
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -183,6 +185,71 @@ func TestEventRankingPassesThrough(t *testing.T) {
 	}
 	if _, err := svc.EventRanking(context.Background(), "tw", 42, []int{0}); err == nil {
 		t.Fatal("expected validation error for rank 0")
+	}
+}
+
+func TestEventRankingCanonicalizesRanks(t *testing.T) {
+	fake := &fakeProvider{rankingJSON: []byte(`{"ranking":[{"rank":1,"point":100},{"rank":10,"point":90},{"rank":100,"point":80}]}`)}
+	svc, _ := newTestService(t, fake)
+	ctx := context.Background()
+
+	if _, err := svc.EventRanking(ctx, "tw", 42, []int{10, 1, 100}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.EventRanking(ctx, "tw", 42, []int{1, 10, 100}); err != nil {
+		t.Fatal(err)
+	}
+	if fake.rankingHits != 1 {
+		t.Fatalf("expected one upstream call for both orderings, got %d", fake.rankingHits)
+	}
+
+	// Duplicates collapse into the same canonical key as well.
+	if _, err := svc.EventRanking(ctx, "tw", 42, []int{100, 1, 1, 10}); err != nil {
+		t.Fatal(err)
+	}
+	if fake.rankingHits != 1 {
+		t.Fatalf("expected duplicates to hit the same cache entry, got %d calls", fake.rankingHits)
+	}
+
+	// The caller's slice must not be reordered in place.
+	input := []int{10, 1, 100}
+	if _, err := svc.EventRanking(ctx, "tw", 43, input); err != nil {
+		t.Fatal(err)
+	}
+	if input[0] != 10 || input[1] != 1 || input[2] != 100 {
+		t.Fatalf("input slice was mutated: %v", input)
+	}
+
+	if len(fake.rankingCalls) == 0 {
+		t.Fatal("expected recorded ranking calls")
+	}
+	for _, call := range fake.rankingCalls {
+		if len(call) != 3 || call[0] != 1 || call[1] != 10 || call[2] != 100 {
+			t.Fatalf("upstream received non-canonical ranks: %v", call)
+		}
+	}
+}
+
+func TestCanonicalRanks(t *testing.T) {
+	cases := []struct {
+		in   []int
+		want []int
+	}{
+		{nil, []int{}},
+		{[]int{10, 1, 100}, []int{1, 10, 100}},
+		{[]int{5, 5, 5}, []int{5}},
+		{[]int{2, 1}, []int{1, 2}},
+	}
+	for _, tc := range cases {
+		got := canonicalRanks(tc.in)
+		if len(got) != len(tc.want) {
+			t.Fatalf("canonicalRanks(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Fatalf("canonicalRanks(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+		}
 	}
 }
 

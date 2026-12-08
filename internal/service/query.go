@@ -142,6 +142,11 @@ func (s *Service) EventRanking(ctx context.Context, region string, eventID int64
 			return nil, &ValidationError{Field: "ranks", Message: "every value must be positive"}
 		}
 	}
+	// Canonicalize order and drop duplicates so [10,1,100], [1,10,100] and
+	// [1,1,10,100] share one cache entry and the upstream response always matches
+	// the key it was cached under. Upstream returns one entry per rank with its
+	// own "rank" field, so neither order nor duplicates matter to callers.
+	ranks = canonicalRanks(ranks)
 	key := cache.Key("event", r, fmt.Sprintf("%d", eventID), joinInts(ranks))
 	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLEvent, func(ctx context.Context) ([]byte, error) {
 		return s.upstream.EventRanking(ctx, r, eventID, ranks)
@@ -296,4 +301,20 @@ func joinInts(values []int) string {
 		parts = append(parts, fmt.Sprintf("%d", v))
 	}
 	return strings.Join(parts, ",")
+}
+
+// canonicalRanks returns a sorted, de-duplicated copy. The input slice is left
+// untouched because callers may still hold it.
+func canonicalRanks(ranks []int) []int {
+	sorted := make([]int, len(ranks))
+	copy(sorted, ranks)
+	sort.Ints(sorted)
+	out := sorted[:0]
+	for i, rank := range sorted {
+		if i > 0 && rank == sorted[i-1] {
+			continue
+		}
+		out = append(out, rank)
+	}
+	return out
 }
