@@ -1,0 +1,466 @@
+package ranking
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand"
+	"sync"
+	"time"
+
+	"golang.org/x/time/rate"
+
+	"hotarubot/ournotes-cloud/internal/upstream"
+)
+
+// RankingProvider is the single upstream call the sampler needs. Gateway
+// satisfies it; the sampler never talks to the Open Platform.
+type RankingProvider interface {
+	EventRanking(ctx context.Context, region string, eventID int64, ranks []int) (json.RawMessage, error)
+}
+
+// SamplerConfig holds the scheduling knobs. Zero durations fall back to the
+// documented defaults so a zero value still behaves.
+type SamplerConfig struct {
+	Tiers           []int
+	DefaultInterval time.Duration
+	FastInterval    time.Duration
+	FinalInterval   time.Duration
+	MinInterval     time.Duration
+	MaxInterval     time.Duration
+	Heartbeat       time.Duration
+	MaxRetries      int
+	RetryBase       time.Duration
+	MaxRPS          float64
+	Workers         int
+	JitterRatio     float64
+}
+
+// Sampler polls the gateway for active events, writes change-only samples plus
+// a periodic heartbeat, and records one poll log row per attempt.
+type Sampler struct {
+	store    *Store
+	provider RankingProvider
+	cfg      SamplerConfig
+	now      func() time.Time
+	limiter  *rate.Limiter
+	logger   *slog.Logger
+	sem      chan struct{}
+
+	mu       sync.Mutex
+	busy     map[string]struct{}
+	noChange map[string]int
+	sampleWG sync.WaitGroup
+}
+
+func NewSampler(store *Store, provider RankingProvider, cfg SamplerConfig, logger *slog.Logger) *Sampler {
+	cfg = normalizeSamplerConfig(cfg)
+	if logger == nil {
+		logger = slog.Default()
+	}
+	var limiter *rate.Limiter
+	if cfg.MaxRPS > 0 {
+		limiter = rate.NewLimiter(rate.Limit(cfg.MaxRPS), 1)
+	}
+	return &Sampler{
+		store:    store,
+		provider: provider,
+		cfg:      cfg,
+		now:      time.Now,
+		limiter:  limiter,
+		logger:   logger,
+		sem:      make(chan struct{}, cfg.Workers),
+		busy:     make(map[string]struct{}),
+		noChange: make(map[string]int),
+	}
+}
+
+func normalizeSamplerConfig(cfg SamplerConfig) SamplerConfig {
+	if len(cfg.Tiers) == 0 {
+		cfg.Tiers = CopyRanks(DefaultTiers)
+	}
+	if cfg.DefaultInterval <= 0 {
+		cfg.DefaultInterval = 60 * time.Second
+	}
+	if cfg.FastInterval <= 0 {
+		cfg.FastInterval = 30 * time.Second
+	}
+	if cfg.FinalInterval <= 0 {
+		cfg.FinalInterval = 15 * time.Second
+	}
+	if cfg.MinInterval <= 0 {
+		cfg.MinInterval = 10 * time.Second
+	}
+	if cfg.MaxInterval <= 0 {
+		cfg.MaxInterval = 300 * time.Second
+	}
+	if cfg.Heartbeat < 0 {
+		cfg.Heartbeat = 0
+	}
+	if cfg.RetryBase <= 0 {
+		cfg.RetryBase = 5 * time.Second
+	}
+	if cfg.Workers < 1 {
+		cfg.Workers = 1
+	}
+	return cfg
+}
+
+// Run schedules active events until ctx is cancelled. It never returns before
+// in-flight samples finish.
+func (s *Sampler) Run(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			s.sampleWG.Wait()
+			return
+		case <-ticker.C:
+			s.tick(ctx)
+		}
+	}
+}
+
+func (s *Sampler) tick(ctx context.Context) {
+	now := s.now().Unix()
+	events, err := s.store.ActiveEvents(ctx, now)
+	if err != nil {
+		s.logger.Error("ranking: list active events", "error", err)
+		return
+	}
+	for _, event := range events {
+		key := eventKey(event.Region, event.EventID)
+		state, ok, err := s.store.State(ctx, event.Region, event.EventID)
+		if err != nil {
+			s.logger.Error("ranking: load sampler state", "region", event.Region, "event_id", event.EventID, "error", err)
+			continue
+		}
+		if ok && state.NextDueAt > now {
+			continue
+		}
+		if !s.markBusy(key) {
+			continue
+		}
+		s.sampleWG.Add(1)
+		go func(event Event, key string) {
+			defer s.sampleWG.Done()
+			defer s.unmarkBusy(key)
+			select {
+			case s.sem <- struct{}{}:
+				defer func() { <-s.sem }()
+			case <-ctx.Done():
+				return
+			}
+			if err := s.SampleEvent(ctx, event); err != nil {
+				s.logger.Warn("ranking: sample failed", "region", event.Region,
+					"event_id", event.EventID, "error", err)
+			}
+		}(event, key)
+	}
+}
+
+// SampleEvent performs one poll (with retries), writes the poll log, samples
+// and state. It is exported so tests and the admin endpoint can drive a single
+// event deterministically.
+func (s *Sampler) SampleEvent(ctx context.Context, event Event) error {
+	started := time.Now()
+	now := s.now().Unix()
+	tiers := s.tiersFor(ctx, event.Region)
+
+	raw, err := s.fetch(ctx, event, tiers)
+	elapsed := time.Since(started)
+	if err != nil {
+		s.recordPollLog(ctx, event, now, elapsed, len(tiers), 0, "error", upstreamCode(err))
+		s.recordFailure(ctx, event, err, now)
+		return err
+	}
+	scores, anomalies, parseErr := parseRanking(raw)
+	if parseErr != nil {
+		s.recordPollLog(ctx, event, now, elapsed, len(tiers), 0, "error", "parse")
+		s.recordFailure(ctx, event, parseErr, now)
+		return parseErr
+	}
+	s.recordPollLog(ctx, event, now, elapsed, len(tiers), len(scores), "ok", "")
+
+	changed, writeErr := s.recordSamples(ctx, event, scores, anomalies, now)
+	if writeErr != nil {
+		s.logger.Error("ranking: write samples", "region", event.Region, "event_id", event.EventID, "error", writeErr)
+		s.recordFailure(ctx, event, writeErr, now)
+		return writeErr
+	}
+	s.recordSuccess(ctx, event, now, changed)
+	return nil
+}
+
+func (s *Sampler) fetch(ctx context.Context, event Event, tiers []int) (json.RawMessage, error) {
+	attempts := s.cfg.MaxRetries + 1
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		// Every attempt consumes the shared gateway budget, not just the first.
+		if s.limiter != nil {
+			if err := s.limiter.Wait(ctx); err != nil {
+				return nil, err
+			}
+		}
+		raw, err := s.provider.EventRanking(ctx, event.Region, event.EventID, tiers)
+		if err == nil {
+			return raw, nil
+		}
+		lastErr = err
+		if attempt == attempts || !upstream.IsRetryable(err) {
+			break
+		}
+		delay := s.cfg.RetryBase
+		for i := 1; i < attempt && delay < 30*time.Second; i++ {
+			delay *= 2
+		}
+		if delay > 30*time.Second {
+			delay = 30 * time.Second
+		}
+		if !sleepContext(ctx, delay) {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
+}
+
+func (s *Sampler) recordSamples(ctx context.Context, event Event, scores map[int]int64,
+	anomalies map[int]string, now int64) (int, error) {
+	ranks := sortedRanks(scores)
+	if len(ranks) == 0 {
+		return 0, nil
+	}
+	previous, err := s.store.LatestSamples(ctx, event.Region, event.EventID, ranks)
+	if err != nil {
+		return 0, err
+	}
+	lastWrite, err := s.store.MaxSampleAt(ctx, event.Region, event.EventID)
+	if err != nil {
+		return 0, err
+	}
+
+	rows := make([]Sample, 0, len(ranks))
+	changed := 0
+	for _, rank := range ranks {
+		score := scores[rank]
+		old, ok := previous[rank]
+		anomaly := anomalies[rank]
+		if ok && old.Score == score {
+			continue
+		}
+		if ok && score < old.Score {
+			anomaly = joinAnomaly(anomaly, "score_drop")
+		}
+		rows = append(rows, Sample{
+			Region: event.Region, EventID: event.EventID, Rank: rank,
+			Score: score, SampledAt: now, Source: "gateway", Anomaly: anomaly,
+		})
+		changed++
+	}
+
+	if changed == 0 {
+		heartbeatSeconds := int64(s.cfg.Heartbeat / time.Second)
+		if heartbeatSeconds <= 0 || now-lastWrite >= heartbeatSeconds {
+			for _, rank := range ranks {
+				rows = append(rows, Sample{
+					Region: event.Region, EventID: event.EventID, Rank: rank,
+					Score: scores[rank], SampledAt: now, Source: "heartbeat",
+					Anomaly: anomalies[rank],
+				})
+			}
+		}
+	}
+	if len(rows) > 0 {
+		if _, err := s.store.InsertSamples(ctx, rows); err != nil {
+			return changed, err
+		}
+	}
+	return changed, nil
+}
+
+func (s *Sampler) recordSuccess(ctx context.Context, event Event, now int64, changed int) {
+	streak := s.bumpNoChange(event, changed)
+	interval := NextInterval(event.EndAt, now, streak, s.cfg)
+	if s.cfg.JitterRatio > 0 {
+		spread := s.cfg.JitterRatio
+		interval = time.Duration(float64(interval) * (1 + spread*(2*rand.Float64()-1)))
+	}
+	seconds := int(interval / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	state := State{
+		Region: event.Region, EventID: event.EventID,
+		LastAttemptAt: now, LastSuccessAt: now,
+		ConsecutiveFailures: 0, NextDueAt: now + int64(seconds),
+		IntervalSecond: seconds,
+	}
+	if err := s.store.SaveState(ctx, state); err != nil {
+		s.logger.Error("ranking: save sampler state", "region", event.Region, "event_id", event.EventID, "error", err)
+	}
+}
+
+func (s *Sampler) recordFailure(ctx context.Context, event Event, cause error, now int64) {
+	state, ok, err := s.store.State(ctx, event.Region, event.EventID)
+	if err != nil {
+		s.logger.Error("ranking: load sampler state", "region", event.Region, "event_id", event.EventID, "error", err)
+	}
+	if !ok {
+		state = State{Region: event.Region, EventID: event.EventID,
+			IntervalSecond: int(s.cfg.DefaultInterval / time.Second)}
+	}
+	state.LastAttemptAt = now
+	state.ConsecutiveFailures++
+	state.LastError = truncate(cause.Error(), 240)
+	backoff := s.cfg.RetryBase
+	for i := 1; i < state.ConsecutiveFailures && backoff < 300*time.Second; i++ {
+		backoff *= 2
+	}
+	if backoff > 300*time.Second {
+		backoff = 300 * time.Second
+	}
+	state.NextDueAt = now + int64(backoff/time.Second)
+	if err := s.store.SaveState(ctx, state); err != nil {
+		s.logger.Error("ranking: save sampler state", "region", event.Region, "event_id", event.EventID, "error", err)
+	}
+}
+
+func (s *Sampler) recordPollLog(ctx context.Context, event Event, now int64, elapsed time.Duration,
+	requested, returned int, result, code string) {
+	state, ok, _ := s.store.State(ctx, event.Region, event.EventID)
+	interval := int(s.cfg.DefaultInterval / time.Second)
+	if ok && state.IntervalSecond > 0 {
+		interval = state.IntervalSecond
+	}
+	if interval <= 0 {
+		interval = 60
+	}
+	log := PollLog{
+		Region: event.Region, EventID: event.EventID, PolledAt: now,
+		IntervalSecond: interval, DurationMS: elapsed.Milliseconds(),
+		TiersRequested: requested, TiersReturned: returned,
+		Result: result, ErrorCode: code,
+	}
+	if err := s.store.InsertPollLog(ctx, log); err != nil {
+		s.logger.Error("ranking: write poll log", "region", event.Region, "event_id", event.EventID, "error", err)
+	}
+}
+
+func (s *Sampler) tiersFor(ctx context.Context, region string) []int {
+	tiers, err := s.store.Tiers(ctx, region)
+	if err != nil {
+		s.logger.Error("ranking: load tiers", "region", region, "error", err)
+	}
+	if len(tiers) == 0 {
+		tiers = s.cfg.Tiers
+	}
+	return CopyRanks(tiers)
+}
+
+func (s *Sampler) bumpNoChange(event Event, changed int) int {
+	key := eventKey(event.Region, event.EventID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if changed > 0 {
+		s.noChange[key] = 0
+		return 0
+	}
+	s.noChange[key]++
+	return s.noChange[key]
+}
+
+func (s *Sampler) markBusy(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.busy[key]; ok {
+		return false
+	}
+	s.busy[key] = struct{}{}
+	return true
+}
+
+func (s *Sampler) unmarkBusy(key string) {
+	s.mu.Lock()
+	delete(s.busy, key)
+	s.mu.Unlock()
+}
+
+// NextInterval: the time phase wins inside the last 6 hours; outside it, ten
+// unchanged polls double the interval up to the cap.
+func NextInterval(endAt, now int64, noChange int, cfg SamplerConfig) time.Duration {
+	cfg = normalizeSamplerConfig(cfg)
+	remaining := endAt - now
+	var interval time.Duration
+	switch {
+	case endAt > 0 && remaining <= 30*60:
+		interval = cfg.FinalInterval
+	case endAt > 0 && remaining <= 2*60*60:
+		interval = cfg.FastInterval
+	case endAt > 0 && remaining <= 6*60*60:
+		interval = cfg.DefaultInterval
+	case noChange >= 10:
+		interval = cfg.DefaultInterval
+		for i := 0; i < noChange/10 && interval < cfg.MaxInterval; i++ {
+			interval *= 2
+		}
+		if interval > cfg.MaxInterval {
+			interval = cfg.MaxInterval
+		}
+	default:
+		interval = cfg.DefaultInterval
+	}
+	if interval < cfg.MinInterval {
+		interval = cfg.MinInterval
+	}
+	if interval > cfg.MaxInterval {
+		interval = cfg.MaxInterval
+	}
+	return interval
+}
+
+func upstreamCode(err error) string {
+	var upstreamErr *upstream.Error
+	if errors.As(err, &upstreamErr) && upstreamErr.Code != "" {
+		return upstreamErr.Code
+	}
+	return "unknown"
+}
+
+func joinAnomaly(existing, extra string) string {
+	if existing == "" {
+		return extra
+	}
+	return existing + "," + extra
+}
+
+func eventKey(region string, eventID int64) string {
+	return fmt.Sprintf("%s:%d", region, eventID)
+}
+
+func sleepContext(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		return true
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func truncate(value string, limit int) string {
+	if len(value) <= limit {
+		return value
+	}
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	return string(runes[:limit])
+}

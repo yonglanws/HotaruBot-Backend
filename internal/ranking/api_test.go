@@ -1,0 +1,394 @@
+package ranking
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func testServer(t *testing.T, store *Store, clock *fixedClock) *Server {
+	t.Helper()
+	server := NewServer(store, Config{
+		APIKey:         "api-key",
+		AdminKey:       "admin-key",
+		SampleInterval: 60 * time.Second,
+	}, discardLogger())
+	server.now = clock.Now
+	server.started = clock.Now()
+	return server
+}
+
+func request(t *testing.T, handler http.Handler, method, path, body, key string) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, req)
+	return recorder
+}
+
+func TestAuth(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	handler := testServer(t, store, clock).Handler()
+
+	if rec := request(t, handler, http.MethodGet, "/v1/health", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing key: %d", rec.Code)
+	}
+	if rec := request(t, handler, http.MethodGet, "/v1/health", "", "wrong"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong key: %d", rec.Code)
+	}
+	if rec := request(t, handler, http.MethodGet, "/v1/health", "", "api-key"); rec.Code != http.StatusOK {
+		t.Fatalf("api key: %d", rec.Code)
+	}
+	if rec := request(t, handler, http.MethodPost, "/v1/admin/events/import",
+		`{"region":"tw","events":[]}`, "api-key"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("api key on admin route: %d", rec.Code)
+	}
+	if rec := request(t, handler, http.MethodPost, "/v1/admin/events/import",
+		`{"region":"tw","events":[]}`, "admin-key"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("admin key: %d", rec.Code)
+	}
+
+	disabled := NewServer(store, Config{APIKey: "api-key"}, discardLogger()).Handler()
+	if rec := request(t, disabled, http.MethodPost, "/v1/admin/events/import",
+		`{"region":"tw","events":[]}`, "anything"); rec.Code != http.StatusForbidden {
+		t.Fatalf("disabled admin: %d", rec.Code)
+	}
+}
+
+func TestLineMissingDoesNotBorrowNeighbour(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	ctx := context.Background()
+	if _, err := store.InsertSamples(ctx, []Sample{
+		{Region: "tw", EventID: 42, Rank: 1, Score: 100, SampledAt: clock.Unix(), Source: "gateway"},
+		{Region: "tw", EventID: 42, Rank: 10, Score: 50, SampledAt: clock.Unix(), Source: "gateway"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveState(ctx, State{Region: "tw", EventID: 42,
+		LastAttemptAt: clock.Unix(), LastSuccessAt: clock.Unix(),
+		NextDueAt: clock.Unix() + 60, IntervalSecond: 60}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(10 * time.Second)
+	rec := request(t, testServer(t, store, clock).Handler(), http.MethodGet,
+		"/v1/events/tw/42/line?ranks=1,10,100", "", "api-key")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	var response LineResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.WindowKnown || response.Stale {
+		t.Fatalf("window/stale: %+v", response)
+	}
+	if len(response.Tiers) != 3 {
+		t.Fatalf("tiers: %+v", response.Tiers)
+	}
+	if response.Tiers[2].Rank != 100 || !response.Tiers[2].Missing || response.Tiers[2].Score != nil {
+		t.Fatalf("missing tier borrowed a neighbour: %+v", response.Tiers[2])
+	}
+	if response.Tiers[0].Score == nil || *response.Tiers[0].Score != 100 {
+		t.Fatalf("rank 1: %+v", response.Tiers[0])
+	}
+}
+
+func TestLineDeltaAndSpeed(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	ctx := context.Background()
+	base := clock.Unix()
+	if _, err := store.InsertSamples(ctx, []Sample{
+		{Region: "tw", EventID: 42, Rank: 1, Score: 100, SampledAt: base, Source: "gateway"},
+		{Region: "tw", EventID: 42, Rank: 1, Score: 150, SampledAt: base + 3600, Source: "gateway"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(3610 * time.Second)
+	rec := request(t, testServer(t, store, clock).Handler(), http.MethodGet,
+		"/v1/events/tw/42/line?ranks=1", "", "api-key")
+	var response LineResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	tier := response.Tiers[0]
+	if tier.Score == nil || *tier.Score != 150 {
+		t.Fatalf("score: %+v", tier)
+	}
+	if tier.PrevScore == nil || *tier.PrevScore != 100 {
+		t.Fatalf("prev: %+v", tier)
+	}
+	if tier.Delta == nil || *tier.Delta != 50 {
+		t.Fatalf("delta: %+v", tier)
+	}
+	if tier.SpeedPerHour == nil || *tier.SpeedPerHour != 50 {
+		t.Fatalf("speed: %+v", tier)
+	}
+	if response.SampledAt != base+3600 {
+		t.Fatalf("sampledAt: %d", response.SampledAt)
+	}
+}
+
+func TestLineStale(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	ctx := context.Background()
+	if _, err := store.InsertSamples(ctx, []Sample{
+		{Region: "tw", EventID: 42, Rank: 1, Score: 100, SampledAt: clock.Unix(), Source: "gateway"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveState(ctx, State{Region: "tw", EventID: 42,
+		LastAttemptAt: clock.Unix(), LastSuccessAt: clock.Unix(),
+		NextDueAt: clock.Unix() + 60, IntervalSecond: 60}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(1000 * time.Second)
+	rec := request(t, testServer(t, store, clock).Handler(), http.MethodGet,
+		"/v1/events/tw/42/line?ranks=1", "", "api-key")
+	var response LineResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.Stale || response.StaleSeconds != 1000 {
+		t.Fatalf("stale: %+v", response)
+	}
+}
+
+func TestHistoryGapsFromPollLog(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	ctx := context.Background()
+	base := clock.Unix()
+	for _, at := range []int64{base, base + 60, base + 660} {
+		if err := store.InsertPollLog(ctx, PollLog{Region: "tw", EventID: 42,
+			PolledAt: at, IntervalSecond: 60, Result: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clock.Advance(700 * time.Second)
+	path := "/v1/events/tw/42/history?ranks=1&step=raw&from=" +
+		strconv.FormatInt(base, 10) + "&to=" + strconv.FormatInt(base+660, 10)
+	rec := request(t, testServer(t, store, clock).Handler(), http.MethodGet, path, "", "api-key")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	var response HistoryResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.GapsAvailable {
+		t.Fatal("gaps must be available when the poll log has rows")
+	}
+	if len(response.Gaps) != 1 || response.Gaps[0].From != base+60 || response.Gaps[0].To != base+660 {
+		t.Fatalf("gaps: %+v", response.Gaps)
+	}
+	if response.Coverage < 0.66 || response.Coverage > 0.67 {
+		t.Fatalf("coverage: %v", response.Coverage)
+	}
+}
+
+func TestHistoryWithoutPollLogMarksGapsUnavailable(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	rec := request(t, testServer(t, store, clock).Handler(), http.MethodGet,
+		"/v1/events/tw/42/history?ranks=1&step=raw", "", "api-key")
+	var response HistoryResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.GapsAvailable {
+		t.Fatal("gaps must be unavailable without a poll log")
+	}
+	if response.Gaps == nil || len(response.Gaps) != 0 {
+		t.Fatalf("gaps: %+v", response.Gaps)
+	}
+}
+
+func TestHistoryBuckets(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	ctx := context.Background()
+	base := clock.Unix() // 1_800_000_000 is hour aligned
+	if _, err := store.InsertSamples(ctx, []Sample{
+		{Region: "tw", EventID: 42, Rank: 1, Score: 100, SampledAt: base, Source: "gateway"},
+		{Region: "tw", EventID: 42, Rank: 1, Score: 110, SampledAt: base + 60, Source: "gateway"},
+		{Region: "tw", EventID: 42, Rank: 1, Score: 130, SampledAt: base + 3600, Source: "gateway"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(3700 * time.Second)
+	path := "/v1/events/tw/42/history?ranks=1&step=1h&from=" +
+		strconv.FormatInt(base, 10) + "&to=" + strconv.FormatInt(base+3600, 10)
+	rec := request(t, testServer(t, store, clock).Handler(), http.MethodGet, path, "", "api-key")
+	var response HistoryResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	points := response.Series[0].Points
+	if len(points) != 2 {
+		t.Fatalf("points: %+v", points)
+	}
+	if points[0].T != base || points[0].Score != 110 {
+		t.Fatalf("first bucket must keep the last score: %+v", points[0])
+	}
+	if points[1].T != base+3600 || points[1].Score != 130 {
+		t.Fatalf("second bucket: %+v", points[1])
+	}
+}
+
+func TestEventsStatusFilter(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	now := clock.Unix()
+	mustUpsertEvent(t, store, Event{Region: "tw", EventID: 1, Name: "ongoing",
+		StartAt: now - 100, EndAt: now + 100, RankingEnabled: true})
+	mustUpsertEvent(t, store, Event{Region: "tw", EventID: 2, Name: "ended",
+		StartAt: now - 200, EndAt: now - 100, RankingEnabled: true})
+	handler := testServer(t, store, clock).Handler()
+	rec := request(t, handler, http.MethodGet, "/v1/events/tw?status=ongoing", "", "api-key")
+	var response struct {
+		Region string  `json:"region"`
+		Events []Event `json:"events"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Events) != 1 || response.Events[0].EventID != 1 {
+		t.Fatalf("events: %+v", response.Events)
+	}
+	if rec := request(t, handler, http.MethodGet, "/v1/events/tw?status=bogus", "", "api-key"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad status: %d", rec.Code)
+	}
+	if rec := request(t, handler, http.MethodGet, "/v1/events/cn", "", "api-key"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad region: %d", rec.Code)
+	}
+}
+
+func TestHealth(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	rec := request(t, testServer(t, store, clock).Handler(), http.MethodGet, "/v1/health", "", "api-key")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d", rec.Code)
+	}
+	var response struct {
+		Status   string `json:"status"`
+		Version  string `json:"version"`
+		Database string `json:"database"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Status != "ok" || response.Database != "ok" || response.Version != Version {
+		t.Fatalf("health: %+v", response)
+	}
+	ready := request(t, testServer(t, store, clock).Handler(), http.MethodGet, "/readyz", "", "")
+	if ready.Code != http.StatusOK || !strings.Contains(ready.Body.String(), `"ready"`) {
+		t.Fatalf("readyz: %d %s", ready.Code, ready.Body.String())
+	}
+}
+
+func TestAdminImportEvents(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	handler := testServer(t, store, clock).Handler()
+	body := `{"region":"tw","source":"plugin-masterdata","events":[
+		{"eventId":42,"name":"x","eventType":1,"startAt":1790000000,"endAt":1790600000,
+		 "displayEndAt":1790800000,"rankingEnabled":true}]}`
+	rec := request(t, handler, http.MethodPost, "/v1/admin/events/import", body, "admin-key")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	event, ok, err := store.Event(context.Background(), "tw", 42)
+	if err != nil || !ok || event.EndAt != 1790600000 {
+		t.Fatalf("event: %+v ok=%v err=%v", event, ok, err)
+	}
+	bad := `{"region":"tw","events":[{"eventId":1,"startAt":100,"endAt":100}]}`
+	if rec := request(t, handler, http.MethodPost, "/v1/admin/events/import", bad, "admin-key"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad window: %d", rec.Code)
+	}
+	badRegion := `{"region":"cn","events":[]}`
+	if rec := request(t, handler, http.MethodPost, "/v1/admin/events/import", badRegion, "admin-key"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad region: %d", rec.Code)
+	}
+	trailing := `{"region":"tw","events":[{"eventId":43,"startAt":1790000000,"endAt":1790600000}]}{}`
+	if rec := request(t, handler, http.MethodPost, "/v1/admin/events/import", trailing, "admin-key"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON: %d", rec.Code)
+	}
+}
+
+func TestAdminTiers(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	handler := testServer(t, store, clock).Handler()
+	rec := request(t, handler, http.MethodPut, "/v1/admin/tiers/tw",
+		`{"ranks":[100,1,1]}`, "admin-key")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	tiers, err := store.Tiers(context.Background(), "tw")
+	if err != nil || len(tiers) != 2 || tiers[0] != 1 || tiers[1] != 100 {
+		t.Fatalf("tiers: %v %v", tiers, err)
+	}
+	if rec := request(t, handler, http.MethodPut, "/v1/admin/tiers/tw", `{"ranks":[]}`, "admin-key"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty tiers: %d", rec.Code)
+	}
+}
+
+func TestAdminSampling(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	handler := testServer(t, store, clock).Handler()
+	ctx := context.Background()
+	rec := request(t, handler, http.MethodPost, "/v1/admin/sampling/tw/99",
+		`{"action":"start","intervalSeconds":60}`, "admin-key")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start: %d %s", rec.Code, rec.Body.String())
+	}
+	events, err := store.ActiveEvents(ctx, clock.Unix())
+	if err != nil || len(events) != 1 || events[0].EventID != 99 {
+		t.Fatalf("active after start: %+v %v", events, err)
+	}
+	if rec := request(t, handler, http.MethodPost, "/v1/admin/sampling/tw/99",
+		`{"action":"stop"}`, "admin-key"); rec.Code != http.StatusOK {
+		t.Fatalf("stop: %d", rec.Code)
+	}
+	events, err = store.ActiveEvents(ctx, clock.Unix())
+	if err != nil || len(events) != 0 {
+		t.Fatalf("active after stop: %+v %v", events, err)
+	}
+	if rec := request(t, handler, http.MethodPost, "/v1/admin/sampling/tw/99",
+		`{"action":"nope"}`, "admin-key"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad action: %d", rec.Code)
+	}
+}
+
+func TestRanksLimitInQuery(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	parts := make([]string, 0, MaxRanks+1)
+	for i := 1; i <= MaxRanks+1; i++ {
+		parts = append(parts, strconv.Itoa(i))
+	}
+	path := "/v1/events/tw/42/line?ranks=" + strings.Join(parts, ",")
+	rec := request(t, testServer(t, store, clock).Handler(), http.MethodGet, path, "", "api-key")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status %d", rec.Code)
+	}
+}
