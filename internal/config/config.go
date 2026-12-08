@@ -52,6 +52,7 @@ type Config struct {
 	HaneokaWorkerURL   string
 	HaneokaWorkerToken string
 	DeckMaxConcurrent  int
+	DeckQueueSize      int
 	DeckJobTTL         time.Duration
 	DeckJobKeep        int
 
@@ -85,6 +86,7 @@ func Load() (Config, error) {
 		HaneokaWorkerURL:       strings.TrimRight(env("HANEOKA_WORKER_URL", ""), "/"),
 		HaneokaWorkerToken:     env("HANEOKA_WORKER_TOKEN", ""),
 		DeckMaxConcurrent:      envInt("DECK_MAX_CONCURRENT", 2),
+		DeckQueueSize:          envInt("DECK_QUEUE_SIZE", 0),
 		DeckJobTTL:             envDuration("DECK_JOB_TTL", 7*24*time.Hour),
 		DeckJobKeep:            envInt("DECK_JOB_KEEP", 20),
 		LogLevel:               strings.ToLower(env("LOG_LEVEL", "info")),

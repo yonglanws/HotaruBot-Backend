@@ -77,8 +77,27 @@ func (s *Service) CreateDeckJob(ctx context.Context, bindingID, eventID, songID 
 	if err := s.store.CreateDeckJob(ctx, job); err != nil {
 		return model.DeckJob{}, err
 	}
-	go s.runDeckJob(job.ID, binding, eventID, songID, difficulty, goal)
-	return s.store.GetDeckJob(ctx, job.ID)
+	task := deckTask{
+		jobID:      job.ID,
+		binding:    binding,
+		eventID:    eventID,
+		songID:     songID,
+		difficulty: difficulty,
+		goal:       goal,
+	}
+	select {
+	case s.deckQueue <- task:
+		return s.store.GetDeckJob(ctx, job.ID)
+	default:
+		_ = s.store.UpdateDeckJob(ctx, job.ID, "failed", nil, "deck queue is full; try again shortly")
+		return model.DeckJob{}, &upstream.Error{
+			Status:     http.StatusTooManyRequests,
+			Code:       "deck_queue_full",
+			Message:    "deck queue is full; try again shortly",
+			RetryAfter: 5 * time.Second,
+			Upstream:   "haneoka",
+		}
+	}
 }
 
 func (s *Service) DeckJob(ctx context.Context, id string) (model.DeckJob, error) {
@@ -111,23 +130,35 @@ func (s *Service) updateDeckJob(jobID, status string, result json.RawMessage, jo
 	}
 }
 
-func (s *Service) runDeckJob(jobID string, binding model.Binding, eventID, songID int64, difficulty string, goal json.RawMessage) {
+func (s *Service) deckWorker() {
+	defer s.deckWG.Done()
+	for {
+		select {
+		case <-s.deckCtx.Done():
+			return
+		case task := <-s.deckQueue:
+			s.runDeckJob(task)
+		}
+	}
+}
+
+func (s *Service) runDeckJob(task deckTask) {
+	jobID := task.jobID
+	binding := task.binding
+	eventID := task.eventID
+	songID := task.songID
+	difficulty := task.difficulty
+	goal := task.goal
+	s.deckActive.Add(1)
+	defer s.deckActive.Add(-1)
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			slog.Error("deck job panicked", "job", jobID, "panic", recovered)
 			_ = s.store.UpdateDeckJob(context.Background(), jobID, "failed", nil, fmt.Sprintf("worker panic: %v", recovered))
 		}
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(s.deckCtx, 10*time.Minute)
 	defer cancel()
-
-	select {
-	case s.deckSem <- struct{}{}:
-		defer func() { <-s.deckSem }()
-	case <-ctx.Done():
-		s.updateDeckJob(jobID, "failed", nil, "deck queue wait timed out")
-		return
-	}
 	s.updateDeckJob(jobID, "running", nil, "")
 
 	player, err := s.playerObject(ctx, binding.ID)

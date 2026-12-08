@@ -1,0 +1,453 @@
+package service
+
+import (
+	"encoding/json"
+	"sort"
+	"strconv"
+	"strings"
+
+	"hotarubot/ournotes-cloud/internal/model"
+)
+
+var (
+	songListKeys    = []string{"_liveMusics", "_liveMusicResults", "_liveResults", "_musicClearInfos", "_musicResults"}
+	songSubListKeys = []string{"_difficulties", "_results", "_scores"}
+	songIDKeys      = []string{"_liveMusicId", "_musicId", "_masterId", "_id"}
+	difficultyKeys  = []string{"_difficulty", "_liveDifficulty"}
+	ratingKeys      = []string{"_highScoreRating", "_highScoreRate", "_musicRate", "_songRate"}
+	highScoreKeys   = []string{"_highScore", "highScore", "_highScoreOnEasy", "_highScoreEasy", "_highScoreOnNormal", "_highScoreNormal", "_highScoreOnHard", "_highScoreHard", "_highScoreOnExpert", "_highScoreExpert"}
+)
+
+func buildSaveProgression(player map[string]any, summary model.InventorySummary) model.SaveProgression {
+	arenaRanks, arenaLP := extractArenaProgress(player)
+	return model.SaveProgression{
+		Region:               summary.Region,
+		ProfileID:            summary.ProfileID,
+		AccountID:            summary.AccountID,
+		SHA256:               summary.SHA256,
+		ImportedAt:           summary.ImportedAt,
+		CharacterExps:        extractCharacterExps(player),
+		SongProgress:         extractSongProgress(player),
+		HighScores:           extractHighScores(player),
+		TopHighScoreRatings:  extractTopHighScoreRatings(player),
+		SongHighScoreRatings: extractSongHighScoreRatings(player),
+		MemberCards:          extractOwnedCardsProgress(player, "_memberCards", true),
+		SupportCards:         extractOwnedCardsProgress(player, "_supportCards", false),
+		ArenaRanks:           arenaRanks,
+		ArenaLP:              arenaLP,
+		ArenaPresent:         hasArenaBlock(player),
+		MissionStageCounts:   extractMissionStageCounts(player),
+	}
+}
+
+func firstPresent(row map[string]any, keys ...string) any {
+	for _, key := range keys {
+		if v, ok := row[key]; ok && v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+func extractCharacterExps(player map[string]any) map[string]int64 {
+	out := make(map[string]int64)
+	entries, ok := player["_characters"].([]any)
+	if !ok {
+		return out
+	}
+	for _, item := range entries {
+		row, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		cid := scalarInt64(row["_masterId"])
+		if cid <= 0 {
+			continue
+		}
+		exp := scalarInt64(row["_exp"])
+		key := strconv.FormatInt(cid, 10)
+		if prev, exists := out[key]; !exists || exp > prev {
+			out[key] = exp
+		}
+	}
+	return out
+}
+
+func resolveDifficulty(raw any, index int) string {
+	switch v := raw.(type) {
+	case bool:
+		return ""
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return resolveDifficultyInt(int(n))
+		}
+		return ""
+	case float64:
+		return resolveDifficultyInt(int(v))
+	case int64:
+		return resolveDifficultyInt(int(v))
+	case int:
+		return resolveDifficultyInt(v)
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "easy", "1":
+			return "easy"
+		case "normal", "2":
+			return "normal"
+		case "hard", "3":
+			return "hard"
+		case "expert", "4":
+			return "expert"
+		default:
+			return ""
+		}
+	default:
+		if index >= 0 && index <= 3 {
+			return resolveDifficultyInt(index)
+		}
+		return ""
+	}
+}
+
+func resolveDifficultyInt(n int) string {
+	switch n {
+	case 0:
+		return "easy"
+	case 1:
+		return "normal"
+	case 2:
+		return "hard"
+	case 3, 4:
+		return "expert"
+	default:
+		return ""
+	}
+}
+
+func isTrueBool(v any) bool {
+	b, ok := v.(bool)
+	return ok && b
+}
+
+func songRowStatus(row map[string]any) int {
+	if isTrueBool(row["_isAllPerfect"]) || isTrueBool(row["isAllPerfect"]) {
+		return 3
+	}
+	if scalarInt64(firstPresent(row, "_allPerfectCount", "allPerfectCount")) > 0 {
+		return 3
+	}
+	if scalarInt64(firstPresent(row, "_comboRank", "comboRank")) >= 2 {
+		return 3
+	}
+	if isTrueBool(row["_isFullCombo"]) || isTrueBool(row["isFullCombo"]) {
+		return 2
+	}
+	if scalarInt64(firstPresent(row, "_fullComboCount", "fullComboCount")) > 0 {
+		return 2
+	}
+	if scalarInt64(firstPresent(row, "_comboRank", "comboRank")) == 1 {
+		return 2
+	}
+	if isTrueBool(row["_isCleared"]) || isTrueBool(row["isCleared"]) {
+		return 1
+	}
+	if scalarInt64(firstPresent(row, "_clearCount", "clearCount")) > 0 {
+		return 1
+	}
+	if scalarInt64(firstPresent(row, "_highScore", "highScore")) > 0 {
+		return 1
+	}
+	return 0
+}
+
+func extractSongProgress(player map[string]any) []model.SongProgressEntry {
+	type key struct {
+		musicID    int64
+		difficulty string
+	}
+	best := make(map[key]int)
+	put := func(musicID int64, diff string, status int) {
+		if musicID <= 0 || diff == "" || status <= 0 {
+			return
+		}
+		k := key{musicID: musicID, difficulty: diff}
+		if status > best[k] {
+			best[k] = status
+		}
+	}
+	for _, listKey := range songListKeys {
+		entries, ok := player[listKey].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range entries {
+			row, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			songID := scalarInt64(firstPresent(row, songIDKeys...))
+			if songID <= 0 {
+				continue
+			}
+			var subList []any
+			for _, subKey := range songSubListKeys {
+				if candidate, ok := row[subKey].([]any); ok {
+					subList = candidate
+					break
+				}
+			}
+			if subList != nil {
+				for idx, subItem := range subList {
+					subRow, ok := subItem.(map[string]any)
+					if !ok {
+						continue
+					}
+					diff := resolveDifficulty(firstPresent(subRow, difficultyKeys...), idx)
+					if diff != "" {
+						put(songID, diff, songRowStatus(subRow))
+					}
+				}
+			} else {
+				diff := resolveDifficulty(firstPresent(row, difficultyKeys...), -1)
+				if diff != "" {
+					put(songID, diff, songRowStatus(row))
+				}
+			}
+		}
+	}
+	out := make([]model.SongProgressEntry, 0, len(best))
+	for k, status := range best {
+		out = append(out, model.SongProgressEntry{
+			MusicID:    k.musicID,
+			Difficulty: k.difficulty,
+			Status:     status,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].MusicID != out[j].MusicID {
+			return out[i].MusicID < out[j].MusicID
+		}
+		return out[i].Difficulty < out[j].Difficulty
+	})
+	return out
+}
+
+func extractHighScores(player map[string]any) map[string]int64 {
+	out := make(map[string]int64)
+	for _, listKey := range songListKeys {
+		entries, ok := player[listKey].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range entries {
+			row, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			songID := scalarInt64(firstPresent(row, songIDKeys...))
+			if songID <= 0 {
+				continue
+			}
+			var best int64
+			for _, k := range highScoreKeys {
+				if v := scalarInt64(row[k]); v > best {
+					best = v
+				}
+			}
+			if best > 0 {
+				sk := strconv.FormatInt(songID, 10)
+				if best > out[sk] {
+					out[sk] = best
+				}
+			}
+		}
+	}
+	return out
+}
+
+func extractTopHighScoreRatings(player map[string]any) map[string]int64 {
+	out := make(map[string]int64)
+	entries, ok := player["_topHighScoreRatings"].([]any)
+	if !ok {
+		return out
+	}
+	keys := append(append([]string(nil), ratingKeys...), "_rating")
+	for _, item := range entries {
+		row, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		songID := scalarInt64(firstPresent(row, "_mstLiveMusicId", "_liveMusicId", "_musicId", "_masterId"))
+		rating := scalarInt64(firstPresent(row, keys...))
+		if songID > 0 && rating > 0 {
+			sk := strconv.FormatInt(songID, 10)
+			if rating > out[sk] {
+				out[sk] = rating
+			}
+		}
+	}
+	return out
+}
+
+func extractSongHighScoreRatings(player map[string]any) map[string]int64 {
+	out := make(map[string]int64)
+	for _, listKey := range songListKeys {
+		entries, ok := player[listKey].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range entries {
+			row, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			songID := scalarInt64(firstPresent(row, songIDKeys...))
+			if songID <= 0 {
+				continue
+			}
+			rating := scalarInt64(firstPresent(row, ratingKeys...))
+			for _, subKey := range songSubListKeys {
+				if subList, ok := row[subKey].([]any); ok {
+					for _, subItem := range subList {
+						if subRow, ok := subItem.(map[string]any); ok {
+							if subRating := scalarInt64(firstPresent(subRow, ratingKeys...)); subRating > rating {
+								rating = subRating
+							}
+						}
+					}
+					break
+				}
+			}
+			if rating > 0 {
+				sk := strconv.FormatInt(songID, 10)
+				if rating > out[sk] {
+					out[sk] = rating
+				}
+			}
+		}
+	}
+	return out
+}
+
+func extractOwnedCardsProgress(player map[string]any, key string, withAwake bool) []model.OwnedCardProgress {
+	entries, ok := player[key].([]any)
+	if !ok {
+		return []model.OwnedCardProgress{}
+	}
+	byID := make(map[int64]model.OwnedCardProgress)
+	for _, item := range entries {
+		row, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		masterID := scalarInt64(firstPresent(row, "_masterId", "_id"))
+		if masterID <= 0 {
+			continue
+		}
+		exp := scalarInt64(row["_exp"])
+		awake := 0
+		if withAwake {
+			awake = int(scalarInt64(row["_awakeCount"]))
+		}
+		rank := int(scalarInt64(row["_rank"]))
+		if prev, exists := byID[masterID]; exists {
+			if exp > prev.Exp {
+				prev.Exp = exp
+			}
+			if awake > prev.Awake {
+				prev.Awake = awake
+			}
+			if rank > prev.Rank {
+				prev.Rank = rank
+			}
+			byID[masterID] = prev
+		} else {
+			byID[masterID] = model.OwnedCardProgress{
+				MasterID: masterID,
+				Exp:      exp,
+				Awake:    awake,
+				Rank:     rank,
+			}
+		}
+	}
+	out := make([]model.OwnedCardProgress, 0, len(byID))
+	for _, card := range byID {
+		out = append(out, card)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].MasterID < out[j].MasterID })
+	return out
+}
+
+func hasArenaBlock(player map[string]any) bool {
+	for k := range player {
+		if strings.Contains(strings.ToLower(k), "arena") {
+			return true
+		}
+	}
+	return false
+}
+
+func extractArenaProgress(player map[string]any) (map[string]int64, map[string]int64) {
+	ranks := make(map[string]int64)
+	points := make(map[string]int64)
+	take := func(row map[string]any, bandHint string) {
+		bandID := scalarInt64(firstPresent(row, "_bandId", "_bandID", "_band", "_leagueId", "_arenaLeagueId", "_masterId"))
+		if bandID <= 0 && bandHint != "" {
+			bandID = scalarInt64(bandHint)
+		}
+		if bandID <= 0 {
+			return
+		}
+		bk := strconv.FormatInt(bandID, 10)
+		rank := scalarInt64(firstPresent(row, "_rank", "_rankId", "_arenaRank", "_arenaRankId", "_leagueRank", "_tier", "_grade"))
+		val := scalarInt64(firstPresent(row, "_lp", "_point", "_arenaPoint", "_leaguePoint", "_ap", "_arenaAp", "_gekisouPoint"))
+		if rank > 0 && rank > ranks[bk] {
+			ranks[bk] = rank
+		}
+		if val > points[bk] {
+			points[bk] = val
+		}
+	}
+	for key, value := range player {
+		if !strings.Contains(strings.ToLower(key), "arena") {
+			continue
+		}
+		switch v := value.(type) {
+		case []any:
+			for _, item := range v {
+				if row, ok := item.(map[string]any); ok {
+					take(row, "")
+				}
+			}
+		case map[string]any:
+			take(v, "")
+			for bandKey, item := range v {
+				if row, ok := item.(map[string]any); ok {
+					take(row, bandKey)
+				}
+			}
+		}
+	}
+	return ranks, points
+}
+
+func extractMissionStageCounts(player map[string]any) map[string]int {
+	counts := make(map[string]int)
+	entries, ok := player["_missionLiveStages"].([]any)
+	if !ok {
+		return counts
+	}
+	for _, item := range entries {
+		row, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		bandID := scalarInt64(firstPresent(row, "_bandId", "_bandID"))
+		if bandID < 0 {
+			bandID = 0
+		}
+		bk := strconv.FormatInt(bandID, 10)
+		counts[bk]++
+	}
+	return counts
+}

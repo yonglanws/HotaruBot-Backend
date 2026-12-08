@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"hotarubot/ournotes-cloud/internal/cache"
@@ -49,6 +50,61 @@ func (s *Service) Profile(ctx context.Context, region, profileID string) (model.
 		return model.Profile{}, err
 	}
 	return parseProfile(payload, r, id)
+}
+
+func (s *Service) Profiles(ctx context.Context, region string, accountIDs []string) (json.RawMessage, error) {
+	r, ok := model.NormalizeRegion(region)
+	if !ok {
+		return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+	}
+	cleaned := make([]string, 0, len(accountIDs))
+	seen := make(map[string]struct{}, len(accountIDs))
+	for _, raw := range accountIDs {
+		id := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "#"))
+		if id == "" {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		cleaned = append(cleaned, id)
+	}
+	if len(cleaned) == 0 {
+		return nil, &ValidationError{Field: "accountIds", Message: "at least one accountId is required"}
+	}
+	if len(cleaned) > 100 {
+		return nil, &ValidationError{Field: "accountIds", Message: "at most 100 values"}
+	}
+	sorted := append([]string(nil), cleaned...)
+	sort.Strings(sorted)
+	key := cache.Key("profiles", r, strings.Join(sorted, ","))
+	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLProfile, func(ctx context.Context) ([]byte, error) {
+		return s.upstream.Profiles(ctx, r, cleaned)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(payload), nil
+}
+
+func (s *Service) Favorites(ctx context.Context, region, playerID string) (json.RawMessage, error) {
+	r, ok := model.NormalizeRegion(region)
+	if !ok {
+		return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+	}
+	playerID = strings.TrimSpace(playerID)
+	if playerID == "" {
+		return nil, &ValidationError{Field: "playerId", Message: "is required"}
+	}
+	key := cache.Key("favorites", r, playerID)
+	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLProfile, func(ctx context.Context) ([]byte, error) {
+		return s.upstream.Favorites(ctx, r, playerID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(payload), nil
 }
 
 func (s *Service) ProfileCard(ctx context.Context, region, profileID string, page int) ([]byte, error) {

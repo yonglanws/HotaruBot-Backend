@@ -2,52 +2,121 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"hotarubot/ournotes-cloud/internal/cache"
 	"hotarubot/ournotes-cloud/internal/config"
+	"hotarubot/ournotes-cloud/internal/model"
 	"hotarubot/ournotes-cloud/internal/secret"
-	"hotarubot/ournotes-cloud/internal/store"
 	"hotarubot/ournotes-cloud/internal/upstream"
 )
 
-type Service struct {
-	cfg      config.Config
-	store    *store.Store
-	cache    *cache.Cache
-	box      *secret.Box
-	upstream upstream.Provider
-	worker   *http.Client
-	deckSem  chan struct{}
+// Store defines the persistence contract needed by Service.
+type Store interface {
+	cache.Backend
+	Ping(ctx context.Context) error
+	UpsertBinding(ctx context.Context, b model.Binding) (model.Binding, error)
+	GetBinding(ctx context.Context, id int64) (model.Binding, error)
+	GetBindingByUser(ctx context.Context, platform, userID, region string) (model.Binding, error)
+	ListBindings(ctx context.Context, platform, userID string) ([]model.Binding, error)
+	CountBindings(ctx context.Context) (int, error)
+	DeleteBinding(ctx context.Context, id int64) error
+	UpsertSaveImport(ctx context.Context, bindingID int64, saveServer, accountID, sha256 string, playerBlob []byte, summary model.InventorySummary, importedAt time.Time) error
+	GetSaveImport(ctx context.Context, bindingID int64) (playerBlob []byte, summary model.InventorySummary, err error)
+	CountSaveImports(ctx context.Context) (int, error)
+	CreateDeckJob(ctx context.Context, job model.DeckJob) error
+	UpdateDeckJob(ctx context.Context, id, status string, result json.RawMessage, jobErr string) error
+	FailStaleDeckJobs(ctx context.Context, message string) (int64, error)
+	PurgeDeckJobs(ctx context.Context, before time.Time, keep int) (int64, error)
+	GetDeckJob(ctx context.Context, id string) (model.DeckJob, error)
 }
 
-func New(cfg config.Config, st *store.Store, c *cache.Cache, box *secret.Box, provider upstream.Provider) *Service {
+type deckTask struct {
+	jobID      string
+	binding    model.Binding
+	eventID    int64
+	songID     int64
+	difficulty string
+	goal       json.RawMessage
+}
+
+type Service struct {
+	cfg         config.Config
+	store       Store
+	cache       *cache.Cache
+	box         *secret.Box
+	upstream    upstream.Provider
+	worker      *http.Client
+	deckQueue   chan deckTask
+	deckActive  atomic.Int64
+	deckCtx     context.Context
+	deckCancel  context.CancelFunc
+	deckWG      sync.WaitGroup
+	importGroup singleflight.Group
+}
+
+func New(cfg config.Config, st Store, c *cache.Cache, box *secret.Box, provider upstream.Provider) *Service {
 	concurrency := cfg.DeckMaxConcurrent
 	if concurrency < 1 {
 		concurrency = 1
 	}
-	return &Service{
-		cfg:      cfg,
-		store:    st,
-		cache:    c,
-		box:      box,
-		upstream: provider,
-		worker:   &http.Client{Timeout: 180 * time.Second},
-		deckSem:  make(chan struct{}, concurrency),
+	queueSize := cfg.DeckQueueSize
+	if queueSize < 1 {
+		queueSize = max(16, concurrency*8)
 	}
+	deckCtx, deckCancel := context.WithCancel(context.Background())
+	s := &Service{
+		cfg:        cfg,
+		store:      st,
+		cache:      c,
+		box:        box,
+		upstream:   provider,
+		worker:     &http.Client{Timeout: 180 * time.Second},
+		deckQueue:  make(chan deckTask, queueSize),
+		deckCtx:    deckCtx,
+		deckCancel: deckCancel,
+	}
+	for i := 0; i < concurrency; i++ {
+		s.deckWG.Add(1)
+		go s.deckWorker()
+	}
+	return s
+}
+
+// Close stops the deck worker pool and waits for active jobs to exit.
+func (s *Service) Close() {
+	if s.deckCancel != nil {
+		s.deckCancel()
+	}
+	s.deckWG.Wait()
 }
 
 type Status struct {
-	UpstreamMode           string `json:"upstreamMode"`
-	GatewayConfigured      bool   `json:"gatewayConfigured"`
-	OpenPlatformConfigured bool   `json:"openPlatformConfigured"`
-	HaneokaConfigured      bool   `json:"haneokaConfigured"`
-	CacheEntries           int    `json:"cacheEntries"`
-	Bindings               int    `json:"bindings"`
-	SaveImports            int    `json:"saveImports"`
+	UpstreamMode           string          `json:"upstreamMode"`
+	GatewayConfigured      bool            `json:"gatewayConfigured"`
+	OpenPlatformConfigured bool            `json:"openPlatformConfigured"`
+	HaneokaConfigured      bool            `json:"haneokaConfigured"`
+	CacheEntries           int             `json:"cacheEntries"`
+	Bindings               int             `json:"bindings"`
+	SaveImports            int             `json:"saveImports"`
+	DeckQueueDepth         int             `json:"deckQueueDepth"`
+	DeckQueueCap           int             `json:"deckQueueCap"`
+	DeckActive             int64           `json:"deckActive"`
+	Cache                  cache.Stats     `json:"cache"`
+	Upstream               *upstream.Stats `json:"upstream,omitempty"`
+}
+
+// Ready verifies that the backing database is reachable.
+func (s *Service) Ready(ctx context.Context) error {
+	return s.store.Ping(ctx)
 }
 
 // OpenPlatformInvite returns the Client ID and the user-facing authorization
@@ -81,10 +150,16 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	status := Status{
 		UpstreamMode:      s.cfg.UpstreamMode,
 		HaneokaConfigured: s.cfg.HaneokaWorkerURL != "",
+		DeckQueueDepth:    len(s.deckQueue),
+		DeckQueueCap:      cap(s.deckQueue),
+		DeckActive:        s.deckActive.Load(),
+		Cache:             s.cache.Stats(),
 	}
 	if router, ok := s.upstream.(*upstream.Router); ok {
 		status.GatewayConfigured = router.GatewayConfigured()
 		status.OpenPlatformConfigured = router.OpenConfigured()
+		stats := router.Stats()
+		status.Upstream = &stats
 	}
 	var err error
 	if status.CacheEntries, err = s.cache.Count(ctx); err != nil {

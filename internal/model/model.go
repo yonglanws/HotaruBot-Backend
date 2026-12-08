@@ -101,6 +101,40 @@ type InventorySummary struct {
 	TopLevelKeys     []string       `json:"topLevelKeys"`
 }
 
+type SongProgressEntry struct {
+	MusicID    int64  `json:"musicId"`
+	Difficulty string `json:"difficulty"`
+	Status     int    `json:"status"`
+}
+
+type OwnedCardProgress struct {
+	MasterID int64 `json:"masterId"`
+	Exp      int64 `json:"exp"`
+	Awake    int   `json:"awake,omitempty"`
+	Rank     int   `json:"rank"`
+}
+
+// SaveProgression is the extracted progression summary from an encrypted save,
+// used to render player profile cards and song progress without returning raw _player.
+type SaveProgression struct {
+	Region               string              `json:"region"`
+	ProfileID            string              `json:"profileId"`
+	AccountID            string              `json:"accountId"`
+	SHA256               string              `json:"sha256"`
+	ImportedAt           time.Time           `json:"importedAt"`
+	CharacterExps        map[string]int64    `json:"characterExps"`
+	SongProgress         []SongProgressEntry `json:"songProgress"`
+	HighScores           map[string]int64    `json:"highScores"`
+	TopHighScoreRatings  map[string]int64    `json:"topHighScoreRatings"`
+	SongHighScoreRatings map[string]int64    `json:"songHighScoreRatings"`
+	MemberCards          []OwnedCardProgress `json:"memberCards"`
+	SupportCards         []OwnedCardProgress `json:"supportCards"`
+	ArenaRanks           map[string]int64    `json:"arenaRanks"`
+	ArenaLP              map[string]int64    `json:"arenaLp"`
+	ArenaPresent         bool                `json:"arenaPresent"`
+	MissionStageCounts   map[string]int      `json:"missionStageCounts"`
+}
+
 type DeckJob struct {
 	ID         string          `json:"id"`
 	BindingID  int64           `json:"bindingId"`
