@@ -153,6 +153,14 @@ export GOTOOLCHAIN=local
 - ⏳ 历史榜线服务（可接自建 `moenotes-ranking`）
 - ⏳ 订阅推送、管理后台、压测
 
+## 设计与规划
+
+- [docs/comparison-haruki.md](docs/comparison-haruki.md)：与 Haruki / lunabot / moebot-sekai 的体验对标分析
+- [docs/ranking-service.md](docs/ranking-service.md)：`moenotes-ranking` 榜线服务设计稿（远期、独立服务）
+- [docs/rendering.md](docs/rendering.md)：插件渲染系统审计与优化建议
+- [docs/roadmap.md](docs/roadmap.md)：分阶段路线图与工作量估算
+- [AGENTS.md](AGENTS.md)：仓库协作说明（面向 AI 助手与维护者）
+
 ## 许可证
 
 本仓库代码为 MIT（插件部分沿用 AstrBot 插件惯例）。接入的 Haneoka 引擎为

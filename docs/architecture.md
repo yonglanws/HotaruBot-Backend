@@ -200,6 +200,7 @@ SQLite WAL，四张表：
 ## 不在本仓库
 
 - `moenotes-ranking` 历史榜线服务（可单独自建，cloud 只需换一个上游 URL）
+- `moenotes-ranking` 设计稿见 [`ranking-service.md`](ranking-service.md)：**远期、独立服务**，当前无实现
 - 订阅推送/管理后台/压测脚本
 - t2i 渲染模板（沿用现有 AstrBot 渲染）
 - 游戏素材与账号
