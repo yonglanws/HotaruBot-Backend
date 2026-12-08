@@ -38,6 +38,13 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /v1/gacha/{region}/{gachaID}/rates", s.auth(http.HandlerFunc(s.handleGachaRates)))
 	s.mux.Handle("GET /v1/announcements/{region}", s.auth(http.HandlerFunc(s.handleAnnouncements)))
 
+	// Ranking history proxy. The old /v1/event/{region}/{eventID}/ranking
+	// endpoint above stays untouched as the realtime fallback.
+	s.mux.Handle("GET /v1/ranking/events/{region}", s.auth(http.HandlerFunc(s.handleRankingEvents)))
+	s.mux.Handle("GET /v1/ranking/events/{region}/{eventID}/line", s.auth(http.HandlerFunc(s.handleRankingLine)))
+	s.mux.Handle("GET /v1/ranking/events/{region}/{eventID}/history", s.auth(http.HandlerFunc(s.handleRankingHistory)))
+	s.mux.Handle("POST /v1/ranking/events/sync", s.auth(http.HandlerFunc(s.handleRankingSync)))
+
 	s.mux.Handle("POST /v1/bindings", s.auth(http.HandlerFunc(s.handleCreateBinding)))
 	s.mux.Handle("GET /v1/bindings/{platform}/{userID}", s.auth(http.HandlerFunc(s.handleListBindings)))
 	s.mux.Handle("DELETE /v1/bindings/{bindingID}", s.auth(http.HandlerFunc(s.handleDeleteBinding)))

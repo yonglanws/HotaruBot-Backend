@@ -1,0 +1,266 @@
+// Package rankingclient talks to the standalone moenotes-ranking service. It
+// keeps its own circuit breaker so a ranking outage does not make every plugin
+// request wait for the client timeout.
+package rankingclient
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"hotarubot/ournotes-cloud/internal/upstream"
+)
+
+// ErrDisabled means RANKING_BASE is empty; the caller should surface 503
+// ranking_disabled instead of attempting a request.
+var ErrDisabled = errors.New("ranking service is not configured")
+
+const (
+	maxBody         = 8 << 20
+	breakerFailures = 3
+	breakerCooldown = 30 * time.Second
+	upstreamName    = "moenotes-ranking"
+)
+
+// Client is a small JSON client with a three-strike circuit breaker.
+type Client struct {
+	base     string
+	key      string
+	adminKey string
+	http     *http.Client
+
+	mu        sync.Mutex
+	failures  int
+	openUntil time.Time
+}
+
+func New(base, key, adminKey string, timeout time.Duration) *Client {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	return &Client{
+		base:     strings.TrimRight(strings.TrimSpace(base), "/"),
+		key:      strings.TrimSpace(key),
+		adminKey: strings.TrimSpace(adminKey),
+		http:     &http.Client{Timeout: timeout},
+	}
+}
+
+func (c *Client) Configured() bool {
+	return c != nil && c.base != "" && c.key != ""
+}
+
+// Get calls a read endpoint with the service bearer.
+func (c *Client) Get(ctx context.Context, path string, query url.Values) (json.RawMessage, error) {
+	return c.do(ctx, http.MethodGet, path, query, nil, false)
+}
+
+// PostAdmin calls an admin endpoint with the admin bearer.
+func (c *Client) PostAdmin(ctx context.Context, path string, body []byte) (json.RawMessage, error) {
+	return c.do(ctx, http.MethodPost, path, nil, body, true)
+}
+
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, body []byte, admin bool) (json.RawMessage, error) {
+	if !c.Configured() {
+		return nil, ErrDisabled
+	}
+	if !c.allow() {
+		return nil, &upstream.Error{
+			Status:   http.StatusServiceUnavailable,
+			Code:     "ranking_unavailable",
+			Message:  "ranking service is cooling down after repeated failures",
+			Upstream: upstreamName,
+		}
+	}
+	payload, err := c.call(ctx, method, path, query, body, admin)
+	c.record(err)
+	return payload, err
+}
+
+func (c *Client) call(ctx context.Context, method, path string, query url.Values, body []byte, admin bool) (json.RawMessage, error) {
+	key := c.key
+	if admin {
+		key = c.adminKey
+		if key == "" {
+			return nil, &upstream.Error{
+				Status:   http.StatusServiceUnavailable,
+				Code:     "ranking_admin_not_configured",
+				Message:  "RANKING_ADMIN_KEY is not configured",
+				Upstream: upstreamName,
+			}
+		}
+	}
+	endpoint := c.base + "/" + strings.TrimLeft(path, "/")
+	if len(query) > 0 {
+		endpoint += "?" + query.Encode()
+	}
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+	if err != nil {
+		return nil, &upstream.Error{Status: 0, Code: "ranking_unreachable", Message: err.Error(), Upstream: upstreamName}
+	}
+	request.Header.Set("Authorization", "Bearer "+key)
+	request.Header.Set("Accept", "application/json")
+	if body != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	response, err := c.http.Do(request)
+	if err != nil {
+		return nil, classifyTransport(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	payload, readErr := io.ReadAll(io.LimitReader(response.Body, maxBody))
+	if readErr != nil {
+		return nil, &upstream.Error{Status: 0, Code: "ranking_unreachable", Message: "reading ranking response failed", Upstream: upstreamName}
+	}
+	if response.StatusCode >= 200 && response.StatusCode < 300 {
+		if len(payload) == 0 {
+			return json.RawMessage(`{}`), nil
+		}
+		return json.RawMessage(payload), nil
+	}
+	return nil, errorFrom(response, payload)
+}
+
+func classifyTransport(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return &upstream.Error{Status: 0, Code: "request_canceled", Message: "request canceled", Upstream: upstreamName}
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return &upstream.Error{Status: http.StatusGatewayTimeout, Code: "ranking_timeout", Message: "ranking request timed out", Upstream: upstreamName}
+	}
+	return &upstream.Error{Status: 0, Code: "ranking_unreachable", Message: truncate(err.Error(), 240), Upstream: upstreamName}
+}
+
+func errorFrom(response *http.Response, payload []byte) error {
+	var body struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(payload, &body)
+	code := strings.TrimSpace(body.Error.Code)
+	message := strings.TrimSpace(body.Error.Message)
+	if message == "" {
+		message = truncate(strings.TrimSpace(string(payload)), 240)
+	}
+	if message == "" {
+		message = http.StatusText(response.StatusCode)
+	}
+	status := response.StatusCode
+	switch {
+	case status == http.StatusNotFound, status == http.StatusBadRequest, status == http.StatusTooManyRequests:
+		// Pass through: the caller decides whether to fall back.
+	case status == http.StatusServiceUnavailable:
+		if code == "" || code == "database_unavailable" {
+			code = "ranking_unavailable"
+		}
+	case status == http.StatusGatewayTimeout:
+		if code == "" {
+			code = "ranking_timeout"
+		}
+	case status == http.StatusUnauthorized, status == http.StatusForbidden:
+		status = http.StatusBadGateway
+		code = "ranking_upstream"
+		message = "ranking rejected the cloud credentials"
+	case status >= 500:
+		status = http.StatusBadGateway
+		code = "ranking_upstream"
+	default:
+		status = http.StatusBadGateway
+		code = "ranking_upstream"
+	}
+	if code == "" {
+		code = "ranking_upstream"
+	}
+	return &upstream.Error{
+		Status:     status,
+		Code:       code,
+		Message:    message,
+		RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")),
+		Upstream:   upstreamName,
+	}
+}
+
+func parseRetryAfter(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if when, err := http.ParseTime(raw); err == nil {
+		if remaining := time.Until(when); remaining > 0 {
+			return remaining
+		}
+	}
+	return 0
+}
+
+func (c *Client) allow() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.openUntil.IsZero() {
+		return true
+	}
+	if time.Now().Before(c.openUntil) {
+		return false
+	}
+	// Half-open: let one probe through. A second failure re-opens the circuit.
+	c.openUntil = time.Time{}
+	return true
+}
+
+func (c *Client) record(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil {
+		c.failures = 0
+		c.openUntil = time.Time{}
+		return
+	}
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) {
+		return
+	}
+	switch upstreamErr.Status {
+	case 0, http.StatusTooManyRequests, http.StatusInternalServerError,
+		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	default:
+		return
+	}
+	if upstreamErr.Code == "request_canceled" {
+		return
+	}
+	c.failures++
+	if c.failures >= breakerFailures {
+		c.openUntil = time.Now().Add(breakerCooldown)
+		c.failures = 0
+	}
+}
+
+func truncate(value string, limit int) string {
+	if len(value) <= limit {
+		return value
+	}
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	return string(runes[:limit])
+}

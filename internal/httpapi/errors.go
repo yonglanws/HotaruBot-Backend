@@ -34,6 +34,10 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		writeJSONError(w, http.StatusBadGateway, "invalid_save", err.Error())
 		return
 	}
+	if errors.Is(err, service.ErrRankingDisabled) {
+		writeJSONError(w, http.StatusServiceUnavailable, "ranking_disabled", "ranking history service is not configured")
+		return
+	}
 	var upstreamErr *upstream.Error
 	if errors.As(err, &upstreamErr) {
 		status := http.StatusBadGateway

@@ -52,6 +52,17 @@ type Config struct {
 	CacheTTLAnnouncement time.Duration
 	CacheTTLCard         time.Duration
 
+	// Standalone ranking history service (cmd/moenotes-ranking). An empty
+	// RankingBase disables /v1/ranking/* with 503 ranking_disabled.
+	RankingBase            string
+	RankingAPIKey          string
+	RankingAdminKey        string
+	RankingClientTimeout   time.Duration
+	RankingCacheTTLLine    time.Duration
+	RankingCacheTTLHistory time.Duration
+	RankingCacheTTLPredict time.Duration
+	RankingCacheTTLEvents  time.Duration
+
 	// SAVE_ENCRYPTION_KEY is a base64-encoded 32-byte AES-GCM key. When empty a
 	// key is generated under DataDir/save.key on first start.
 	SaveEncryptionKey string
@@ -89,6 +100,14 @@ func Load() (Config, error) {
 		CacheTTLGacha:          envDuration("CACHE_TTL_GACHA", time.Hour),
 		CacheTTLAnnouncement:   envDuration("CACHE_TTL_ANNOUNCEMENT", 10*time.Minute),
 		CacheTTLCard:           envDuration("CACHE_TTL_CARD", 24*time.Hour),
+		RankingBase:            strings.TrimRight(env("RANKING_BASE", ""), "/"),
+		RankingAPIKey:          env("RANKING_API_KEY", ""),
+		RankingAdminKey:        env("RANKING_ADMIN_KEY", ""),
+		RankingClientTimeout:   envDuration("RANKING_CLIENT_TIMEOUT", 5*time.Second),
+		RankingCacheTTLLine:    envDuration("RANKING_CACHE_TTL_LINE", 10*time.Second),
+		RankingCacheTTLHistory: envDuration("RANKING_CACHE_TTL_HISTORY", 60*time.Second),
+		RankingCacheTTLPredict: envDuration("RANKING_CACHE_TTL_PREDICT", 60*time.Second),
+		RankingCacheTTLEvents:  envDuration("RANKING_CACHE_TTL_EVENTS", 300*time.Second),
 		SaveEncryptionKey:      env("SAVE_ENCRYPTION_KEY", ""),
 		HaneokaWorkerURL:       strings.TrimRight(env("HANEOKA_WORKER_URL", ""), "/"),
 		HaneokaWorkerToken:     env("HANEOKA_WORKER_TOKEN", ""),
@@ -138,6 +157,9 @@ func Load() (Config, error) {
 	}
 	if cfg.UpstreamMode != "gateway" && cfg.OpenPlatformAppKey == "" {
 		return cfg, fmt.Errorf("OPEN_PLATFORM_APP_KEY is required for UPSTREAM_MODE=%s", cfg.UpstreamMode)
+	}
+	if cfg.RankingBase != "" && cfg.RankingAPIKey == "" {
+		return cfg, fmt.Errorf("RANKING_API_KEY is required when RANKING_BASE is set")
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return cfg, fmt.Errorf("create DATA_DIR: %w", err)

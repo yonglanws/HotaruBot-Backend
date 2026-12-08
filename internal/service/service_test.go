@@ -10,10 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/cache"
 	"hotarubot/ournotes-cloud/internal/config"
-	"hotarubot/ournotes-cloud/internal/secret"
-	"hotarubot/ournotes-cloud/internal/store"
 	"hotarubot/ournotes-cloud/internal/upstream"
 )
 
@@ -102,18 +99,7 @@ func testConfig(t *testing.T) config.Config {
 func newTestService(t *testing.T, fake *fakeProvider) (*Service, config.Config) {
 	t.Helper()
 	cfg := testConfig(t)
-	st, err := store.Open(cfg.DBPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	box, err := secret.New("", filepath.Join(cfg.DataDir, "save.key"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc := New(cfg, st, cache.New(st), box, fake)
-	t.Cleanup(svc.Close)
-	return svc, cfg
+	return newTestServiceWithConfig(t, cfg, fake), cfg
 }
 
 func gzipJSON(t *testing.T, value any) []byte {

@@ -2,6 +2,7 @@ package config
 
 import (
 	"testing"
+	"time"
 )
 
 func baseEnv(t *testing.T) {
@@ -12,6 +13,13 @@ func baseEnv(t *testing.T) {
 	t.Setenv("UPSTREAM_MODE", "hybrid")
 	t.Setenv("MOENOTES_API_KEY", "gateway-key")
 	t.Setenv("OPEN_PLATFORM_APP_KEY", "open-key")
+	for _, key := range []string{
+		"RANKING_BASE", "RANKING_API_KEY", "RANKING_ADMIN_KEY", "RANKING_CLIENT_TIMEOUT",
+		"RANKING_CACHE_TTL_LINE", "RANKING_CACHE_TTL_HISTORY", "RANKING_CACHE_TTL_PREDICT",
+		"RANKING_CACHE_TTL_EVENTS",
+	} {
+		t.Setenv(key, "")
+	}
 }
 
 func TestRPSDefaultsToDisabled(t *testing.T) {
@@ -70,5 +78,54 @@ func TestRPSRejectsInvalidValues(t *testing.T) {
 	t.Setenv("GATEWAY_RPS", "-1")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected an error for a negative GATEWAY_RPS")
+	}
+}
+
+func TestRankingDefaultsDisabled(t *testing.T) {
+	baseEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RankingBase != "" || cfg.RankingAPIKey != "" {
+		t.Fatalf("ranking must be disabled by default: %+v", cfg)
+	}
+	if cfg.RankingClientTimeout != 5*time.Second {
+		t.Fatalf("client timeout: %v", cfg.RankingClientTimeout)
+	}
+	if cfg.RankingCacheTTLLine != 10*time.Second || cfg.RankingCacheTTLHistory != time.Minute ||
+		cfg.RankingCacheTTLPredict != time.Minute || cfg.RankingCacheTTLEvents != 5*time.Minute {
+		t.Fatalf("ranking TTLs: %v/%v/%v/%v", cfg.RankingCacheTTLLine, cfg.RankingCacheTTLHistory,
+			cfg.RankingCacheTTLPredict, cfg.RankingCacheTTLEvents)
+	}
+}
+
+func TestRankingRequiresAPIKey(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("RANKING_BASE", "http://127.0.0.1:8083")
+	if _, err := Load(); err == nil {
+		t.Fatal("RANKING_BASE without RANKING_API_KEY must fail startup")
+	}
+}
+
+func TestRankingConfig(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("RANKING_BASE", "http://127.0.0.1:8083/")
+	t.Setenv("RANKING_API_KEY", "ranking-key")
+	t.Setenv("RANKING_ADMIN_KEY", "ranking-admin")
+	t.Setenv("RANKING_CLIENT_TIMEOUT", "3s")
+	t.Setenv("RANKING_CACHE_TTL_LINE", "7s")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RankingBase != "http://127.0.0.1:8083" {
+		t.Fatalf("base: %q", cfg.RankingBase)
+	}
+	if cfg.RankingAPIKey != "ranking-key" || cfg.RankingAdminKey != "ranking-admin" {
+		t.Fatalf("keys: %+v", cfg)
+	}
+	if cfg.RankingClientTimeout != 3*time.Second || cfg.RankingCacheTTLLine != 7*time.Second {
+		t.Fatalf("durations: %v/%v", cfg.RankingClientTimeout, cfg.RankingCacheTTLLine)
 	}
 }
