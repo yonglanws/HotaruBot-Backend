@@ -6,7 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestGatewayProfilePathAndAuth(t *testing.T) {
@@ -165,6 +167,65 @@ func TestGatewayHasNoSave(t *testing.T) {
 	var upstreamErr *Error
 	if !asError(err, &upstreamErr) || upstreamErr.Code != "unsupported" {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestRouterCircuitBreakerOpensAndRecovers(t *testing.T) {
+	gatewayHealthy := false
+	gatewayCalls, openCalls := 0, 0
+	gatewayServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gatewayCalls++
+		if !gatewayHealthy {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"kind":"maintenance"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"playerProfile":{"id":"from-gateway"}}`)
+	}))
+	defer gatewayServer.Close()
+	openServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		openCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"playerProfile":{"id":"from-open"}}`)
+	}))
+	defer openServer.Close()
+
+	router := NewRouter("hybrid", NewGateway(gatewayServer.URL, "gw", 5, 2), NewOpenPlatform(openServer.URL, "op", 5, 2))
+	router.breaker = newCircuitBreaker(2, 40*time.Millisecond)
+
+	for i := 0; i < 2; i++ {
+		if _, err := router.Profile(context.Background(), "tw", "1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if gatewayCalls != 2 || openCalls != 2 {
+		t.Fatalf("expected 2 failures before open, got gateway=%d open=%d", gatewayCalls, openCalls)
+	}
+	if !router.Stats().GatewayCircuitOpen {
+		t.Fatal("expected gateway circuit to be open")
+	}
+
+	// While circuit is open, gateway must be skipped.
+	if _, err := router.Profile(context.Background(), "tw", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if gatewayCalls != 2 || openCalls != 3 || router.Stats().CircuitSkips != 1 {
+		t.Fatalf("expected circuit skip, got gateway=%d open=%d skips=%d", gatewayCalls, openCalls, router.Stats().CircuitSkips)
+	}
+
+	// After cooldown and recovery, half-open probe restores closed state.
+	gatewayHealthy = true
+	time.Sleep(60 * time.Millisecond)
+	raw, err := router.Profile(context.Background(), "tw", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gatewayCalls != 3 || router.Stats().GatewayCircuitOpen {
+		t.Fatalf("expected half-open probe recovery, stats=%+v", router.Stats())
+	}
+	if !strings.Contains(string(raw), "from-gateway") {
+		t.Fatalf("expected gateway payload after recovery, got %s", raw)
 	}
 }
 
