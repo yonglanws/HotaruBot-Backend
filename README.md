@@ -6,7 +6,7 @@
 - **存档/卡池**：官方 StarMoe Box 上传 + StarMoe Open Platform `saves:read`
 - **组卡**：预留 Haneoka worker（WASM），当前返回 `unavailable` 直到配置
 - **Bot**：AstrBot 薄插件，只做指令解析与展示
-- **缓存**：SQLite TTL + single-flight；共享数据不按用户打上游
+- **缓存**：L1 内存 LRU + L2 SQLite TTL，single-flight 合并同 key 请求；共享数据不按用户打上游
 
 ## 架构
 
@@ -15,7 +15,7 @@ QQ / OneBot
       │
       ▼
 AstrBot（单实例）
-  └─ astrbot_plugin_ournotes_query
+  └─ astrbot_plugin_bdon（原 ournotes_query 已合并）
           │ 内网 HTTP + Bearer
           ▼
    ournotes-cloud（Go）
@@ -32,9 +32,8 @@ AstrBot（单实例）
 ## 目录
 
 ```text
-cmd/ournotes-cloud/        Go 入口
-internal/                  config / store / cache / secret / upstream / service / httpapi
-plugin/                    AstrBot 插件
+cmd/ournotes-cloud/        Go 入口（仅装配）
+internal/                  bootstrap / config / store / cache / secret / upstream / service / httpapi
 worker/                    Haneoka 组卡 worker（Node，无 npm 依赖）
 deploy/                    docker-compose、moenotes-api 配置模板
 docs/                      架构、部署、API
@@ -81,8 +80,10 @@ export GOTOOLCHAIN=local
 
 ### 4. 安装插件
 
-把 `plugin/` 目录放到 AstrBot 的 `data/plugins/astrbot_plugin_ournotes_query/`，
-在 WebUI 配置：
+插件已合并进 `astrbot_plugin_bdon`（在 `astrbot-work/plugins/` 里维护），不在本仓库。
+本仓库只对外提供 HTTP 契约（见 [docs/api.md](docs/api.md)）。
+
+在 AstrBot WebUI 配置：
 
 - `cloud_base`：`http://127.0.0.1:8081`（跨机填内网 IP）
 - `cloud_api_key`：与 `CLOUD_API_KEY` 一致
@@ -103,15 +104,19 @@ export GOTOOLCHAIN=local
 | `组卡 [活动] [歌曲] [难度] [类型] [条件]` | 提交 Haneoka 组卡任务；默认等待并直接返回结果图。类型：`pt` / `徽章` / `得分` / `跳过` / `跳过pt` / `综合力` / `撃奏` / `单人` / `挑战` / `cp` / `挑战跳过` |
 | `组卡歌曲 [关键词]` | 按标题/假名/罗马字搜索歌曲 ID 与可用难度 |
 | `组卡活动` | 列出当前数据集的活动 ID、挑战曲与时间 |
-| `组卡结果 <任务ID>` | 查询组卡任务；返回 MoeNotes 分享卡样式图片（成员/Snap 卡面、Lv/R/Sk、其他候选成员与支援卡面），失败降级为文字 |
+| `组卡结果 <任务ID>` | 查询组卡任务；返回组卡结果图（曲绘与计算设置、最佳卡组、候选表、成员/支援卡面），失败降级为文字 |
 | `查卡组 <活动ID> <玩家ID>` | 查玩家该活动使用的卡组 |
 
 ## 组卡结果示例
 
 `组卡` 提交后默认等待 20 秒，任务完成就直接发送结果图；也可以稍后发
-`组卡结果 <任务ID>`。图片按 MoeNotes 分享卡样式渲染：1200px 浅色卡片、
-成员/Snap 卡面、Lv/R/Sk、目标值与综合力、2–5 名候选（每队带 5 张成员卡面 + 5 张支援卡面）。
-渲染失败会自动降级为文字。
+`组卡结果 <任务ID>`。图片为 1200px 浅色结果页，沿用 bdon.moe 的 Material 3
+设计语言（冷灰底、白卡片、`#0072c2` 主色、4px 段落条、14.5px chips）：
+顶部展示曲绘、活动/乐队、目标与「已证明最优」状态；「推荐卡组」用左侧大号目标值、
+目标，5 张成员卡（Lv/卡阶/技能）及对应支援卡（卡阶），右侧加成/综合力/得分；
+「其他候选」按目标值排序，每行给出 5 张成员头像、5 张支援卡面、落后差值，并对齐
+加成、综合力、得分列。乐队色只用于小面积强调（段落条 / 乐队 chip），渲染失败会自动
+降级为文字。
 
 ![组卡结果示例](docs/assets/deck-result.png)
 
@@ -143,7 +148,7 @@ export GOTOOLCHAIN=local
 - ✅ Haneoka worker：引擎/数据集校验、`_player` 适配、线程池、组卡任务
 - ✅ 组卡目标：自由 / 撃奏 / 单人 Mission / 挑战 / CP / Skip / 活动奖励
 - ✅ 组卡参数：平均/最高、时间上限、准确率、固定/排除卡、多曲、房间、激奏名次
-- ✅ MoeNotes 分享卡样式图片（卡面、Lv/R/Sk、2–5 名）与一键出图
+- ✅ 组卡结果页（曲绘/乐队配色、最佳卡组、候选表、成员+支援卡面）与一键出图
 - ✅ cloud 侧组卡并发上限、重启恢复、旧任务回收
 - ⏳ 历史榜线服务（可接自建 `moenotes-ranking`）
 - ⏳ 订阅推送、管理后台、压测

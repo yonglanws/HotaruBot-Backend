@@ -78,6 +78,8 @@ cp .env.example .env
 - `HANEOKA_WORKER_CONCURRENCY=2`：worker 组卡线程数
 - `DECK_MAX_CONCURRENT=2`：cloud 同时发往 worker 的组卡任务数；建议不大于
   `HANEOKA_WORKER_CONCURRENCY`，突发任务在 cloud 排队而不是被 worker 429
+- `DECK_QUEUE_SIZE=16`：cloud 侧有界队列容量；满后 `POST /v1/deck/jobs` 返回
+  429 `deck_queue_full`（默认 `max(16, DECK_MAX_CONCURRENT × 8)`）
 - `DECK_JOB_TTL=168h` / `DECK_JOB_KEEP=20`：旧组卡任务保留时间与每绑定保留条数
 
 启动：
@@ -88,9 +90,14 @@ sudo chown -R 65532:65532 data/cloud   # cloud 容器用户
 sudo chown -R 1000:1000 data/haneoka   # worker 的 node 用户
 docker compose up -d --build
 curl -s http://127.0.0.1:8081/healthz
+curl -s http://127.0.0.1:8081/readyz
 curl -s http://127.0.0.1:8081/v1/status -H "Authorization: Bearer $CLOUD_API_KEY"
 curl -s http://127.0.0.1:8082/healthz
 ```
+
+`/healthz` 只表示进程存活；`/readyz` 会 `Ping` SQLite，compose 的 cloud
+healthcheck 用的就是它。cloud 只等 worker 容器启动，不等它就绪（组卡是可选的，
+worker 没起来时任务返回 `unavailable`）。
 
 首次启动 worker 会下载并校验约 30 MB 的引擎与数据集（intl + jp），之后从
 `deploy/data/haneoka` 复用。`/healthz` 返回 200 表示至少一个线程已加载完成。
@@ -122,11 +129,7 @@ WORKER_TOKEN=dev-token DATA_DIR=./data node src/server.mjs
 
 ## 4. 安装 AstrBot 插件
 
-把 `plugin/` 复制到：
-
-```text
-AstrBot/data/plugins/astrbot_plugin_ournotes_query/
-```
+插件已合并进 `astrbot_plugin_bdon`（在 `astrbot-work/plugins/` 里维护），不在本仓库。
 
 在 WebUI 插件配置填：
 
@@ -135,7 +138,7 @@ AstrBot/data/plugins/astrbot_plugin_ournotes_query/
 - `region`：默认区服
 - `moenotes_client_id`：开放平台 Client ID
 
-重载插件，日志出现 `ournotes-query 插件就绪`。
+重载插件，日志出现 `astrbot_plugin_bdon 插件就绪`。
 
 ## 5. 验证
 

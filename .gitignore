@@ -13,6 +13,4 @@ deploy/.env
 deploy/moenotes-api/config.toml
 *.zip
 
-# Generated deck renders
-plugin-renders/
 node_modules/

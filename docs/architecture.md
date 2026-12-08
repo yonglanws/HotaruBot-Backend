@@ -13,7 +13,7 @@
 | 组件 | 职责 | 部署 |
 |---|---|---|
 | AstrBot | 消息平台接入、指令解析、展示 | 现有 .55 |
-| `astrbot_plugin_ournotes_query` | 薄客户端，调 cloud | AstrBot 插件目录 |
+| `astrbot_plugin_bdon` | 薄客户端，调 cloud | AstrBot 插件目录 |
 | `ournotes-cloud`（本仓库） | API、缓存、绑定、存档、组卡队列 | Go，Docker/本机 |
 | `moenotes-api`（自建） | 游戏协议网关 | Docker，内网 |
 | StarMoe Open Platform | 存档下载 + 查询兜底 | bdon.moe（官方） |
@@ -26,11 +26,16 @@
 
 ```text
 插件 → cloud /v1/profile/{region}/{id}
-  → SQLite 缓存命中？返回
+  → L1 内存 LRU 命中？返回
+  → L2 SQLite 缓存命中？返回（并回填 L1）
+  → singleflight 合并同 key 并发请求
   → Router → moenotes-api /v1/{region}/profile/{id}
   → 失败且可重试 → 开放平台 moenotes/{region}/profile/{id}
-  → 写缓存（默认 10 分钟）
+  → 写 L2 + L1（默认 10 分钟）
 ```
+
+缓存分两级：进程内 LRU（512 条、单条 2 MiB 上限）做热数据，SQLite `cache` 表
+做重启后仍可用的 L2；`/v1/status` 的 `cache.memoryHits/storeHits/misses` 可看命中率。
 
 ### 查榜
 
@@ -63,7 +68,8 @@
 插件 → cloud /v1/deck/jobs
   → 检查 inventory 是否存在
   → 建 job（SQLite）
-  → 异步 POST {HANEOKA_WORKER_URL}/v1/recommend
+  → 入有界队列（DECK_QUEUE_SIZE，默认 max(16, 并发×8)）；满则 429 deck_queue_full
+  → DECK_MAX_CONCURRENT 个 worker 异步 POST {HANEOKA_WORKER_URL}/v1/recommend
        body: {region, profileId, eventId, songId, difficulty, goal, player}
   → worker:
        1. region → intl / jp
@@ -98,6 +104,9 @@ worker 启动时从 `bdon.moe/haneoka-team-engine/runtime.json` 和
 - `hybrid`：优先网关；网络错误、429、5xx 时回退开放平台
 
 不回退的情况：400、401、403、404。404 是“确实没有”，回退会掩盖真实结果。
+
+熔断：网关连续 5 次可重试失败后打开 30 秒；打开期间 hybrid 直接走开放平台
+（`upstream.circuitSkips` 计数），冷却后放一个探针请求，成功即恢复。
 
 `Save` 永远只走开放平台。
 
@@ -140,6 +149,11 @@ SQLite WAL，四张表：
 
 单实例足够 10k 用户；多实例时换 Postgres/Redis，并把 `cache` 换成共享缓存。
 
+连接池：写连接固定 1 条（SQLite 单写者，避免 `database is locked`），读连接
+4 条并行；`:memory:` 模式退化为单池。`store.Store` 已按领域拆成
+`bindings.go` / `saves.go` / `cache_store.go` / `deck_jobs.go`，`service.Store`
+是接口，换成 Postgres 时不需要改业务层。
+
 ## 安全与隐私
 
 - cloud 只绑内网；`moenotes-api` 只绑 `127.0.0.1`。
@@ -151,7 +165,8 @@ SQLite WAL，四张表：
 
 ## Haneoka 接入
 
-当前仓库只预留 worker 接口，不包含引擎代码。接入时：
+`worker/` 已包含 worker 实现（Node，无 npm 依赖）；引擎与数据集不随仓库分发，
+首次启动时下载并校验。接入/升级时：
 
 1. 自托管 `https://bdon.moe/haneoka-team-engine/` 的 `runtime.json`、`solver.mjs`、
    `team-engine.wasm`、`LICENSE`、`NOTICE`。
@@ -160,6 +175,13 @@ SQLite WAL，四张表：
 4. 在 worker 里运行搜索，限制时间预算，返回候选/已证明状态。
 5. **AGPL-3.0-only + 署名**：界面保留
    `Team-building algorithm from Haneoka — https://haneoka.org`，并遵守源码提供义务。
+
+## 可观测性
+
+- `GET /healthz`：进程存活，不碰数据库。
+- `GET /readyz`：`Ping` SQLite；docker compose 的 cloud healthcheck 用它。
+- `GET /v1/status` / `/v1/admin/status`：缓存命中、组卡队列深度/在跑数、上游
+  请求/错误/回退/熔断状态。
 
 ## 不在本仓库
 

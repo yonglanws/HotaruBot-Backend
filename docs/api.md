@@ -6,7 +6,7 @@
 Authorization: Bearer <CLOUD_API_KEY>
 ```
 
-`/v1/admin/*` 使用 `CLOUD_ADMIN_KEY`。`/healthz` 不需要鉴权。
+`/v1/admin/*` 使用 `CLOUD_ADMIN_KEY`。`/healthz` 与 `/readyz` 不需要鉴权。
 
 错误统一为：
 
@@ -19,7 +19,7 @@ Authorization: Bearer <CLOUD_API_KEY>
 | 400 | 参数/请求体不合法 |
 | 401 | Bearer 缺失或错误 |
 | 404 | 玩家/绑定/存档/任务不存在 |
-| 429 | 上游限流；带 `Retry-After` |
+| 429 | 上游限流或组卡队列已满；带 `Retry-After` |
 | 502 | 上游协议/传输失败 |
 | 503 | 上游维护/未配置/游戏会话不可用 |
 | 504 | 上游超时 |
@@ -47,6 +47,14 @@ Authorization: Bearer <CLOUD_API_KEY>
 ### `GET /v1/profile/{region}/{profileId}/card/{page}`
 
 返回 `image/png`，`page` 从 1 开始。
+
+### `GET /v1/profiles/{region}?accountIds=21119987976`
+
+批量查询玩家基础信息（含 `level`、`avatarId`、`playerId`），最多 100 个 ID。
+
+### `GET /v1/player/{region}/{playerId}/favorites`
+
+返回玩家收藏统计（`{"totalFavorite": ...}`）。
 
 ### `GET /v1/event/{region}/{eventId}/ranking?ranks=1,10,100`
 
@@ -120,6 +128,10 @@ Authorization: Bearer <CLOUD_API_KEY>
 ### `GET /v1/inventory/{bindingId}`
 
 返回同一份摘要。
+
+### `GET /v1/saves/progression/{bindingId}?autoImport=1&refresh=0`
+
+从加密存档解密提取角色经验、歌曲通关/FC/AP、高分评级、持有卡与激奏进度摘要（用于渲染 1160×688 资料卡与歌曲进度页），不返回原始 `_player`。`autoImport=1` 时若本地尚无存档会自动触发一次导入；`refresh=1` 时强制重新拉取。
 
 ## 开放平台授权
 
@@ -209,6 +221,10 @@ Authorization: Bearer <CLOUD_API_KEY>
 {"id":"...","status":"queued","bindingId":1,"region":"tw","eventId":4}
 ```
 
+任务进入有界队列，由 `DECK_MAX_CONCURRENT` 个 worker 并发消费；队列容量为
+`DECK_QUEUE_SIZE`（默认 `max(16, 并发数 × 8)`）。队列已满时返回
+429 `deck_queue_full`，带 `Retry-After: 5`，任务标记为 `failed`。
+
 `HANEOKA_WORKER_URL` 为空时直接返回 `status: "unavailable"`。
 配置后，后端会 `POST {HANEOKA_WORKER_URL}/v1/recommend`，请求体包含
 `region/profileId/eventId/songId/difficulty/goal/player`，`player` 是解密后的
@@ -251,6 +267,15 @@ Authorization: Bearer <CLOUD_API_KEY>
 
 ## 运维
 
+### `GET /healthz`
+
+进程存活探针，不访问数据库，固定返回 `{"status":"ok"}`。
+
+### `GET /readyz`
+
+就绪探针，`Ping` 一次 SQLite。成功返回 200 `{"status":"ready"}`，
+失败返回 503 `{"error":{"code":"not_ready",...}}`。容器 healthcheck 使用此接口。
+
 ### `GET /v1/status`
 
 ```json
@@ -261,9 +286,27 @@ Authorization: Bearer <CLOUD_API_KEY>
   "haneokaConfigured":true,
   "cacheEntries":42,
   "bindings":1,
-  "saveImports":1
+  "saveImports":1,
+  "deckQueueDepth":0,
+  "deckQueueCap":16,
+  "deckActive":0,
+  "cache":{"memoryHits":120,"storeHits":8,"misses":3,"memoryEntries":31},
+  "upstream":{
+    "gatewayRequests":128,
+    "gatewayErrors":2,
+    "openRequests":5,
+    "openErrors":0,
+    "fallbacks":1,
+    "circuitSkips":0,
+    "gatewayCircuitOpen":false
+  }
 }
 ```
+
+`cacheEntries` 是 L2（SQLite）条目数，`cache.*` 是两级缓存命中统计
+（L1 内存 LRU → L2 SQLite）。`upstream.gatewayCircuitOpen` 为 true 时表示
+网关熔断中（连续 5 次可重试失败，冷却 30 秒），此期间 hybrid 模式直接走
+开放平台；`gatewayOpenUntil` 给出预计恢复时间。
 
 ### `GET /v1/admin/status`
 
