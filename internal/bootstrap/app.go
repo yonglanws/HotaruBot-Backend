@@ -1,0 +1,135 @@
+package bootstrap
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"path/filepath"
+	"time"
+
+	"hotarubot/ournotes-cloud/internal/cache"
+	"hotarubot/ournotes-cloud/internal/config"
+	"hotarubot/ournotes-cloud/internal/httpapi"
+	"hotarubot/ournotes-cloud/internal/secret"
+	"hotarubot/ournotes-cloud/internal/service"
+	"hotarubot/ournotes-cloud/internal/store"
+	"hotarubot/ournotes-cloud/internal/upstream"
+)
+
+// App owns the initialized dependencies and HTTP server lifecycle.
+type App struct {
+	cfg        config.Config
+	version    string
+	store      *store.Store
+	service    *service.Service
+	router     *upstream.Router
+	httpServer *http.Server
+}
+
+func New(cfg config.Config, version string) (*App, error) {
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+
+	box, err := secret.New(cfg.SaveEncryptionKey, filepath.Join(cfg.DataDir, "save.key"))
+	if err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("save encryption: %w", err)
+	}
+
+	gateway := upstream.NewGateway(cfg.MoenotesAPIBase, cfg.MoenotesAPIKey, int(cfg.UpstreamTimeout.Seconds()), cfg.UpstreamMaxConcurrency)
+	open := upstream.NewOpenPlatform(cfg.OpenPlatformBase, cfg.OpenPlatformAppKey, int(cfg.UpstreamTimeout.Seconds()), cfg.UpstreamMaxConcurrency)
+	router := upstream.NewRouter(cfg.UpstreamMode, gateway, open)
+
+	svc := service.New(cfg, st, cache.New(st), box, router)
+	if stale, err := svc.FailStaleDeckJobs(context.Background()); err != nil {
+		slog.Warn("failed to close stale deck jobs", "error", err)
+	} else if stale > 0 {
+		slog.Info("closed stale deck jobs from the previous process", "count", stale)
+	}
+
+	handler := httpapi.New(cfg, svc)
+	httpServer := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           handler.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       20 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+
+	return &App{
+		cfg:        cfg,
+		version:    version,
+		store:      st,
+		service:    svc,
+		router:     router,
+		httpServer: httpServer,
+	}, nil
+}
+
+func (a *App) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer func() {
+		a.service.Close()
+		_ = a.store.Close()
+	}()
+
+	go a.maintenanceLoop(runCtx)
+
+	errCh := make(chan error, 1)
+	go func() {
+		slog.Info("ournotes-cloud started",
+			"version", a.version,
+			"listen", a.cfg.ListenAddr,
+			"upstream_mode", a.cfg.UpstreamMode,
+			"gateway_configured", a.router.GatewayConfigured(),
+			"open_platform_configured", a.router.OpenConfigured(),
+			"haneoka_configured", a.cfg.HaneokaWorkerURL != "",
+		)
+		if err := a.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			cancel()
+		}
+		close(errCh)
+	}()
+
+	<-runCtx.Done()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer shutdownCancel()
+	if err := a.httpServer.Shutdown(shutdownCtx); err != nil {
+		slog.Warn("graceful shutdown failed", "error", err)
+	}
+	slog.Info("ournotes-cloud stopped")
+	return <-errCh
+}
+
+func (a *App) maintenanceLoop(ctx context.Context) {
+	ticker := time.NewTicker(10 * time.Minute)
+	defer ticker.Stop()
+	ticks := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			ticks++
+			if deleted, err := a.service.PurgeExpired(context.Background()); err != nil {
+				slog.Warn("cache purge failed", "error", err)
+			} else if deleted > 0 {
+				slog.Info("cache purged", "deleted", deleted)
+			}
+			if ticks%6 == 0 {
+				if deleted, err := a.service.PurgeDeckJobs(context.Background()); err != nil {
+					slog.Warn("deck job purge failed", "error", err)
+				} else if deleted > 0 {
+					slog.Info("deck jobs purged", "deleted", deleted)
+				}
+			}
+		}
+	}
+}
