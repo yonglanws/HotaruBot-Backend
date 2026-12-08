@@ -1,0 +1,189 @@
+package rankingclient
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"hotarubot/ournotes-cloud/internal/upstream"
+)
+
+func TestDisabledClient(t *testing.T) {
+	client := New("", "key", "", time.Second)
+	if client.Configured() {
+		t.Fatal("an empty base must be disabled")
+	}
+	if _, err := client.Get(context.Background(), "/v1/events/tw", nil); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("got %v, want ErrDisabled", err)
+	}
+}
+
+func TestGetSendsBearerAndQuery(t *testing.T) {
+	var auth, path, query string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = r.Header.Get("Authorization")
+		path = r.URL.Path
+		query = r.URL.RawQuery
+		_, _ = w.Write([]byte(`{"events":[]}`))
+	}))
+	defer server.Close()
+
+	client := New(server.URL, "api-key", "admin-key", time.Second)
+	payload, err := client.Get(context.Background(), "/v1/events/tw", url.Values{"status": {"ongoing"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(payload) != `{"events":[]}` {
+		t.Fatalf("payload: %s", payload)
+	}
+	if auth != "Bearer api-key" {
+		t.Fatalf("auth: %q", auth)
+	}
+	if path != "/v1/events/tw" || query != "status=ongoing" {
+		t.Fatalf("path=%q query=%q", path, query)
+	}
+}
+
+func TestAdminUsesTheAdminKey(t *testing.T) {
+	var auth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"upserted":1}`))
+	}))
+	defer server.Close()
+
+	client := New(server.URL, "api-key", "admin-key", time.Second)
+	if _, err := client.PostAdmin(context.Background(), "/v1/admin/events/import", []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if auth != "Bearer admin-key" {
+		t.Fatalf("auth: %q", auth)
+	}
+}
+
+func TestAdminWithoutKeyIsUnavailable(t *testing.T) {
+	client := New("http://127.0.0.1:1", "api-key", "", time.Second)
+	_, err := client.PostAdmin(context.Background(), "/v1/admin/events/import", []byte(`{}`))
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) {
+		t.Fatalf("got %v", err)
+	}
+	if upstreamErr.Status != http.StatusServiceUnavailable || upstreamErr.Code != "ranking_admin_not_configured" {
+		t.Fatalf("error: %+v", upstreamErr)
+	}
+}
+
+func TestErrorMapping(t *testing.T) {
+	tests := []struct {
+		name       string
+		status     int
+		body       string
+		retryAfter string
+		wantStatus int
+		wantCode   string
+		wantRetry  time.Duration
+	}{
+		{"not found", 404, `{"error":{"code":"event_not_found","message":"no event"}}`, "", 404, "event_not_found", 0},
+		{"rate limited", 429, `{"error":{"code":"rate_limited"}}`, "7", 429, "rate_limited", 7 * time.Second},
+		{"database down", 503, `{"error":{"code":"database_unavailable"}}`, "", 503, "ranking_unavailable", 0},
+		{"bad gateway", 502, `{"error":{"code":"boom"}}`, "", 502, "ranking_upstream", 0},
+		{"server error", 500, `{"error":{"code":"boom"}}`, "", 502, "ranking_upstream", 0},
+		{"bad credentials", 401, `{"error":{"code":"unauthorized"}}`, "", 502, "ranking_upstream", 0},
+		{"plain text", 500, `boom`, "", 502, "ranking_upstream", 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if test.retryAfter != "" {
+					w.Header().Set("Retry-After", test.retryAfter)
+				}
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+			client := New(server.URL, "key", "admin", time.Second)
+			_, err := client.Get(context.Background(), "/v1/events/tw", nil)
+			var upstreamErr *upstream.Error
+			if !errors.As(err, &upstreamErr) {
+				t.Fatalf("got %v", err)
+			}
+			if upstreamErr.Status != test.wantStatus || upstreamErr.Code != test.wantCode {
+				t.Fatalf("got %d/%s, want %d/%s", upstreamErr.Status, upstreamErr.Code, test.wantStatus, test.wantCode)
+			}
+			if upstreamErr.RetryAfter != test.wantRetry {
+				t.Fatalf("retry after: %v", upstreamErr.RetryAfter)
+			}
+		})
+	}
+}
+
+func TestTimeoutMapsTo504(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	client := New(server.URL, "key", "", 20*time.Millisecond)
+	_, err := client.Get(context.Background(), "/v1/events/tw", nil)
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) {
+		t.Fatalf("got %v", err)
+	}
+	if upstreamErr.Status != http.StatusGatewayTimeout || upstreamErr.Code != "ranking_timeout" {
+		t.Fatalf("error: %+v", upstreamErr)
+	}
+}
+
+func TestCircuitOpensAfterThreeFailures(t *testing.T) {
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		http.Error(w, `{"error":{"code":"boom"}}`, http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	client := New(server.URL, "key", "", time.Second)
+	for i := 0; i < 3; i++ {
+		if _, err := client.Get(context.Background(), "/v1/events/tw", nil); err == nil {
+			t.Fatalf("call %d unexpectedly succeeded", i+1)
+		}
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("hits: %d", hits.Load())
+	}
+	_, err := client.Get(context.Background(), "/v1/events/tw", nil)
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) {
+		t.Fatalf("got %v", err)
+	}
+	if upstreamErr.Status != http.StatusServiceUnavailable || upstreamErr.Code != "ranking_unavailable" {
+		t.Fatalf("breaker error: %+v", upstreamErr)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("open circuit still called upstream: %d", hits.Load())
+	}
+}
+
+func TestSuccessResetsTheFailureStreak(t *testing.T) {
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		call := calls.Add(1)
+		if call == 3 || call == 6 {
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		http.Error(w, `{"error":{"code":"boom"}}`, http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	client := New(server.URL, "key", "", time.Second)
+	for i := 0; i < 6; i++ {
+		_, _ = client.Get(context.Background(), "/v1/events/tw", nil)
+	}
+	if calls.Load() != 6 {
+		t.Fatalf("circuit opened despite the successful probes: %d", calls.Load())
+	}
+}

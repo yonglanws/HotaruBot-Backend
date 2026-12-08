@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"hotarubot/ournotes-cloud/internal/service"
 )
@@ -151,6 +153,106 @@ func (s *Server) handleAnnouncements(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeRawJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleRankingEvents(w http.ResponseWriter, r *http.Request) {
+	limit := 20
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value <= 0 {
+			writeError(w, r, &service.ValidationError{Field: "limit", Message: "must be a positive integer"})
+			return
+		}
+		limit = value
+	}
+	payload, err := s.svc.RankingEvents(r.Context(), r.PathValue("region"), r.URL.Query().Get("status"), limit)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleRankingLine(w http.ResponseWriter, r *http.Request) {
+	eventID, err := parsePositiveInt64(r.PathValue("eventID"), "eventId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	ranks, err := parseRanks(r.URL.Query().Get("ranks"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	payload, err := s.svc.RankingLine(r.Context(), r.PathValue("region"), eventID, ranks)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleRankingHistory(w http.ResponseWriter, r *http.Request) {
+	eventID, err := parsePositiveInt64(r.PathValue("eventID"), "eventId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	ranks, err := parseRanks(r.URL.Query().Get("ranks"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	from, err := parseUnixParam(r.URL.Query().Get("from"), "from")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	to, err := parseUnixParam(r.URL.Query().Get("to"), "to")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	payload, err := s.svc.RankingHistory(r.Context(), r.PathValue("region"), eventID,
+		ranks, from, to, r.URL.Query().Get("step"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleRankingSync(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_body", "request body is too large or unreadable")
+		return
+	}
+	payload, err := s.svc.SyncRankingEvents(r.Context(), body)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
+// parseUnixParam accepts Unix seconds or RFC3339; an empty value means "use
+// the ranking service default".
+func parseUnixParam(raw, field string) (int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	if value, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if value < 0 {
+			return 0, &service.ValidationError{Field: field, Message: "must not be negative"}
+		}
+		return value, nil
+	}
+	if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+		return parsed.Unix(), nil
+	}
+	return 0, &service.ValidationError{Field: field, Message: "must be Unix seconds or RFC3339"}
 }
 
 type createBindingRequest struct {

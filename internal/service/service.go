@@ -15,6 +15,7 @@ import (
 	"hotarubot/ournotes-cloud/internal/cache"
 	"hotarubot/ournotes-cloud/internal/config"
 	"hotarubot/ournotes-cloud/internal/model"
+	"hotarubot/ournotes-cloud/internal/rankingclient"
 	"hotarubot/ournotes-cloud/internal/secret"
 	"hotarubot/ournotes-cloud/internal/upstream"
 )
@@ -54,6 +55,7 @@ type Service struct {
 	cache       *cache.Cache
 	box         *secret.Box
 	upstream    upstream.Provider
+	ranking     *rankingclient.Client
 	worker      *http.Client
 	deckQueue   chan deckTask
 	deckActive  atomic.Int64
@@ -73,12 +75,17 @@ func New(cfg config.Config, st Store, c *cache.Cache, box *secret.Box, provider 
 		queueSize = max(16, concurrency*8)
 	}
 	deckCtx, deckCancel := context.WithCancel(context.Background())
+	var ranking *rankingclient.Client
+	if cfg.RankingBase != "" {
+		ranking = rankingclient.New(cfg.RankingBase, cfg.RankingAPIKey, cfg.RankingAdminKey, cfg.RankingClientTimeout)
+	}
 	s := &Service{
 		cfg:        cfg,
 		store:      st,
 		cache:      c,
 		box:        box,
 		upstream:   provider,
+		ranking:    ranking,
 		worker:     &http.Client{Timeout: 180 * time.Second},
 		deckQueue:  make(chan deckTask, queueSize),
 		deckCtx:    deckCtx,
@@ -104,6 +111,7 @@ type Status struct {
 	GatewayConfigured      bool            `json:"gatewayConfigured"`
 	OpenPlatformConfigured bool            `json:"openPlatformConfigured"`
 	HaneokaConfigured      bool            `json:"haneokaConfigured"`
+	RankingConfigured      bool            `json:"rankingConfigured"`
 	CacheEntries           int             `json:"cacheEntries"`
 	Bindings               int             `json:"bindings"`
 	SaveImports            int             `json:"saveImports"`
@@ -150,6 +158,7 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	status := Status{
 		UpstreamMode:      s.cfg.UpstreamMode,
 		HaneokaConfigured: s.cfg.HaneokaWorkerURL != "",
+		RankingConfigured: s.ranking != nil,
 		DeckQueueDepth:    len(s.deckQueue),
 		DeckQueueCap:      cap(s.deckQueue),
 		DeckActive:        s.deckActive.Load(),

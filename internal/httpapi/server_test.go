@@ -404,3 +404,115 @@ func TestProfilesFavoritesAndSaveProgressionEndpoints(t *testing.T) {
 		t.Fatalf("progression status=%d body=%s", resp.StatusCode, body)
 	}
 }
+
+func TestRankingDisabledReturns503(t *testing.T) {
+	server, _ := newTestServer(t, &stubProvider{})
+	resp, body := request(t, server.Client(), http.MethodGet, server.URL+"/v1/ranking/events/tw", "test-key", nil)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+	var payload struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Error.Code != "ranking_disabled" {
+		t.Fatalf("code=%q body=%s", payload.Error.Code, body)
+	}
+}
+
+func TestRankingProxyForwardsAndCaches(t *testing.T) {
+	var calls atomic.Int64
+	var auth string
+	ranking := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		auth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"tiers":[{"rank":1,"score":100}]}`))
+	}))
+	defer ranking.Close()
+
+	server, _ := newTestServer(t, &stubProvider{}, func(cfg *config.Config) {
+		cfg.RankingBase = ranking.URL
+		cfg.RankingAPIKey = "ranking-key"
+		cfg.RankingCacheTTLLine = time.Minute
+	})
+	for i := 0; i < 2; i++ {
+		resp, body := request(t, server.Client(), http.MethodGet,
+			server.URL+"/v1/ranking/events/tw/42/line?ranks=10,1,100", "test-key", nil)
+		if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"rank":1`)) {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("ranking calls=%d, want 1 (cloud cache)", calls.Load())
+	}
+	if auth != "Bearer ranking-key" {
+		t.Fatalf("auth=%q", auth)
+	}
+}
+
+func TestRankingProxyMapsNotFound(t *testing.T) {
+	ranking := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"code":"event_not_found","message":"no such event"}}`))
+	}))
+	defer ranking.Close()
+	server, _ := newTestServer(t, &stubProvider{}, func(cfg *config.Config) {
+		cfg.RankingBase = ranking.URL
+		cfg.RankingAPIKey = "ranking-key"
+	})
+	resp, body := request(t, server.Client(), http.MethodGet,
+		server.URL+"/v1/ranking/events/tw/42/line", "test-key", nil)
+	if resp.StatusCode != http.StatusNotFound || !bytes.Contains(body, []byte("event_not_found")) {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+}
+
+func TestRankingProxyMapsTimeoutTo504(t *testing.T) {
+	ranking := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer ranking.Close()
+	server, _ := newTestServer(t, &stubProvider{}, func(cfg *config.Config) {
+		cfg.RankingBase = ranking.URL
+		cfg.RankingAPIKey = "ranking-key"
+		cfg.RankingClientTimeout = 20 * time.Millisecond
+	})
+	resp, body := request(t, server.Client(), http.MethodGet,
+		server.URL+"/v1/ranking/events/tw/42/line", "test-key", nil)
+	if resp.StatusCode != http.StatusGatewayTimeout || !bytes.Contains(body, []byte("ranking_timeout")) {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+}
+
+func TestRankingSyncUsesTheRankingAdminKey(t *testing.T) {
+	var auth string
+	var body []byte
+	ranking := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = r.Header.Get("Authorization")
+		body, _ = io.ReadAll(r.Body)
+		_, _ = w.Write([]byte(`{"upserted":1}`))
+	}))
+	defer ranking.Close()
+	server, _ := newTestServer(t, &stubProvider{}, func(cfg *config.Config) {
+		cfg.RankingBase = ranking.URL
+		cfg.RankingAPIKey = "ranking-key"
+		cfg.RankingAdminKey = "ranking-admin"
+	})
+	resp, responseBody := request(t, server.Client(), http.MethodPost,
+		server.URL+"/v1/ranking/events/sync", "test-key",
+		map[string]any{"region": "tw", "events": []any{}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, responseBody)
+	}
+	if auth != "Bearer ranking-admin" {
+		t.Fatalf("ranking auth=%q", auth)
+	}
+	if !bytes.Contains(body, []byte(`"region":"tw"`)) {
+		t.Fatalf("ranking body=%s", body)
+	}
+}
