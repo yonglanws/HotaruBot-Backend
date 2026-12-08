@@ -2,8 +2,9 @@
 
 > **状态**：P0 核心已落地（2026-12-09）：`cmd/moenotes-ranking` + `internal/ranking` 提供
 > 5 张 P0 表、采样器与 `events`/`line`/`history`/`health` API（含 `admin/events/import`、
-> `admin/tiers`、`admin/sampling`）。预测、订阅、回测、Prometheus 指标仍是设计稿（P1/P2）。
-> 实现与本文的差异集中在 §8.1 末尾的“P0 落地差异”。
+> `admin/tiers`、`admin/sampling`）；cloud 代理（§6.1）也已落地（X-02）。预测、订阅、
+> 回测、Prometheus 指标仍是设计稿（P1/P2）。实现与本文的差异集中在 §8.1 末尾的
+> “P0 落地差异”。
 >
 > **证据约定**：【事实】= 本次读到的代码/文档/数据；【推断】= 由现状推导、未实测；【建议】= 设计选择。JSON 里的数字均为**格式示例**；环境变量、DDL 默认值与标“建议默认值”的数字是设计参数，不是生产数据。
 >
@@ -1292,7 +1293,7 @@ else:
 
 **为什么由 cloud 代理**：插件只认识 cloud（`CLOUD_API_KEY`），不应该再持有 ranking 的密钥；cloud 还能统一做缓存、错误码和降级。
 
-**配置【规划】**（加到 `internal/config/config.go`，环境变量名如下）：
+**配置【已落地 2026-12-09】**（`internal/config/config.go`，环境变量名如下）：
 
 | 字段 | 环境变量 | 默认 | 说明 |
 |---|---|---|---|
@@ -1305,9 +1306,9 @@ else:
 | `RankingCacheTTLPredict` | `RANKING_CACHE_TTL_PREDICT` | `60s` | 预测 |
 | `RankingCacheTTLEvents` | `RANKING_CACHE_TTL_EVENTS` | `300s` | 活动日历 |
 
-**客户端【规划】**：`internal/upstream/ranking.go` 或 `internal/rankingclient/client.go`，返回 `json.RawMessage` 与 `*upstream.Error`。复用 `upstream.Error` 的好处是 `writeError` 的映射不用改（`internal/httpapi/errors.go:37-61`），但 **timeout 必须显式构造成 `Status:504`**，见下面的错误映射说明。
+**客户端【已落地 2026-12-09，位于 `internal/rankingclient`】**：返回 `json.RawMessage` 与 `*upstream.Error`。复用 `upstream.Error` 的好处是 `writeError` 的映射不用改（`internal/httpapi/errors.go:37-61`），但 **timeout 必须显式构造成 `Status:504`**，见下面的错误映射说明。
 
-**路由【规划】**（`internal/httpapi/server.go` 追加）：
+**路由【已落地 2026-12-09；P0 只代理 events/line/history/sync】**（`internal/httpapi/server.go` 追加）：
 
 ```text
 GET    /v1/ranking/events/{region}
@@ -1321,6 +1322,9 @@ DELETE /v1/ranking/subscriptions/{id}
 GET    /v1/ranking/notifications
 POST   /v1/ranking/notifications/ack
 ```
+
+> P0 的 ranking 服务还没有 `predict`/`subscriptions`/`notifications`；这些路由在 P1
+> 落地后再补代理，现在不要提前暴露。
 
 - 读接口用 `s.auth`（`CLOUD_API_KEY`），与现有 `/v1/*` 一致（`internal/httpapi/server.go:30-51`）。
 - 转发是**显式映射**，不是简单去掉 `ranking/`：

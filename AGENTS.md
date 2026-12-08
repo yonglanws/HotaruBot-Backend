@@ -60,6 +60,7 @@ HotaruBot/
 │   ├── store/                     # SQLite：store.go、bindings.go、saves.go、cache_store.go、deck_jobs.go
 │   ├── cache/cache.go             # 两级 TTL 缓存 + singleflight
 │   ├── ranking/                   # 榜线服务：store/config/sampler/api/parse（独立 SQLite）
+│   ├── rankingclient/client.go    # cloud → ranking 客户端：Bearer、超时 504、轻量熔断
 │   ├── secret/secret.go           # 存档 AES-256-GCM
 │   ├── upstream/                  # httpclient / gateway / openplatform / router / circuit
 │   └── model/model.go             # 领域模型、region 与 profile ID 规则
@@ -83,6 +84,7 @@ HotaruBot/
 | `internal/store` | SQLite 读写池、四张表、按领域拆分的 CRUD | `store.Open`（`internal/store/store.go:28`） |
 | `internal/cache` | L1 LRU（512 条 / 单条 2 MiB / 总 64 MiB）+ L2 SQLite + 按 key singleflight | `Cache.FetchJSON`（`internal/cache/cache.go:88`） |
 | `internal/ranking` | 榜线历史：独立 SQLite（5 张 P0 表）、gateway 采样器、`events`/`line`/`history`/`health` API | `ranking.Open`、`NewSampler`、`NewServer`（`internal/ranking/store.go`、`sampler.go`、`api.go`） |
+| `internal/rankingclient` | cloud → ranking 的 JSON 客户端：Bearer、超时→504、错误归一、3 次失败/30s 熔断 | `rankingclient.New`、`Client.Get`、`Client.PostAdmin`（`internal/rankingclient/client.go`） |
 | `internal/secret` | AES-256-GCM 加密存档；密钥来自 `SAVE_ENCRYPTION_KEY` 或 `DATA_DIR/save.key` | `secret.New`（`internal/secret/secret.go:22`） |
 | `internal/upstream` | 网关 / 开放平台两个 Provider、hybrid 路由、熔断、错误分类 | `upstream.NewRouter`（`internal/upstream/router.go:39`） |
 | `internal/model` | `Binding`、`Profile`、`InventorySummary`、`SaveProgression`、`DeckJob`；region 与 ID 校验 | `model.NormalizeRegion`（`internal/model/model.go:163`） |
@@ -241,7 +243,7 @@ python -m pytest tests -q
   不会静默退化成无限速（`internal/config/config.go`）。
 - 改限速相关配置要同步 `deploy/.env.example` 与 `docs/deployment.md`。
 
-### 4.4.2 榜线服务采样（`internal/ranking`）
+### 4.4.2 榜线服务与 cloud 代理（`internal/ranking`、`internal/rankingclient`）
 
 - 独立进程 `cmd/moenotes-ranking`，独立 SQLite `ranking.db`；**不要**把它塞进 cloud 的
   `internal/store`（cloud 的写池只有 1 条连接，见 §4.8）。
@@ -254,8 +256,17 @@ python -m pytest tests -q
 - 失败退避：可重试错误按 `5s × 2^(n-1)`、上限 300 秒；`RANKING_RETRY_MAX` 只控制单次
   采样内部的重试次数。频率自适应见 `docs/ranking-service.md` §2.6。
 - 时间一律 Unix 秒；`from`/`to` 接受 RFC3339，但入库只用 Unix 秒。
-- 改配置同步 `deploy/ranking.env.example` 与 `docs/deployment.md`；改 API 同步
-  `docs/api.md` 与 `docs/ranking-service.md`。
+- **cloud 代理**：`/v1/ranking/events/{region}`、`.../line`、`.../history`、
+  `/v1/ranking/events/sync`；`RANKING_BASE` 为空返回 503 `ranking_disabled`，旧的
+  `/v1/event/{region}/{eventID}/ranking` 行为不变。
+- **超时必须显式 504**：`rankingclient` 把 `context.DeadlineExceeded` / `net.Error.Timeout()`
+  构造成 `upstream.Error{Status:504, Code:"ranking_timeout"}`；直接透传 `HTTPClient` 的
+  `Status:0` 会被 `writeError` 映射成 502。
+- 503 `database_unavailable` 归一为 `ranking_unavailable`；其他 5xx/凭据错误映射 502
+  `ranking_upstream`；404/400 不计入熔断。连续 3 次可重试失败冷却 30 秒。
+- 缓存键是 `ranking:events|line|history:...`，`ranks` 先排序去重；TTL 来自
+  `RANKING_CACHE_TTL_*`。改配置同步 `deploy/.env.example`、`deploy/ranking.env.example`
+  与 `docs/deployment.md`；改 API 同步 `docs/api.md` 与 `docs/ranking-service.md`。
 
 ### 4.5 存档 AES-256-GCM 与明文生命周期
 

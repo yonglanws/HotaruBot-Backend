@@ -151,7 +151,7 @@ export GOTOOLCHAIN=local
 - ✅ 组卡结果页（曲绘/乐队配色、最佳卡组、候选表、成员+支援卡面）与一键出图
 - ✅ cloud 侧组卡并发上限、重启恢复、旧任务回收
 - ✅ 榜线历史核心服务 `moenotes-ranking`：独立进程、采样器、`events`/`line`/`history`/`health`
-  （cloud 代理与插件指令属 X-02/X-03，尚未接线）
+- ✅ cloud `/v1/ranking/*` 代理：缓存、错误映射、轻量熔断（插件指令属 X-03）
 - ⏳ 榜线预测/订阅、管理后台、压测
 
 ## 设计与规划

@@ -222,8 +222,8 @@ docker compose logs -f haneoka-worker
 ## 9. 榜线服务（可选，`moenotes-ranking`）
 
 榜线历史是**独立进程**，不替换 cloud 的实时榜线端点。P0 只提供
-`events`/`line`/`history`/`health` 与管理导入；cloud 代理和插件指令属于路线图的
-X-02/X-03，尚未接线，所以目前只能用 `curl` 验证。
+`events`/`line`/`history`/`health` 与管理导入；cloud 的 `/v1/ranking/*` 代理已接线
+（X-02），插件指令属 X-03，尚未接线。
 
 ```bash
 cd D:/Users/桌面/mzkbot/HotaruBot
@@ -234,6 +234,19 @@ set -a; . deploy/ranking.env; set +a
 ./bin/moenotes-ranking.exe
 ```
 
+cloud 侧（`deploy/.env`）指向它；两个 `RANKING_*_KEY` 必须与 `deploy/ranking.env`
+里的同名变量一致：
+
+```bash
+RANKING_BASE=http://127.0.0.1:8083      # compose 内用 http://moenotes-ranking:8083
+RANKING_API_KEY=change-me
+RANKING_ADMIN_KEY=change-me
+RANKING_CLIENT_TIMEOUT=5s
+RANKING_CACHE_TTL_LINE=10s
+RANKING_CACHE_TTL_HISTORY=60s
+RANKING_CACHE_TTL_EVENTS=300s
+```
+
 - 配置模板：`deploy/ranking.env.example`；复制成 `deploy/ranking.env`（已被
   `.gitignore` 忽略）。密钥只写变量名，不要贴进聊天或提交。
 - 端口默认 `:8083`，只绑内网；`RANKING_API_KEY` 必填，`RANKING_ADMIN_KEY` 为空时
@@ -242,8 +255,9 @@ set -a; . deploy/ranking.env; set +a
   用 `VACUUM INTO`；`ranking.db-wal` / `ranking.db-shm` 不要单独拷。
 - 采样预算：默认 `RANKING_MAX_RPS=0.25`，与 cloud 共用同一个游戏账号的 1 req/s；
   采样器只走 gateway，不消耗开放平台配额。
-- 活动日历：`POST /v1/admin/events/import`（Admin key）导入 Unix 秒；没有
-  `startAt`/`endAt` 的活动不要导入。`rankingEnabled=false` 的活动不采样。
+- 活动日历：插件侧用 `POST /v1/ranking/events/sync`（`CLOUD_API_KEY`）→ cloud →
+  ranking `POST /v1/admin/events/import`（`RANKING_ADMIN_KEY`）。时间一律 Unix 秒；
+  没有 `startAt`/`endAt` 的活动不要导入，`rankingEnabled=false` 的活动不采样。
 - 手动采样：`POST /v1/admin/sampling/{region}/{eventID}`，`{"action":"start"}` /
   `{"action":"stop"}`；`stop` 只停新采样，不删历史。
 - 观测：`GET /healthz`（进程）、`GET /readyz`（SQLite）、`GET /v1/health`

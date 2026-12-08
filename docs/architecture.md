@@ -54,11 +54,14 @@
 ranking 采样器 → moenotes-api gateway（只走 gateway，默认 0.25 rps）
   → 解析 rank/point（丢弃玩家名/ID）
   → ranking.db：变化样本 + 30 分钟心跳 + 每次 poll 一行 poll_log
-插件（X-03）→ cloud /v1/ranking/*（X-02）→ ranking /v1/events/.../line|history
+插件（X-03）→ cloud /v1/ranking/*（已代理）→ ranking /v1/events/.../line|history
 ```
 
 - 历史与实时是两条链路：cloud 的 `/v1/event/.../ranking` 仍是 30 秒缓存的实时快照；
   `moenotes-ranking` 只提供历史/当前线，不替换它。
+- cloud 代理负责 Bearer、缓存（line 10s / history 60s / events 300s）、错误映射
+  （超时显式 504 `ranking_timeout`）与轻量熔断（连续 3 次失败冷却 30 秒）；
+  `RANKING_BASE` 为空时返回 503 `ranking_disabled`。插件在 502/503/504 时回退旧端点。
 - `line` 的缺失档位返回 `missing:true`，绝不拿相邻档位顶替；`history.gaps` 只来自
   `ranking_poll_log`，档位心跳不算断档。
 - 采样器与 cloud 共用同一个游戏账号时按 0.25 rps 限速；独立账号可单独配置。

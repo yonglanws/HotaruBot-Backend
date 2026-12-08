@@ -325,11 +325,36 @@ Authorization: Bearer <CLOUD_API_KEY>
 
 `prefix` 为空时清理过期项；返回 `{"deleted":N}`。
 
-## 榜线历史服务（独立进程，非 cloud）
+## 榜线历史（cloud 代理 + 独立服务）
 
-`moenotes-ranking`（`cmd/moenotes-ranking`）是独立进程，P0 契约如下。cloud 尚未代理
-这些端点（路线图 X-02），插件也还没有对应指令（X-03）。字段语义与完整示例见
-[`ranking-service.md`](ranking-service.md) §4。
+`moenotes-ranking`（`cmd/moenotes-ranking`）是独立进程。插件只认识 cloud，因此读接口
+统一走 cloud 的 `/v1/ranking/*`（X-02 已落地），由 cloud 显式转发到 ranking；
+`RANKING_BASE` 为空时返回 503 `ranking_disabled`。插件指令本身属 X-03，尚未接线。
+字段语义与完整示例见 [`ranking-service.md`](ranking-service.md) §4。
+
+### cloud 代理（插件调用这一层）
+
+`Authorization: Bearer <CLOUD_API_KEY>`；`/v1/ranking/events/sync` 也用同一个 key
+（聊天侧由插件要求管理员），cloud 转发时改用 `RANKING_ADMIN_KEY`。
+
+| 方法 | cloud 路径 | 转发到 ranking |
+|---|---|---|
+| GET | `/v1/ranking/events/{region}?status=&limit=` | `/v1/events/{region}` |
+| GET | `/v1/ranking/events/{region}/{eventID}/line?ranks=` | `/v1/events/{region}/{eventID}/line` |
+| GET | `/v1/ranking/events/{region}/{eventID}/history?ranks=&from=&to=&step=` | `/v1/events/{region}/{eventID}/history` |
+| POST | `/v1/ranking/events/sync` | `/v1/admin/events/import`（`RANKING_ADMIN_KEY`） |
+
+- 缓存键：`ranking:events:<region>:<status>:<limit>`、
+  `ranking:line:<region>:<eventID>:<sorted-ranks>`、
+  `ranking:history:<region>:<eventID>:<sorted-ranks>:<from>:<to>:<step>`；
+  TTL 默认 10s/60s/300s。`ranks` 先排序去重。
+- 错误映射：404 原样；429 + `Retry-After`；503 `database_unavailable` → 503
+  `ranking_unavailable`；超时 → 504 `ranking_timeout`；其他 5xx / 凭据错误 → 502
+  `ranking_upstream`；`RANKING_BASE` 空 → 503 `ranking_disabled`。
+- 轻量熔断：连续 3 次可重试失败后冷却 30 秒，期间直接 503 `ranking_unavailable`。
+- 旧 `GET /v1/event/{region}/{eventID}/ranking` 行为不变，仍是实时降级路径。
+
+### ranking 直连（运维/调试）
 
 - Base URL：`http://moenotes-ranking:8083`。
 - 鉴权：`/v1/*` 用 `Authorization: Bearer <RANKING_API_KEY>`；`/v1/admin/*` 用
