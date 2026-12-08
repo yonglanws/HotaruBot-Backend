@@ -61,6 +61,10 @@ Authorization: Bearer <CLOUD_API_KEY>
 返回上游原始 JSON（`{"ranking":[{"rank":1,"point":123,"profile":{...}}]}`）。
 `ranks` 最多 100 个正整数，默认 `1,10,100`。
 
+`ranks` 在入缓存键之前会**排序去重**：`1,10,100`、`100,10,1` 和 `100,1,1,10` 共用
+同一个缓存条目，也只打一次上游。上游返回的每条记录自带 `rank` 字段，调用方按 `rank`
+取值即可，不要依赖返回顺序与请求顺序一致。
+
 ### `GET /v1/event/{region}/{eventId}/deck/{playerId}`
 
 返回上游原始卡组 JSON（`{"deck":{"name","totalPower","cards":[...]}}`）。
