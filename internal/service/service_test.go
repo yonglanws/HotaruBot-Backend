@@ -18,12 +18,15 @@ import (
 )
 
 type fakeProvider struct {
-	profileJSON []byte
-	rankingJSON []byte
-	saveGzip    []byte
-	err         error
-	profileHits int
-	saveHits    int
+	profileJSON  []byte
+	rankingJSON  []byte
+	saveGzip     []byte
+	err          error
+	profileHits  int
+	saveHits     int
+	rankingHits  int
+	rankingCalls [][]int
+	profileCalls [][]string
 }
 
 func (f *fakeProvider) Name() string { return "fake" }
@@ -36,7 +39,8 @@ func (f *fakeProvider) Profile(context.Context, string, string) (json.RawMessage
 	return f.profileJSON, nil
 }
 
-func (f *fakeProvider) Profiles(context.Context, string, []string) (json.RawMessage, error) {
+func (f *fakeProvider) Profiles(_ context.Context, _ string, ids []string) (json.RawMessage, error) {
+	f.profileCalls = append(f.profileCalls, append([]string(nil), ids...))
 	return json.RawMessage(`{"players":[]}`), nil
 }
 
@@ -390,5 +394,30 @@ func TestSaveProgressionAutoImportAndExtract(t *testing.T) {
 	}
 	if fake.saveHits != 1 {
 		t.Fatalf("expected cached save hit count 1, got %d", fake.saveHits)
+	}
+}
+
+func TestProfilesCanonicalizesAccountOrder(t *testing.T) {
+	fake := &fakeProvider{}
+	svc, _ := newTestService(t, fake)
+	ctx := context.Background()
+
+	if _, err := svc.Profiles(ctx, "tw", []string{"200", "100", "200"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.profileCalls) != 1 {
+		t.Fatalf("upstream calls = %d, want 1", len(fake.profileCalls))
+	}
+	got := fake.profileCalls[0]
+	if len(got) != 2 || got[0] != "100" || got[1] != "200" {
+		t.Fatalf("upstream got %v, want [100 200]", got)
+	}
+
+	// A reversed request must hit the same cache entry, not call upstream again.
+	if _, err := svc.Profiles(ctx, "tw", []string{"100", "200"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.profileCalls) != 1 {
+		t.Fatalf("reversed order should reuse cache, upstream calls = %d", len(fake.profileCalls))
 	}
 }

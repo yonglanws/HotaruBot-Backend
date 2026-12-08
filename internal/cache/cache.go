@@ -14,12 +14,13 @@ import (
 
 const (
 	defaultMaxMemoryEntries = 512
-	defaultMaxMemoryItem    = 2 << 20 // 2 MiB
+	defaultMaxMemoryItem    = 2 << 20  // 2 MiB
+	defaultMaxMemoryBytes   = 64 << 20 // 64 MiB total
 )
 
 // Backend is the persistent L2 cache interface (implemented by *store.Store).
 type Backend interface {
-	CacheGet(ctx context.Context, key string) (payload []byte, contentType string, ok bool, err error)
+	CacheGet(ctx context.Context, key string) (payload []byte, contentType string, expiresAt time.Time, ok bool, err error)
 	CacheSet(ctx context.Context, key string, payload []byte, contentType string, ttl time.Duration) error
 	CacheDeletePrefix(ctx context.Context, prefix string) (int64, error)
 	CachePurgeExpired(ctx context.Context) (int64, error)
@@ -32,6 +33,7 @@ type Stats struct {
 	StoreHits     uint64 `json:"storeHits"`
 	Misses        uint64 `json:"misses"`
 	MemoryEntries int    `json:"memoryEntries"`
+	MemoryBytes   int64  `json:"memoryBytes"`
 }
 
 // Cache is a two-level TTL cache (bounded in-memory LRU + persistent Backend)
@@ -45,6 +47,8 @@ type Cache struct {
 	items      map[string]*list.Element
 	maxEntries int
 	maxItem    int
+	maxBytes   int64
+	bytes      int64
 
 	memHits   atomic.Uint64
 	storeHits atomic.Uint64
@@ -56,6 +60,7 @@ type memEntry struct {
 	payload     []byte
 	contentType string
 	expiresAt   time.Time
+	size        int
 }
 
 type cacheResult struct {
@@ -70,6 +75,7 @@ func New(backend Backend) *Cache {
 		items:      make(map[string]*list.Element),
 		maxEntries: defaultMaxMemoryEntries,
 		maxItem:    defaultMaxMemoryItem,
+		maxBytes:   defaultMaxMemoryBytes,
 	}
 }
 
@@ -106,12 +112,16 @@ func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaul
 			}
 			return cacheResult{payload: payload, contentType: ct}, nil
 		}
-		if payload, ct, ok, err := c.store.CacheGet(ctx, key); err == nil && ok {
+		if payload, ct, expiresAt, ok, err := c.store.CacheGet(ctx, key); err == nil && ok {
 			c.storeHits.Add(1)
 			if ct == "" {
 				ct = defaultContentType
 			}
-			c.memSet(key, payload, ct, ttl)
+			// Preserve the L2 entry's remaining lifetime instead of extending it
+			// to a full TTL every time a hot key is read from SQLite.
+			if remaining := time.Until(expiresAt); remaining > 0 {
+				c.memSet(key, payload, ct, remaining)
+			}
 			return cacheResult{payload: payload, contentType: ct}, nil
 		}
 		c.misses.Add(1)
@@ -150,19 +160,24 @@ func (c *Cache) memGet(key string) ([]byte, string, bool) {
 }
 
 func (c *Cache) memSet(key string, payload []byte, contentType string, ttl time.Duration) {
-	if ttl <= 0 || len(payload) == 0 || len(payload) > c.maxItem {
+	if ttl <= 0 || len(payload) == 0 || len(payload) > c.maxItem || int64(len(payload)) > c.maxBytes {
 		return
 	}
 	copied := bytes.Clone(payload)
 	expires := time.Now().Add(ttl)
+	size := int64(len(copied))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if elem, ok := c.items[key]; ok {
 		entry := elem.Value.(*memEntry)
+		c.bytes -= int64(entry.size)
 		entry.payload = copied
 		entry.contentType = contentType
 		entry.expiresAt = expires
+		entry.size = int(size)
+		c.bytes += size
 		c.lru.MoveToFront(elem)
+		c.evictLocked()
 		return
 	}
 	elem := c.lru.PushFront(&memEntry{
@@ -170,17 +185,28 @@ func (c *Cache) memSet(key string, payload []byte, contentType string, ttl time.
 		payload:     copied,
 		contentType: contentType,
 		expiresAt:   expires,
+		size:        int(size),
 	})
 	c.items[key] = elem
-	for c.lru.Len() > c.maxEntries {
-		if oldest := c.lru.Back(); oldest != nil {
-			c.removeElement(oldest)
+	c.bytes += size
+	c.evictLocked()
+}
+
+// evictLocked drops least-recently-used entries until both the entry count and
+// the total byte budget fit. Callers must hold c.mu.
+func (c *Cache) evictLocked() {
+	for c.lru.Len() > c.maxEntries || c.bytes > c.maxBytes {
+		oldest := c.lru.Back()
+		if oldest == nil {
+			return
 		}
+		c.removeElement(oldest)
 	}
 }
 
 func (c *Cache) removeElement(elem *list.Element) {
 	entry := elem.Value.(*memEntry)
+	c.bytes -= int64(entry.size)
 	delete(c.items, entry.key)
 	c.lru.Remove(elem)
 }
@@ -215,11 +241,13 @@ func (c *Cache) Count(ctx context.Context) (int, error) {
 func (c *Cache) Stats() Stats {
 	c.mu.Lock()
 	entries := c.lru.Len()
+	bytes := c.bytes
 	c.mu.Unlock()
 	return Stats{
 		MemoryHits:    c.memHits.Load(),
 		StoreHits:     c.storeHits.Load(),
 		Misses:        c.misses.Load(),
 		MemoryEntries: entries,
+		MemoryBytes:   bytes,
 	}
 }

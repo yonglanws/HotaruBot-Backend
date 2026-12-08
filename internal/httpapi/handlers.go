@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,7 +18,8 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	if err := s.svc.Ready(r.Context()); err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "not_ready", err.Error())
+		slog.Warn("readiness check failed", "request_id", requestIDFrom(r), "error", err)
+		writeJSONError(w, http.StatusServiceUnavailable, "not_ready", "database is not ready")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ready"})

@@ -7,22 +7,23 @@ import (
 	"time"
 )
 
-func (s *Store) CacheGet(ctx context.Context, key string) ([]byte, string, bool, error) {
+func (s *Store) CacheGet(ctx context.Context, key string) ([]byte, string, time.Time, bool, error) {
 	var payload []byte
 	var contentType string
 	var expires int64
 	err := s.readDB.QueryRowContext(ctx, `SELECT payload, content_type, expires_at FROM cache WHERE key=?`, key).
 		Scan(&payload, &contentType, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, "", false, nil
+		return nil, "", time.Time{}, false, nil
 	}
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", time.Time{}, false, err
 	}
-	if time.Now().Unix() >= expires {
-		return nil, "", false, nil
+	expiresAt := time.Unix(expires, 0)
+	if !time.Now().Before(expiresAt) {
+		return nil, "", time.Time{}, false, nil
 	}
-	return payload, contentType, true, nil
+	return payload, contentType, expiresAt, true, nil
 }
 
 func (s *Store) CacheSet(ctx context.Context, key string, payload []byte, contentType string, ttl time.Duration) error {

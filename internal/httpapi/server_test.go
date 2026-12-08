@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -192,6 +193,9 @@ func TestReadyzReportsUnavailableWhenStoreClosed(t *testing.T) {
 	}
 	if !bytes.Contains(body, []byte("not_ready")) {
 		t.Fatalf("unexpected body: %s", body)
+	}
+	if !bytes.Contains(body, []byte("database is not ready")) || bytes.Contains(body, []byte("database is closed")) {
+		t.Fatalf("readiness error leaked internals: %s", body)
 	}
 }
 
@@ -395,15 +399,8 @@ func TestProfilesFavoritesAndSaveProgressionEndpoints(t *testing.T) {
 	if err := json.Unmarshal(body, &binding); err != nil {
 		t.Fatal(err)
 	}
-	resp, body = request(t, server.Client(), http.MethodGet, server.URL+"/v1/saves/progression/"+strconvFormat(binding.ID)+"?autoImport=1", "test-key", nil)
+	resp, body = request(t, server.Client(), http.MethodGet, server.URL+"/v1/saves/progression/"+strconv.FormatInt(binding.ID, 10)+"?autoImport=1", "test-key", nil)
 	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"10":800`)) {
 		t.Fatalf("progression status=%d body=%s", resp.StatusCode, body)
 	}
-}
-
-func strconvFormat(v int64) string {
-	return json.Number(string(bytes.TrimSpace([]byte(func() string {
-		b, _ := json.Marshal(v)
-		return string(b)
-	}())))).String()
 }
