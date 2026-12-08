@@ -39,6 +39,13 @@ type Config struct {
 	UpstreamTimeout        time.Duration
 	UpstreamMaxConcurrency int
 
+	// Client-side rate limits in requests per second. 0 disables the limiter.
+	// UpstreamRPS is the shared default; GatewayRPS / OpenPlatformRPS override
+	// it per upstream (the two upstreams have different quotas).
+	UpstreamRPS     float64
+	GatewayRPS      float64
+	OpenPlatformRPS float64
+
 	CacheTTLProfile      time.Duration
 	CacheTTLEvent        time.Duration
 	CacheTTLGacha        time.Duration
@@ -102,6 +109,25 @@ func Load() (Config, error) {
 	if cfg.UpstreamMaxConcurrency < 1 {
 		cfg.UpstreamMaxConcurrency = 1
 	}
+	// Rate limits are resolved strictly: a typo must fail startup instead of
+	// silently leaving the limiter disabled.
+	sharedRPS, err := overrideRPS("UPSTREAM_RPS", 0)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.UpstreamRPS = sharedRPS
+	// An unset per-upstream override inherits UPSTREAM_RPS; an explicit 0 turns
+	// that upstream's limiter off.
+	gatewayRPS, err := overrideRPS("GATEWAY_RPS", sharedRPS)
+	if err != nil {
+		return cfg, err
+	}
+	openRPS, err := overrideRPS("OPEN_PLATFORM_RPS", sharedRPS)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.GatewayRPS = gatewayRPS
+	cfg.OpenPlatformRPS = openRPS
 	switch cfg.UpstreamMode {
 	case "gateway", "openplatform", "hybrid":
 	default:
@@ -149,6 +175,28 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	return v
+}
+
+// overrideRPS resolves an optional rate limit. An unset or blank variable
+// inherits fallback; an explicit value (including 0, which disables the
+// limiter) must be a valid non-negative number.
+func overrideRPS(key string, fallback float64) (float64, error) {
+	raw, ok := os.LookupEnv(key)
+	if !ok {
+		return fallback, nil
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a number (got %q)", key, raw)
+	}
+	if v < 0 {
+		return 0, fmt.Errorf("%s must not be negative (got %v)", key, v)
+	}
+	return v, nil
 }
 
 func envDuration(key string, fallback time.Duration) time.Duration {

@@ -42,8 +42,8 @@ func New(cfg config.Config, version string) (*App, error) {
 		return nil, fmt.Errorf("save encryption: %w", err)
 	}
 
-	gateway := upstream.NewGateway(cfg.MoenotesAPIBase, cfg.MoenotesAPIKey, int(cfg.UpstreamTimeout.Seconds()), cfg.UpstreamMaxConcurrency)
-	open := upstream.NewOpenPlatform(cfg.OpenPlatformBase, cfg.OpenPlatformAppKey, int(cfg.UpstreamTimeout.Seconds()), cfg.UpstreamMaxConcurrency)
+	gateway := upstream.NewGateway(cfg.MoenotesAPIBase, cfg.MoenotesAPIKey, int(cfg.UpstreamTimeout.Seconds()), cfg.UpstreamMaxConcurrency, cfg.GatewayRPS)
+	open := upstream.NewOpenPlatform(cfg.OpenPlatformBase, cfg.OpenPlatformAppKey, int(cfg.UpstreamTimeout.Seconds()), cfg.UpstreamMaxConcurrency, cfg.OpenPlatformRPS)
 	router := upstream.NewRouter(cfg.UpstreamMode, gateway, open)
 
 	svc := service.New(cfg, st, cache.New(st), box, router)

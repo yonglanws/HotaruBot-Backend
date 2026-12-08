@@ -73,6 +73,11 @@ cp .env.example .env
 - `OPEN_PLATFORM_APP_KEY`：`sm_live_...`
 - `OPEN_PLATFORM_CLIENT_ID`：开放平台 Client ID
 - `UPSTREAM_MODE=hybrid`（推荐）
+- `UPSTREAM_RPS`：客户端令牌桶（req/s），默认 `0` 关闭。`moenotes-api` 单账号约
+  1 req/s，建议设成低于它的值留余量；burst 为 1，请求间隔 = `1/UPSTREAM_RPS`。
+  非数字或负值会让启动失败，而不是静默关闭限速。
+- `GATEWAY_RPS` / `OPEN_PLATFORM_RPS`：按上游单独调参；留空继承 `UPSTREAM_RPS`，
+  显式写 `0` 表示该上游不限速（两个上游配额不同，通常要分开设）。
 - `HANEOKA_WORKER_URL=http://haneoka-worker:8082`（compose 内）
 - `HANEOKA_WORKER_TOKEN`：随机长字符串，与 worker 的 `WORKER_TOKEN` 一致
 - `HANEOKA_WORKER_CONCURRENCY=2`：worker 组卡线程数

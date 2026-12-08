@@ -110,6 +110,20 @@ worker 启动时从 `bdon.moe/haneoka-team-engine/runtime.json` 和
 
 `Save` 永远只走开放平台。
 
+### 客户端限速
+
+每个上游客户端自带一个令牌桶（`golang.org/x/time/rate`，burst 固定为 1），在拿到
+并发信号量之后、发请求之前 `Wait`：
+
+- `UPSTREAM_RPS`：两个上游共用的默认值，`0` 关闭限速（默认关闭）。
+- `GATEWAY_RPS` / `OPEN_PLATFORM_RPS`：按上游覆盖；留空继承 `UPSTREAM_RPS`，
+  显式 `0` 表示该上游不限速。
+- 非数字或负值在 `config.Load` 直接报错，不会静默退化成“无限速”。
+
+burst 为 1 意味着请求间隔不小于 `1/RPS`；等待受 `ctx` 控制，ctx 取消时返回
+`timeout` 类上游错误。限速与 `UPSTREAM_MAX_CONCURRENCY` 叠加：信号量限制同时在途
+请求数，令牌桶限制平均速率。
+
 ## 容量模型
 
 `moenotes-api` 单账号：
