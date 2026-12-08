@@ -329,7 +329,8 @@ Authorization: Bearer <CLOUD_API_KEY>
 
 `moenotes-ranking`（`cmd/moenotes-ranking`）是独立进程。插件只认识 cloud，因此读接口
 统一走 cloud 的 `/v1/ranking/*`（X-02 已落地），由 cloud 显式转发到 ranking；
-`RANKING_BASE` 为空时返回 503 `ranking_disabled`。插件指令本身属 X-03，尚未接线。
+`RANKING_BASE` 为空时返回 503 `ranking_disabled`。插件侧 `查榜` / `榜线历史` 已接线（X-03），
+管理员 `同步榜线活动` 通过 `/v1/ranking/events/sync` 导入日历（X-05）。
 字段语义与完整示例见 [`ranking-service.md`](ranking-service.md) §4。
 
 ### cloud 代理（插件调用这一层）
