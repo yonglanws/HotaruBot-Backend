@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 
 	"hotarubot/ournotes-cloud/internal/cache"
 	"hotarubot/ournotes-cloud/internal/model"
+	"hotarubot/ournotes-cloud/internal/upstream"
 )
 
 // ErrRankingDisabled means RANKING_BASE is empty; the HTTP layer maps it to
@@ -48,7 +50,7 @@ func (s *Service) RankingEvents(ctx context.Context, region, status string, limi
 		return s.ranking.Get(ctx, "/v1/events/"+r, query)
 	})
 	if err != nil {
-		return nil, err
+		return nil, rankingProxyError(err)
 	}
 	return json.RawMessage(payload), nil
 }
@@ -78,7 +80,7 @@ func (s *Service) RankingLine(ctx context.Context, region string, eventID int64,
 		return s.ranking.Get(ctx, "/v1/events/"+r+"/"+id+"/line", query)
 	})
 	if err != nil {
-		return nil, err
+		return nil, rankingProxyError(err)
 	}
 	return json.RawMessage(payload), nil
 }
@@ -131,7 +133,7 @@ func (s *Service) RankingHistory(ctx context.Context, region string, eventID int
 		return s.ranking.Get(ctx, "/v1/events/"+r+"/"+id+"/history", query)
 	})
 	if err != nil {
-		return nil, err
+		return nil, rankingProxyError(err)
 	}
 	return json.RawMessage(payload), nil
 }
@@ -147,9 +149,17 @@ func (s *Service) SyncRankingEvents(ctx context.Context, body json.RawMessage) (
 	}
 	payload, err := s.ranking.PostAdmin(ctx, "/v1/admin/events/import", body)
 	if err != nil {
-		return nil, err
+		return nil, rankingProxyError(err)
 	}
 	return json.RawMessage(payload), nil
+}
+
+func rankingProxyError(err error) error {
+	var failure *upstream.Error
+	if errors.As(err, &failure) && failure.Status == http.StatusBadRequest {
+		return &ValidationError{Field: "ranking", Message: "ranking service rejected the query parameters"}
+	}
+	return err
 }
 
 func normalizeRankingRanks(ranks []int) ([]int, error) {
