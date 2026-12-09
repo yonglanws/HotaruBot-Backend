@@ -11,30 +11,46 @@ import (
 	"hotarubot/ournotes-cloud/internal/model"
 )
 
-func (s *Store) UpsertSaveImport(ctx context.Context, bindingID int64, saveServer, accountID, sha256 string, playerBlob []byte, summary model.InventorySummary, importedAt time.Time) error {
+// UpsertSaveImport commits the encrypted snapshot only for the binding used to
+// select its download target. The upstream request runs outside the writer.
+func (s *Store) UpsertSaveImport(ctx context.Context, binding model.Binding, playerBlob []byte, summary model.InventorySummary) error {
 	summaryJSON, err := json.Marshal(summary)
 	if err != nil {
 		return err
 	}
-	_, err = s.writeDB.ExecContext(ctx, `
-INSERT INTO save_imports(binding_id, save_server, account_id, sha256, player_blob, summary_json, imported_at)
-VALUES(?,?,?,?,?,?,?)
+	res, err := s.writeDB.ExecContext(ctx, `
+INSERT INTO save_imports(binding_id, save_server, account_id, sha256, player_blob, summary_json, imported_at, binding_generation, download_profile_id)
+SELECT id, ?, ?, ?, ?, ?, ?, generation, profile_id FROM bindings
+WHERE id=? AND generation=? AND region=? AND profile_id=?
 ON CONFLICT(binding_id) DO UPDATE SET
   save_server=excluded.save_server,
   account_id=excluded.account_id,
   sha256=excluded.sha256,
   player_blob=excluded.player_blob,
   summary_json=excluded.summary_json,
-  imported_at=excluded.imported_at`,
-		bindingID, saveServer, accountID, sha256, playerBlob, string(summaryJSON), importedAt.Unix())
+  imported_at=excluded.imported_at,
+  binding_generation=excluded.binding_generation,
+  download_profile_id=excluded.download_profile_id`,
+		model.SaveServer(binding.Region), summary.AccountID, summary.SHA256, playerBlob, string(summaryJSON), summary.ImportedAt.Unix(),
+		binding.ID, binding.Generation, binding.Region, binding.ProfileID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return ErrBindingChanged
+	}
 	return err
 }
 
-func (s *Store) GetSaveImport(ctx context.Context, bindingID int64) (playerBlob []byte, summary model.InventorySummary, err error) {
+func (s *Store) GetSaveImport(ctx context.Context, binding model.Binding) (playerBlob []byte, summary model.InventorySummary, err error) {
 	var summaryJSON string
 	var imported int64
 	err = s.readDB.QueryRowContext(ctx, `
-SELECT player_blob, summary_json, imported_at FROM save_imports WHERE binding_id=?`, bindingID).
+SELECT s.player_blob, s.summary_json, s.imported_at FROM save_imports s
+JOIN bindings b ON b.id=s.binding_id AND b.generation=s.binding_generation AND b.profile_id=s.download_profile_id
+WHERE b.id=? AND b.generation=? AND b.region=? AND b.profile_id=? AND s.save_server=?`,
+		binding.ID, binding.Generation, binding.Region, binding.ProfileID, model.SaveServer(binding.Region)).
 		Scan(&playerBlob, &summaryJSON, &imported)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, model.InventorySummary{}, ErrNotFound

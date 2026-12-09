@@ -33,6 +33,38 @@ func newTestServiceWithConfig(t *testing.T, cfg config.Config, fake *fakeProvide
 	return svc
 }
 
+func TestDeckWorkerRejectsPreviousBindingGeneration(t *testing.T) {
+	fake := &fakeProvider{
+		profileJSON: []byte(`{"playerProfile":{"id":"public-player"}}`),
+		saveGzip:    gzipJSON(t, map[string]any{"_player": map[string]any{"_profileId": 51, "_memberCards": []any{}}}),
+	}
+	svc, _ := newTestService(t, fake)
+	ctx := t.Context()
+	first, err := svc.CreateBinding(ctx, "test", "sender", "tw", "21111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ImportSave(ctx, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	job, err := svc.CreateDeckJob(ctx, first.ID, 42, 7, "expert", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := svc.CreateBinding(ctx, "test", "sender", "tw", "22222222222")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ImportSave(ctx, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	svc.runDeckJob(deckTask{jobID: job.ID, binding: first, eventID: 42, songID: 7, difficulty: "expert"})
+	stored, err := svc.DeckJob(ctx, job.ID)
+	if err != nil || stored.Status != "failed" || stored.Error != "cannot read inventory: not found" {
+		t.Fatalf("worker consumed a snapshot for the replacement binding: %v", err)
+	}
+}
+
 func TestDeckQueueFullReturns429(t *testing.T) {
 	fake := &fakeProvider{
 		profileJSON: []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111111","name":"Test"}}`),

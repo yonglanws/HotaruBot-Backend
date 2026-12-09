@@ -12,7 +12,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound       = errors.New("not found")
+	ErrBindingChanged = errors.New("binding changed; read the current binding and import again")
+)
 
 // Store wraps SQLite with a serialized single-connection writer pool and a
 // bounded reader pool so WAL reads do not contend with background cache writes.
@@ -136,6 +139,32 @@ CREATE TABLE IF NOT EXISTS deck_jobs (
 CREATE INDEX IF NOT EXISTS deck_jobs_binding ON deck_jobs(binding_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS deck_jobs_created_at ON deck_jobs(created_at);
 `
-	_, err := s.writeDB.ExecContext(ctx, schema)
-	return err
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	var version int
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version < 1 {
+		// Legacy blobs have no verifiable download target. Leave them encrypted
+		// and ineligible. Even a binding without a blob could have been
+		// recreated by an old import racing with deletion, so its cached
+		// display fields are not evidence of a public profile lookup.
+		const bindingGenerations = `
+ALTER TABLE bindings ADD COLUMN generation INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE save_imports ADD COLUMN binding_generation INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE save_imports ADD COLUMN download_profile_id TEXT NOT NULL DEFAULT '';
+UPDATE bindings SET player_id='', display_name='';
+PRAGMA user_version=1;`
+		if _, err := tx.ExecContext(ctx, bindingGenerations); err != nil {
+			return fmt.Errorf("migrate binding generations: %w", err)
+		}
+	}
+	return tx.Commit()
 }

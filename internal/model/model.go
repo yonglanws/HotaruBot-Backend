@@ -81,6 +81,7 @@ type Binding struct {
 	PlayerID       string    `json:"playerId,omitempty"`
 	DisplayName    string    `json:"displayName,omitempty"`
 	CreatedAt      time.Time `json:"createdAt"`
+	Generation     int64     `json:"-"`
 }
 
 // InventorySummary is the small, cacheable view of a save. The raw player JSON

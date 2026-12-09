@@ -1,0 +1,184 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"hotarubot/ournotes-cloud/internal/model"
+	"hotarubot/ournotes-cloud/internal/store"
+	"hotarubot/ournotes-cloud/internal/upstream"
+)
+
+func TestRebindingRequiresFreshSave(t *testing.T) {
+	const first = "21111111111"
+	const second = "22222222222"
+	fake := &fakeProvider{profileJSON: []byte(`{"playerProfile":{"id":"public-player","name":"Public"}}`)}
+	fake.saveGzip = gzipJSON(t, map[string]any{"_player": map[string]any{"_profileId": 51, "_name": "Save", "_memberCards": []any{}}})
+	svc, _ := newTestService(t, fake)
+	ctx := t.Context()
+	bind := func(profileID string) model.Binding {
+		t.Helper()
+		b, err := svc.CreateBinding(ctx, "test", "sender", "tw", profileID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	before := bind(first)
+	if _, err := svc.ImportSave(ctx, before.ID); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := svc.GetBinding(ctx, before.ID); err != nil || current.PlayerID != before.PlayerID || current.DisplayName != before.DisplayName {
+		t.Error("save import altered public binding metadata")
+	}
+	if same := bind(first); same.ID != before.ID {
+		t.Fatal("metadata refresh replaced the binding")
+	} else if _, err := svc.Inventory(ctx, same.ID); err != nil {
+		t.Fatalf("same target lost its save: %v", err)
+	}
+
+	requireFresh := func(b model.Binding) {
+		t.Helper()
+		if _, err := svc.Inventory(ctx, b.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("inventory did not require a fresh import: %v", err)
+		}
+		if _, err := svc.SaveProgression(ctx, b.ID, false, false); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("progression did not require a fresh import: %v", err)
+		}
+		var validation *ValidationError
+		if _, err := svc.CreateDeckJob(ctx, b.ID, 42, 0, "expert", nil); !errors.As(err, &validation) {
+			t.Errorf("deck preparation did not require a fresh import: %v", err)
+		}
+	}
+	current := bind(second)
+	if current.ID != before.ID {
+		t.Fatal("same-region binding ID changed")
+	}
+	requireFresh(current)
+	requireFresh(bind(first))
+	current = bind(second)
+	fake.saveGzip = gzipJSON(t, map[string]any{"_player": map[string]any{"_profileId": 52, "_memberCards": []any{}}})
+	if _, err := svc.ImportSave(ctx, current.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.SaveProgression(ctx, current.ID, false, false)
+	if err != nil || got.ProfileID != second || got.AccountID != "52" {
+		t.Errorf("fresh progression must distinguish download target and save account: %v", err)
+	}
+	if job, err := svc.CreateDeckJob(ctx, current.ID, 42, 0, "expert", nil); err != nil || job.Status != "unavailable" {
+		t.Errorf("fresh save was not eligible for deck preparation: %v", err)
+	}
+}
+
+func TestImportDoesNotGuessSaveAccount(t *testing.T) {
+	fake := &fakeProvider{saveGzip: gzipJSON(t, map[string]any{
+		"_player": map[string]any{"_memberCards": []any{}},
+	})}
+	svc, _ := newTestService(t, fake)
+	b, err := svc.CreateBinding(t.Context(), "test", "sender", "tw", "21111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, err := svc.ImportSave(t.Context(), b.ID)
+	if err != nil || summary.AccountID != "" || summary.ProfileID != b.ProfileID {
+		t.Fatalf("missing account identity must not be derived from the public profile: %v", err)
+	}
+}
+
+func TestFailedImportPreservesCurrentSnapshot(t *testing.T) {
+	fake := &fakeProvider{saveGzip: gzipJSON(t, map[string]any{
+		"_player": map[string]any{"_profileId": 51, "_memberCards": []any{}},
+	})}
+	svc, _ := newTestService(t, fake)
+	ctx := t.Context()
+	b, err := svc.CreateBinding(ctx, "test", "sender", "tw", "21111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := svc.ImportSave(ctx, b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.saveGzip = []byte("invalid gzip")
+	if _, err := svc.ImportSave(ctx, b.ID); !errors.Is(err, ErrSaveFormat) {
+		t.Fatalf("expected import to fail: %v", err)
+	}
+	current, err := svc.Inventory(ctx, b.ID)
+	if err != nil || current.SHA256 != first.SHA256 {
+		t.Errorf("failed import replaced the eligible snapshot: %v", err)
+	}
+}
+
+type pausedSaveProvider struct {
+	upstream.Provider
+	started chan struct{}
+	release chan struct{}
+}
+
+func (p pausedSaveProvider) Save(ctx context.Context, server, profileID string) ([]byte, error) {
+	close(p.started)
+	select {
+	case <-p.release:
+		return p.Provider.Save(ctx, server, profileID)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestInFlightImportRequiresCurrentBinding(t *testing.T) {
+	for _, change := range []string{"unbind", "rebind"} {
+		t.Run(change, func(t *testing.T) {
+			fake := &fakeProvider{
+				profileJSON: []byte(`{"playerProfile":{"id":"public-player","name":"Public"}}`),
+				saveGzip:    gzipJSON(t, map[string]any{"_player": map[string]any{"_profileId": 51, "_memberCards": []any{}}}),
+			}
+			svc, _ := newTestService(t, fake)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			b, err := svc.CreateBinding(ctx, "test", "sender", "tw", "21111111111")
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := pausedSaveProvider{fake, make(chan struct{}), make(chan struct{})}
+			svc.upstream = p
+			done := make(chan error, 1)
+			go func() { _, err := svc.ImportSave(ctx, b.ID); done <- err }()
+			select {
+			case <-p.started:
+			case <-ctx.Done():
+				t.Fatal("save request did not start")
+			}
+			var wantProfile string
+			if change == "unbind" {
+				err = svc.DeleteBinding(ctx, b.ID)
+			} else {
+				wantProfile = "22222222222"
+				_, err = svc.CreateBinding(ctx, "test", "sender", "tw", wantProfile)
+			}
+			close(p.release)
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, store.ErrBindingChanged) {
+					t.Errorf("expected a binding-change error, got %v", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("save request did not return")
+			}
+			if wantProfile == "" {
+				if _, err := svc.GetBinding(ctx, b.ID); !errors.Is(err, store.ErrNotFound) {
+					t.Errorf("unbind did not persist: %v", err)
+				}
+			} else if current, err := svc.GetBinding(ctx, b.ID); err != nil || current.ProfileID != wantProfile {
+				t.Errorf("rebind did not persist: %v", err)
+			}
+			if n, err := svc.store.CountSaveImports(ctx); err != nil || n != 0 {
+				t.Errorf("a stale request committed a snapshot: count=%d, err=%v", n, err)
+			}
+		})
+	}
+}

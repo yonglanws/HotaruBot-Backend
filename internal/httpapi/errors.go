@@ -26,6 +26,10 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", validation.Error())
 		return
 	}
+	if errors.Is(err, store.ErrBindingChanged) {
+		writeJSONError(w, http.StatusConflict, "binding_changed", "binding changed; read the current binding and import again")
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
 		return
