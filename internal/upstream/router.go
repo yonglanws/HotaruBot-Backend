@@ -3,6 +3,7 @@ package upstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -82,107 +83,113 @@ func (r *Router) Stats() Stats {
 	return stats
 }
 
-func (r *Router) callOpen(fn func() ([]byte, error)) ([]byte, error) {
-	return callTracked(&r.openStats, fn)
-}
-
-func callTracked[T any](stats *providerCounters, fn func() (T, error)) (T, error) {
-	stats.requests.Add(1)
+func callTracked[T any](ctx context.Context, stats *providerCounters, routeCount *atomic.Uint64, fn func() (T, error)) (T, error) {
+	if err := ctx.Err(); err != nil {
+		var zero T
+		return zero, localError("router", err, false)
+	}
 	res, err := fn()
-	if err != nil {
+	local := isLocalFailure(err)
+	dispatched := !local
+	if local {
+		var detail *Error
+		dispatched = errors.As(err, &detail) && detail.dispatched
+	}
+	if dispatched {
+		stats.requests.Add(1)
+		if routeCount != nil {
+			routeCount.Add(1)
+		}
+	}
+	if err != nil && !local {
 		stats.errors.Add(1)
 	}
 	return res, err
 }
 
-func route[T any](r *Router, primary, secondary func() (T, error)) (T, error) {
+func route[T any](ctx context.Context, r *Router, primary, secondary func() (T, error)) (T, error) {
 	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, localError("router", err, false)
+	}
 	if r.mode == "openplatform" {
 		if !r.OpenConfigured() {
 			return zero, notConfigured("openplatform")
 		}
-		return callTracked(&r.openStats, secondary)
+		return callTracked(ctx, &r.openStats, nil, secondary)
 	}
 	if r.mode == "gateway" {
 		if !r.GatewayConfigured() {
 			return zero, notConfigured("gateway")
 		}
-		return callTracked(&r.gatewayStats, primary)
+		return callTracked(ctx, &r.gatewayStats, nil, primary)
 	}
 	// hybrid
 	if !r.GatewayConfigured() {
 		if !r.OpenConfigured() {
 			return zero, notConfigured("hybrid")
 		}
-		return callTracked(&r.openStats, secondary)
+		return callTracked(ctx, &r.openStats, nil, secondary)
 	}
-	now := time.Now()
-	if r.OpenConfigured() && !r.breaker.allow(now) {
-		r.circuitSkips.Add(1)
-		return callTracked(&r.openStats, secondary)
-	}
-	result, err := callTracked(&r.gatewayStats, primary)
-	if err == nil {
-		r.breaker.recordSuccess()
-		return result, nil
-	}
-	if !IsRetryable(err) {
-		// Definitive responses (e.g. 404/400/401/403) prove gateway is healthy.
-		r.breaker.recordSuccess()
-		return result, err
-	}
-	r.breaker.recordRetryableFailure(time.Now())
 	if !r.OpenConfigured() {
+		return callTracked(ctx, &r.gatewayStats, nil, primary)
+	}
+	generation, allowed := r.breaker.allow(time.Now())
+	if !allowed {
+		return callTracked(ctx, &r.openStats, &r.circuitSkips, secondary)
+	}
+	result, err := callTracked(ctx, &r.gatewayStats, nil, primary)
+	r.breaker.finish(generation, err, time.Now())
+	if !IsRetryable(err) {
 		return result, err
 	}
-	r.fallbacks.Add(1)
-	return callTracked(&r.openStats, secondary)
+	return callTracked(ctx, &r.openStats, &r.fallbacks, secondary)
 }
 
 func (r *Router) Profile(ctx context.Context, region, profileID string) (json.RawMessage, error) {
-	return route(r,
+	return route(ctx, r,
 		func() (json.RawMessage, error) { return r.gateway.Profile(ctx, region, profileID) },
 		func() (json.RawMessage, error) { return r.open.Profile(ctx, region, profileID) })
 }
 
 func (r *Router) Profiles(ctx context.Context, region string, accountIDs []string) (json.RawMessage, error) {
-	return route(r,
+	return route(ctx, r,
 		func() (json.RawMessage, error) { return r.gateway.Profiles(ctx, region, accountIDs) },
 		func() (json.RawMessage, error) { return r.open.Profiles(ctx, region, accountIDs) })
 }
 
 func (r *Router) Favorites(ctx context.Context, region, playerID string) (json.RawMessage, error) {
-	return route(r,
+	return route(ctx, r,
 		func() (json.RawMessage, error) { return r.gateway.Favorites(ctx, region, playerID) },
 		func() (json.RawMessage, error) { return r.open.Favorites(ctx, region, playerID) })
 }
 
 func (r *Router) EventRanking(ctx context.Context, region string, eventID int64, ranks []int) (json.RawMessage, error) {
-	return route(r,
+	return route(ctx, r,
 		func() (json.RawMessage, error) { return r.gateway.EventRanking(ctx, region, eventID, ranks) },
 		func() (json.RawMessage, error) { return r.open.EventRanking(ctx, region, eventID, ranks) })
 }
 
 func (r *Router) EventDeck(ctx context.Context, region string, eventID int64, playerID string) (json.RawMessage, error) {
-	return route(r,
+	return route(ctx, r,
 		func() (json.RawMessage, error) { return r.gateway.EventDeck(ctx, region, eventID, playerID) },
 		func() (json.RawMessage, error) { return r.open.EventDeck(ctx, region, eventID, playerID) })
 }
 
 func (r *Router) GachaRates(ctx context.Context, region string, gachaID int64) (json.RawMessage, error) {
-	return route(r,
+	return route(ctx, r,
 		func() (json.RawMessage, error) { return r.gateway.GachaRates(ctx, region, gachaID) },
 		func() (json.RawMessage, error) { return r.open.GachaRates(ctx, region, gachaID) })
 }
 
 func (r *Router) Announcements(ctx context.Context, region, tab string) (json.RawMessage, error) {
-	return route(r,
+	return route(ctx, r,
 		func() (json.RawMessage, error) { return r.gateway.Announcements(ctx, region, tab) },
 		func() (json.RawMessage, error) { return r.open.Announcements(ctx, region, tab) })
 }
 
 func (r *Router) ProfileCard(ctx context.Context, region, profileID string, page int) ([]byte, error) {
-	return route(r,
+	return route(ctx, r,
 		func() ([]byte, error) { return r.gateway.ProfileCard(ctx, region, profileID, page) },
 		func() ([]byte, error) { return r.open.ProfileCard(ctx, region, profileID, page) })
 }
@@ -192,7 +199,7 @@ func (r *Router) Save(ctx context.Context, saveServer, accountID string) ([]byte
 	if !r.OpenConfigured() {
 		return nil, &Error{Status: http.StatusServiceUnavailable, Code: "not_configured", Message: "OPEN_PLATFORM_APP_KEY is required for saves", Upstream: "starmoe-open-platform"}
 	}
-	return r.callOpen(func() ([]byte, error) {
+	return callTracked(ctx, &r.openStats, nil, func() ([]byte, error) {
 		return r.open.Save(ctx, saveServer, accountID)
 	})
 }

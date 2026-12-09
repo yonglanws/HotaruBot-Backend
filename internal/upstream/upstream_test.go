@@ -3,13 +3,17 @@ package upstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 func TestGatewayProfilePathAndAuth(t *testing.T) {
@@ -315,3 +319,228 @@ func TestLimiterRespectsContextCancellation(t *testing.T) {
 		t.Fatal("expected the limiter wait to fail on a cancelled context")
 	}
 }
+
+func TestRouterPreCanceledRequestNeverDispatchesAcrossModes(t *testing.T) {
+	for _, mode := range []string{"gateway", "openplatform", "hybrid"} {
+		t.Run(mode, func(t *testing.T) {
+			noDispatch := func(*http.Request) (*http.Response, error) {
+				t.Error("a pre-canceled request reached transport")
+				return testResponse(http.StatusOK, `{}`), nil
+			}
+			r := testRouter(t, mode, noDispatch, noDispatch)
+			if mode == "hybrid" {
+				r.breaker.state = circuitOpen
+				r.breaker.openUntil = time.Now().Add(time.Minute)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if _, err := r.Profile(ctx, "tw", "1"); !errors.Is(err, context.Canceled) || IsRetryable(err) {
+				t.Errorf("pre-canceled profile = %v, want local cancellation", err)
+			}
+			if _, err := r.Save(ctx, "intl", "synthetic"); !errors.Is(err, context.Canceled) || IsRetryable(err) {
+				t.Errorf("pre-canceled open-only route = %v, want local cancellation", err)
+			}
+			stats := r.Stats()
+			if stats.GatewayRequests != 0 || stats.GatewayErrors != 0 || stats.OpenRequests != 0 || stats.OpenErrors != 0 || stats.Fallbacks != 0 || stats.CircuitSkips != 0 {
+				t.Errorf("pre-canceled request changed upstream metrics: %+v", stats)
+			}
+		})
+	}
+}
+
+func TestRouterLocalWaitDoesNotModifyCircuit(t *testing.T) {
+	for _, stage := range []string{"semaphore", "limiter"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := testRouter(t, "hybrid", func(*http.Request) (*http.Response, error) {
+					return testResponse(http.StatusServiceUnavailable, `{}`), nil
+				}, openTestResponse)
+				r.breaker = newCircuitBreaker(2, time.Minute)
+				if _, err := r.Profile(t.Context(), "tw", "1"); err != nil {
+					t.Fatalf("real gateway failure did not fall back: %v", err)
+				}
+
+				switch stage {
+				case "semaphore":
+					r.gateway.sem <- struct{}{}
+				case "limiter":
+					r.gateway.limiter = rate.NewLimiter(0.01, 1)
+					r.gateway.limiter.Allow() // consume the burst token
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				pending := startProfile(r, ctx, "2")
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-pending:
+					if !errors.Is(err, context.Canceled) || IsRetryable(err) {
+						t.Errorf("wait error = %v, want non-retryable cancellation", err)
+					}
+				default:
+					t.Error("upstream admission still blocked after cancellation")
+				}
+				if stage == "semaphore" {
+					<-r.gateway.sem
+				} else {
+					r.gateway.limiter = nil
+				}
+				stats := r.Stats()
+				if stats.GatewayRequests != 1 || stats.GatewayErrors != 1 || stats.GatewayResponses != 1 || stats.OpenRequests != 1 || stats.OpenErrors != 0 || stats.Fallbacks != 1 || stats.GatewayCircuitOpen {
+					t.Errorf("local wait changed provider/circuit accounting: %+v", stats)
+				}
+				if _, err := r.Profile(t.Context(), "tw", "1"); err != nil || !r.Stats().GatewayCircuitOpen {
+					t.Errorf("local cancellation reset the genuine failure streak: stats=%+v, err=%v", r.Stats(), err)
+				}
+			})
+		})
+	}
+}
+
+func TestRouterLocalFallbackRejectionIsNotCounted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := testRouter(t, "hybrid", func(*http.Request) (*http.Response, error) {
+			return testResponse(http.StatusServiceUnavailable, `{}`), nil
+		}, func(*http.Request) (*http.Response, error) {
+			t.Error("limiter rejection reached Open Platform transport")
+			return testResponse(http.StatusOK, `{}`), nil
+		})
+		r.open.limiter = rate.NewLimiter(0.01, 1)
+		r.open.limiter.Allow()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if _, err := r.Profile(ctx, "tw", "1"); !errors.Is(err, context.DeadlineExceeded) || IsRetryable(err) || ctx.Err() != nil {
+			t.Errorf("deadline rejection = %v (ctx.Err=%v), want local rejection before the deadline", err, ctx.Err())
+		}
+		stats := r.Stats()
+		if stats.GatewayRequests != 1 || stats.GatewayErrors != 1 || stats.OpenRequests != 0 || stats.OpenErrors != 0 || stats.Fallbacks != 0 {
+			t.Errorf("local rejection was counted as a fallback/provider call: %+v", stats)
+		}
+	})
+}
+
+func TestRouterCanceledCallReleasesOnlyItsOwnHalfOpenProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := testRouter(t, "hybrid", func(req *http.Request) (*http.Response, error) {
+			switch {
+			case strings.HasSuffix(req.URL.Path, "/stale"):
+				resp := testResponse(http.StatusOK, "")
+				resp.Body = canceledResponseBody{req.Context()}
+				return resp, nil
+			case strings.HasSuffix(req.URL.Path, "/probe"):
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			case strings.HasSuffix(req.URL.Path, "/fail"):
+				return testResponse(http.StatusServiceUnavailable, `{}`), nil
+			default:
+				return testResponse(http.StatusOK, `{"via":"gateway"}`), nil
+			}
+		}, openTestResponse)
+		r.gateway.sem = make(chan struct{}, 3)
+		r.breaker = newCircuitBreaker(1, time.Second)
+		staleCtx, cancelStale := context.WithCancel(t.Context())
+		defer cancelStale()
+		stale := startProfile(r, staleCtx, "stale")
+		synctest.Wait()
+		if _, err := r.Profile(t.Context(), "tw", "fail"); err != nil || !r.Stats().GatewayCircuitOpen {
+			t.Fatalf("real provider failure did not open the circuit: stats=%+v, err=%v", r.Stats(), err)
+		}
+
+		time.Sleep(time.Second)
+		probeCtx, cancelProbe := context.WithCancel(t.Context())
+		defer cancelProbe()
+		probe := startProfile(r, probeCtx, "probe")
+		synctest.Wait()
+		cancelStale()
+		if err := <-stale; !errors.Is(err, context.Canceled) || IsRetryable(err) {
+			t.Errorf("canceled response read = %v, want local cancellation", err)
+		}
+		if got, err := r.Profile(t.Context(), "tw", "during-probe"); err != nil || string(got) != `{"via":"open"}` {
+			t.Errorf("stale cancellation freed the current permit: got %s, err=%v", got, err)
+		}
+
+		cancelProbe()
+		if err := <-probe; !errors.Is(err, context.Canceled) || IsRetryable(err) {
+			t.Errorf("canceled probe = %v, want local cancellation", err)
+		}
+		if got, err := r.Profile(t.Context(), "tw", "replacement"); err != nil || string(got) != `{"via":"gateway"}` {
+			t.Errorf("canceled probe did not release the permit without cooldown: got %s, err=%v", got, err)
+		}
+		stats := r.Stats()
+		if stats.GatewayRequests != 4 || stats.GatewayResponses != 3 || stats.GatewayErrors != 1 || stats.OpenRequests != 2 || stats.OpenErrors != 0 || stats.Fallbacks != 1 || stats.CircuitSkips != 1 || stats.GatewayCircuitOpen {
+			t.Errorf("canceled gateway calls disturbed circuit/accounting: %+v", stats)
+		}
+	})
+}
+
+func TestRouterConfiguredProviderTimeoutStillFallsBack(t *testing.T) {
+	for _, phase := range []string{"sending", "reading response"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := testRouter(t, "hybrid", func(req *http.Request) (*http.Response, error) {
+					if phase == "reading response" {
+						resp := testResponse(http.StatusOK, "")
+						resp.Body = canceledResponseBody{req.Context()}
+						return resp, nil
+					}
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}, openTestResponse)
+				r.gateway.client.Timeout = 2 * time.Second
+				r.breaker = newCircuitBreaker(1, time.Minute)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				started := time.Now()
+				got, err := r.Profile(ctx, "tw", "1")
+				if err != nil || string(got) != `{"via":"open"}` || ctx.Err() != nil || time.Since(started) != 2*time.Second {
+					t.Errorf("configured HTTP timeout did not lead to fallback at 2s: got %s, err=%v, elapsed=%v", got, err, time.Since(started))
+				}
+				stats := r.Stats()
+				if stats.GatewayRequests != 1 || stats.GatewayErrors != 1 || stats.OpenRequests != 1 || stats.Fallbacks != 1 || !stats.GatewayCircuitOpen {
+					t.Errorf("configured HTTP timeout was not attributed to gateway: %+v", stats)
+				}
+			})
+		})
+	}
+}
+
+type testTransport func(*http.Request) (*http.Response, error)
+
+func (f testTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func testRouter(t *testing.T, mode string, primary, secondary testTransport) *Router {
+	t.Helper()
+	const neverDial = "http://127.0.0.1:1"
+	gateway := NewGateway(neverDial, t.Name(), 10, 1, 0)
+	open := NewOpenPlatform(neverDial, t.Name(), 10, 1, 0)
+	gateway.client.Transport = primary
+	open.client.Transport = secondary
+	return NewRouter(mode, gateway, open)
+}
+
+func testResponse(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func openTestResponse(*http.Request) (*http.Response, error) {
+	return testResponse(http.StatusOK, `{"via":"open"}`), nil
+}
+
+func startProfile(r *Router, ctx context.Context, id string) <-chan error {
+	result := make(chan error, 1)
+	go func() {
+		_, err := r.Profile(ctx, "tw", id)
+		result <- err
+	}()
+	return result
+}
+
+type canceledResponseBody struct{ ctx context.Context }
+
+func (b canceledResponseBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (canceledResponseBody) Close() error { return nil }

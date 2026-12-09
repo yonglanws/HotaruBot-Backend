@@ -16,6 +16,25 @@ type Error struct {
 	Message    string
 	RetryAfter time.Duration
 	Upstream   string
+
+	// Only local cancellation/admission errors wrap the caller's context error.
+	// A configured HTTP client timeout is a provider error, not a local one.
+	contextErr error
+	dispatched bool
+}
+
+func (e *Error) Unwrap() error { return e.contextErr }
+
+func localError(upstreamName string, cause error, dispatched bool) *Error {
+	code, message := "timeout", "request deadline exceeded"
+	if errors.Is(cause, context.Canceled) {
+		code, message = "canceled", "request canceled"
+	}
+	return &Error{Code: code, Message: message, Upstream: upstreamName, contextErr: cause, dispatched: dispatched}
+}
+
+func isLocalFailure(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (e *Error) Error() string {
@@ -31,10 +50,11 @@ func IsNotFound(err error) bool {
 }
 
 // IsRetryable reports whether a different upstream may answer the same query.
-// 404/400/401/403 are definitive; transport, timeout, rate limit and 5xx are not.
+// Caller cancellation, local admission timeouts, and definitive HTTP errors
+// (e.g. 404/400/401/403) are not retryable provider failures.
 func IsRetryable(err error) bool {
 	var e *Error
-	if !errors.As(err, &e) {
+	if !errors.As(err, &e) || e.contextErr != nil {
 		return false
 	}
 	switch e.Status {

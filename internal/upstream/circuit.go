@@ -21,13 +21,13 @@ const (
 // circuitBreaker prevents hybrid mode from stalling on a dead primary gateway
 // for UPSTREAM_TIMEOUT on every request.
 type circuitBreaker struct {
-	mu               sync.Mutex
-	threshold        int
-	cooldown         time.Duration
-	state            circuitState
-	failures         int
-	openUntil        time.Time
-	halfOpenInFlight bool
+	mu         sync.Mutex
+	threshold  int
+	cooldown   time.Duration
+	state      circuitState
+	generation uint64
+	failures   int
+	openUntil  time.Time
 }
 
 func newCircuitBreaker(threshold int, cooldown time.Duration) *circuitBreaker {
@@ -43,60 +43,58 @@ func newCircuitBreaker(threshold int, cooldown time.Duration) *circuitBreaker {
 	}
 }
 
-func (b *circuitBreaker) allow(now time.Time) bool {
+// allow returns a permit for this generation. A slow call from before the
+// circuit opened cannot resolve or release the current half-open probe.
+func (b *circuitBreaker) allow(now time.Time) (generation uint64, allowed bool) {
 	if b == nil {
-		return true
+		return 0, true
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	switch b.state {
-	case circuitClosed:
-		return true
 	case circuitOpen:
 		if now.Before(b.openUntil) {
-			return false
+			return 0, false
 		}
 		b.state = circuitHalfOpen
-		b.halfOpenInFlight = true
-		return true
 	case circuitHalfOpen:
-		if b.halfOpenInFlight {
-			return false
+		return 0, false
+	}
+	return b.generation, true
+}
+
+func (b *circuitBreaker) finish(generation uint64, err error, now time.Time) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if generation != b.generation {
+		return
+	}
+	if isLocalFailure(err) {
+		if b.state == circuitHalfOpen {
+			// The cooldown already elapsed. Release only this probe without
+			// treating it as either recovery or a reason to start a new cooldown.
+			b.state = circuitOpen
+			b.generation++
 		}
-		b.halfOpenInFlight = true
-		return true
-	default:
-		return true
-	}
-}
-
-func (b *circuitBreaker) recordSuccess() {
-	if b == nil {
 		return
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.state = circuitClosed
-	b.failures = 0
-	b.openUntil = time.Time{}
-	b.halfOpenInFlight = false
-}
-
-func (b *circuitBreaker) recordRetryableFailure(now time.Time) {
-	if b == nil {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.state == circuitHalfOpen {
-		b.state = circuitOpen
-		b.openUntil = now.Add(b.cooldown)
-		b.halfOpenInFlight = false
+	if !IsRetryable(err) {
+		// A successful or definitive response (e.g. 404) proves reachability.
+		if b.state == circuitHalfOpen {
+			b.state = circuitClosed
+			b.generation++
+			b.openUntil = time.Time{}
+		}
+		b.failures = 0
 		return
 	}
 	b.failures++
-	if b.failures >= b.threshold {
+	if b.state == circuitHalfOpen || b.failures >= b.threshold {
 		b.state = circuitOpen
+		b.generation++
 		b.openUntil = now.Add(b.cooldown)
 		b.failures = 0
 	}

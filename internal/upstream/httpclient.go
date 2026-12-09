@@ -56,6 +56,9 @@ func (c *HTTPClient) Name() string { return c.name }
 func (c *HTTPClient) Configured() bool { return c.key != "" && c.base != "" }
 
 func (c *HTTPClient) get(ctx context.Context, path string, query url.Values, accept string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, localError(c.name, err, false)
+	}
 	if !c.Configured() {
 		return nil, &Error{Status: http.StatusServiceUnavailable, Code: "not_configured", Message: c.name + " is not configured", Upstream: c.name}
 	}
@@ -63,11 +66,17 @@ func (c *HTTPClient) get(ctx context.Context, path string, query url.Values, acc
 	case c.sem <- struct{}{}:
 		defer func() { <-c.sem }()
 	case <-ctx.Done():
-		return nil, &Error{Status: 0, Code: "timeout", Message: ctx.Err().Error(), Upstream: c.name}
+		return nil, localError(c.name, ctx.Err(), false)
 	}
 	if c.limiter != nil {
 		if err := c.limiter.Wait(ctx); err != nil {
-			return nil, &Error{Status: 0, Code: "timeout", Message: err.Error(), Upstream: c.name}
+			cause := ctx.Err()
+			if cause == nil {
+				// With burst 1, Wait can only reject one token early if
+				// the wait would exceed the caller's remaining deadline.
+				cause = context.DeadlineExceeded
+			}
+			return nil, localError(c.name, cause, false)
 		}
 	}
 
@@ -83,9 +92,14 @@ func (c *HTTPClient) get(ctx context.Context, path string, query url.Values, acc
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
+	// The semaphore or limiter may have become available just as ctx was
+	// canceled. Do not hand a known-canceled request to the transport.
+	if err := ctx.Err(); err != nil {
+		return nil, localError(c.name, err, false)
+	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return nil, classifyTransport(c.name, err)
+		return nil, classifyTransport(ctx, c.name, err)
 	}
 	defer resp.Body.Close()
 	// Count the HTTP response, not local semaphore, limiter or transport
@@ -97,7 +111,7 @@ func (c *HTTPClient) get(ctx context.Context, path string, query url.Values, acc
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, c.maxBody+1))
 	if readErr != nil {
-		return nil, classifyTransport(c.name, readErr)
+		return nil, classifyTransport(ctx, c.name, readErr)
 	}
 	if int64(len(body)) > c.maxBody {
 		return nil, &Error{Status: http.StatusBadGateway, Code: "too_large", Message: "upstream response exceeds the local limit", Upstream: c.name}
@@ -227,7 +241,12 @@ func parseRetryAfter(raw string) time.Duration {
 	return 0
 }
 
-func classifyTransport(upstreamName string, err error) *Error {
+func classifyTransport(ctx context.Context, upstreamName string, err error) *Error {
+	if cause := ctx.Err(); cause != nil {
+		return localError(upstreamName, cause, true)
+	}
+	// http.Client.Timeout and other transport deadlines leave the supplied
+	// context live; those failures still belong to the provider attempt.
 	if errors.Is(err, context.DeadlineExceeded) {
 		return &Error{Status: 0, Code: "timeout", Message: "upstream request timed out", Upstream: upstreamName}
 	}

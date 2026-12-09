@@ -8,14 +8,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/sync/singleflight"
 )
 
 const (
 	defaultMaxMemoryEntries = 512
 	defaultMaxMemoryItem    = 2 << 20  // 2 MiB
 	defaultMaxMemoryBytes   = 64 << 20 // 64 MiB total
+	// Backstop for the whole fill, including local waits and L2. The worker
+	// catalog's own 3m HTTP timeout (and shorter upstream defaults) still applies.
+	maxSharedLoadTime = 4 * time.Minute
 )
 
 // Backend is the persistent L2 cache interface (implemented by *store.Store).
@@ -37,10 +38,12 @@ type Stats struct {
 }
 
 // Cache is a two-level TTL cache (bounded in-memory LRU + persistent Backend)
-// with per-key singleflight request coalescing.
+// with per-key request coalescing and independent waiter cancellation.
 type Cache struct {
 	store Backend
-	group singleflight.Group
+
+	flightMu sync.Mutex
+	flights  map[string]*cacheFlight
 
 	mu         sync.Mutex
 	lru        *list.List
@@ -68,9 +71,29 @@ type cacheResult struct {
 	contentType string
 }
 
+type loadWaiter struct{ ctx context.Context }
+
+type cacheFlight struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// Guarded by Cache.flightMu. Once a fill is accepted, it keeps ownership
+	// of the key through publication, even if its last waiter leaves.
+	waiters    map[*loadWaiter]struct{}
+	publishing bool
+
+	// Closing done publishes the outcome to all remaining waiters.
+	done       chan struct{}
+	result     cacheResult
+	err        error
+	panicked   bool
+	panicValue any
+}
+
 func New(backend Backend) *Cache {
 	return &Cache{
 		store:      backend,
+		flights:    make(map[string]*cacheFlight),
 		lru:        list.New(),
 		items:      make(map[string]*list.Element),
 		maxEntries: defaultMaxMemoryEntries,
@@ -96,50 +119,167 @@ func (c *Cache) FetchBytes(ctx context.Context, key string, ttl time.Duration, c
 }
 
 func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaultContentType string, loader func(context.Context) ([]byte, error)) ([]byte, string, error) {
-	if payload, ct, ok := c.memGet(key); ok {
-		c.memHits.Add(1)
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	if res, ok := c.memoryResult(key, defaultContentType); ok {
+		return res.payload, res.contentType, nil
+	}
+
+	waiter := &loadWaiter{ctx: ctx}
+	c.flightMu.Lock()
+	if err := ctx.Err(); err != nil {
+		c.flightMu.Unlock()
+		return nil, "", err
+	}
+	f := c.flights[key]
+	if f == nil || c.abandonInactiveLocked(key, f) {
+		// Shared data is keyed, not scoped to the initiating request. Do not
+		// inherit a waiter's cancellation, deadline, or request-local values.
+		loadCtx, cancel := context.WithTimeout(context.Background(), maxSharedLoadTime)
+		f = &cacheFlight{ctx: loadCtx, cancel: cancel, done: make(chan struct{}), waiters: make(map[*loadWaiter]struct{})}
+		c.flights[key] = f
+		go c.runFlight(key, f, ttl, defaultContentType, loader)
+	}
+	if !f.publishing {
+		f.waiters[waiter] = struct{}{}
+	}
+	c.flightMu.Unlock()
+	defer c.leaveFlight(key, f, waiter)
+
+	select {
+	case <-ctx.Done():
+	case <-f.ctx.Done():
+	case <-f.done:
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	select {
+	case <-f.done:
+		// Keep panics in the caller's recovery path, not a background goroutine.
+		if f.panicked {
+			panic(f.panicValue)
+		}
+		return f.result.payload, f.result.contentType, f.err
+	default:
+		return nil, "", f.ctx.Err()
+	}
+}
+
+func (c *Cache) leaveFlight(key string, f *cacheFlight, waiter *loadWaiter) {
+	c.flightMu.Lock()
+	defer c.flightMu.Unlock()
+	if c.flights[key] == f && !f.publishing {
+		delete(f.waiters, waiter)
+		c.abandonInactiveLocked(key, f)
+	}
+}
+
+// abandonInactiveLocked evicts a load that has not started publication and has
+// expired or lost every waiter. Inspect contexts too: a canceled waiter may
+// not have reached leaveFlight yet. The caller must hold flightMu and own key.
+func (c *Cache) abandonInactiveLocked(key string, f *cacheFlight) bool {
+	if f.publishing {
+		return false
+	}
+	if f.ctx.Err() == nil {
+		for waiter := range f.waiters {
+			if waiter.ctx.Err() == nil {
+				return false
+			}
+		}
+	}
+	delete(c.flights, key)
+	f.cancel()
+	return true
+}
+
+func (c *Cache) checkFlight(key string, f *cacheFlight, publish bool) error {
+	c.flightMu.Lock()
+	defer c.flightMu.Unlock()
+	if c.flights[key] != f || c.abandonInactiveLocked(key, f) {
+		return f.ctx.Err()
+	}
+	if publish {
+		// Reserve publication while a waiter still needs this result. Keeping
+		// the flight registered through the L2 write prevents it from writing
+		// after a replacement, without holding flightMu during store I/O.
+		f.publishing = true
+		f.waiters = nil
+	}
+	return nil
+}
+
+func (c *Cache) runFlight(key string, f *cacheFlight, ttl time.Duration, defaultContentType string, loader func(context.Context) ([]byte, error)) {
+	returned := false
+	defer func() {
+		if !returned {
+			f.panicked, f.panicValue = true, recover()
+		}
+		c.flightMu.Lock()
+		defer c.flightMu.Unlock()
+		if c.flights[key] == f {
+			delete(c.flights, key)
+		}
+		close(f.done)
+		f.cancel()
+	}()
+	f.result, f.err = c.load(key, f, ttl, defaultContentType, loader)
+	returned = true
+}
+
+func (c *Cache) load(key string, f *cacheFlight, ttl time.Duration, defaultContentType string, loader func(context.Context) ([]byte, error)) (cacheResult, error) {
+	if err := c.checkFlight(key, f, false); err != nil {
+		return cacheResult{}, err
+	}
+	// A prior flight may have filled L1 between the first lookup and joining.
+	if res, ok := c.memoryResult(key, defaultContentType); ok {
+		return res, nil
+	}
+	if payload, ct, expiresAt, ok, err := c.store.CacheGet(f.ctx, key); err == nil && ok && time.Now().Before(expiresAt) {
+		if err := c.checkFlight(key, f, true); err != nil {
+			return cacheResult{}, err
+		}
+		c.storeHits.Add(1)
 		if ct == "" {
 			ct = defaultContentType
 		}
-		return payload, ct, nil
+		// Preserve the precise L2 expiration when warming L1.
+		c.memSet(key, payload, ct, expiresAt)
+		return cacheResult{payload: payload, contentType: ct}, nil
 	}
-	v, err, _ := c.group.Do(key, func() (any, error) {
-		// Re-check after waiting on a concurrent loader; it may have populated L1.
-		if payload, ct, ok := c.memGet(key); ok {
-			c.memHits.Add(1)
-			if ct == "" {
-				ct = defaultContentType
-			}
-			return cacheResult{payload: payload, contentType: ct}, nil
-		}
-		if payload, ct, expiresAt, ok, err := c.store.CacheGet(ctx, key); err == nil && ok {
-			c.storeHits.Add(1)
-			if ct == "" {
-				ct = defaultContentType
-			}
-			// Preserve the L2 entry's remaining lifetime instead of extending it
-			// to a full TTL every time a hot key is read from SQLite.
-			if remaining := time.Until(expiresAt); remaining > 0 {
-				c.memSet(key, payload, ct, remaining)
-			}
-			return cacheResult{payload: payload, contentType: ct}, nil
-		}
-		c.misses.Add(1)
-		payload, err := loader(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if len(payload) > 0 && ttl > 0 {
-			_ = c.store.CacheSet(ctx, key, payload, defaultContentType, ttl)
-			c.memSet(key, payload, defaultContentType, ttl)
-		}
-		return cacheResult{payload: payload, contentType: defaultContentType}, nil
-	})
+	if err := c.checkFlight(key, f, false); err != nil {
+		return cacheResult{}, err
+	}
+	c.misses.Add(1)
+	payload, err := loader(f.ctx)
 	if err != nil {
-		return nil, "", err
+		return cacheResult{}, err
 	}
-	res := v.(cacheResult)
-	return res.payload, res.contentType, nil
+	cacheable := len(payload) > 0 && ttl > 0
+	if err := c.checkFlight(key, f, cacheable); err != nil {
+		return cacheResult{}, err
+	}
+	if cacheable {
+		// L2 is best-effort. Even if it fails, publish the accepted result to L1.
+		expiresAt := time.Now().Add(ttl)
+		_ = c.store.CacheSet(f.ctx, key, payload, defaultContentType, ttl)
+		c.memSet(key, payload, defaultContentType, expiresAt)
+	}
+	return cacheResult{payload: payload, contentType: defaultContentType}, nil
+}
+
+func (c *Cache) memoryResult(key, defaultContentType string) (cacheResult, bool) {
+	payload, ct, ok := c.memGet(key)
+	if !ok {
+		return cacheResult{}, false
+	}
+	c.memHits.Add(1)
+	if ct == "" {
+		ct = defaultContentType
+	}
+	return cacheResult{payload: payload, contentType: ct}, true
 }
 
 func (c *Cache) memGet(key string) ([]byte, string, bool) {
@@ -159,12 +299,11 @@ func (c *Cache) memGet(key string) ([]byte, string, bool) {
 	return entry.payload, entry.contentType, true
 }
 
-func (c *Cache) memSet(key string, payload []byte, contentType string, ttl time.Duration) {
-	if ttl <= 0 || len(payload) == 0 || len(payload) > c.maxItem || int64(len(payload)) > c.maxBytes {
+func (c *Cache) memSet(key string, payload []byte, contentType string, expiresAt time.Time) {
+	if !time.Now().Before(expiresAt) || len(payload) == 0 || len(payload) > c.maxItem || int64(len(payload)) > c.maxBytes {
 		return
 	}
 	copied := bytes.Clone(payload)
-	expires := time.Now().Add(ttl)
 	size := int64(len(copied))
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -173,7 +312,7 @@ func (c *Cache) memSet(key string, payload []byte, contentType string, ttl time.
 		c.bytes -= int64(entry.size)
 		entry.payload = copied
 		entry.contentType = contentType
-		entry.expiresAt = expires
+		entry.expiresAt = expiresAt
 		entry.size = int(size)
 		c.bytes += size
 		c.lru.MoveToFront(elem)
@@ -184,7 +323,7 @@ func (c *Cache) memSet(key string, payload []byte, contentType string, ttl time.
 		key:         key,
 		payload:     copied,
 		contentType: contentType,
-		expiresAt:   expires,
+		expiresAt:   expiresAt,
 		size:        int(size),
 	})
 	c.items[key] = elem

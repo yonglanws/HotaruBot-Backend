@@ -23,7 +23,7 @@ func TestUpstream429RatioUsesReceivedResponses(t *testing.T) {
 		t.Fatal("expected the second call to time out before dispatch")
 	}
 	stats := up.Stats()
-	if stats.GatewayRequests != 2 || stats.GatewayErrors != 2 || stats.GatewayResponses != 1 || stats.GatewayRateLimited != 1 {
-		t.Fatalf("calls and HTTP responses not distinguished: %+v", stats)
+	if stats.GatewayRequests != 1 || stats.GatewayErrors != 1 || stats.GatewayResponses != 1 || stats.GatewayRateLimited != 1 {
+		t.Fatalf("local limiter rejection was attributed to the provider: %+v", stats)
 	}
 }
