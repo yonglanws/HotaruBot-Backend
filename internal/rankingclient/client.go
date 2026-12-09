@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hotarubot/ournotes-cloud/internal/upstream"
@@ -41,6 +42,34 @@ type Client struct {
 	mu        sync.Mutex
 	failures  int
 	openUntil time.Time
+
+	requests     atomic.Uint64
+	errors       atomic.Uint64
+	circuitSkips atomic.Uint64
+}
+
+// Stats is the ranking client's scrapeable counters.
+type Stats struct {
+	Requests     uint64 `json:"requests"`
+	Errors       uint64 `json:"errors"`
+	CircuitSkips uint64 `json:"circuitSkips"`
+	CircuitOpen  bool   `json:"circuitOpen"`
+}
+
+// Stats returns a snapshot for /metrics and /v1/status.
+func (c *Client) Stats() Stats {
+	if c == nil {
+		return Stats{}
+	}
+	c.mu.Lock()
+	open := time.Now().Before(c.openUntil)
+	c.mu.Unlock()
+	return Stats{
+		Requests:     c.requests.Load(),
+		Errors:       c.errors.Load(),
+		CircuitSkips: c.circuitSkips.Load(),
+		CircuitOpen:  open,
+	}
 }
 
 func New(base, key, adminKey string, timeout time.Duration) *Client {
@@ -74,6 +103,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		return nil, ErrDisabled
 	}
 	if !c.allow() {
+		c.circuitSkips.Add(1)
 		return nil, &upstream.Error{
 			Status:   http.StatusServiceUnavailable,
 			Code:     "ranking_unavailable",
@@ -81,7 +111,11 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 			Upstream: upstreamName,
 		}
 	}
+	c.requests.Add(1)
 	payload, err := c.call(ctx, method, path, query, body, admin)
+	if err != nil {
+		c.errors.Add(1)
+	}
 	c.record(err)
 	return payload, err
 }

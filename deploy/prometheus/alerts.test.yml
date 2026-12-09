@@ -1,0 +1,134 @@
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'hotarubot_deck_queue_depth'
+        values: '9+0x15'
+      - series: 'hotarubot_deck_queue_capacity'
+        values: '10+0x15'
+      - series: 'hotarubot_upstream_requests_total{upstream="gateway",mode="hybrid"}'
+        values: '0+50x15'
+      - series: 'hotarubot_upstream_responses_total{upstream="gateway",mode="hybrid"}'
+        values: '0+50x15'
+      - series: 'hotarubot_upstream_rate_limited_total{upstream="gateway",mode="hybrid"}'
+        values: '0+3x15'
+      - series: 'hotarubot_upstream_fallbacks_total{mode="hybrid"}'
+        values: '0+9x15'
+      - series: 'hotarubot_upstream_circuit_skips_total{mode="hybrid"}'
+        values: '0+3x15'
+      - series: 'bdon_render_requests_total{result="ok"}'
+        values: '0+94x15'
+      - series: 'bdon_render_requests_total{result="error"}'
+        values: '0+6x15'
+      - series: 'hotarubot_ready{job="ournotes-cloud",instance="cloud-a"}'
+        values: '0+0x15'
+      - series: 'up{job="ournotes-cloud",instance="cloud-b"}'
+        values: '0+0x15'
+      - series: 'ranking_sampler_lag_periods{region="tw"}'
+        values: '2.1+0x15'
+      - series: 'ranking_upstream_requests_total{region="tw",result="ok"}'
+        values: '0+79x15'
+      - series: 'ranking_upstream_requests_total{region="tw",result="error"}'
+        values: '0+21x15'
+      - series: 'up{job="moenotes-ranking"}'
+        values: '0+0x15'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: HotaruDeckQueueHigh
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: HotaruDeckQueueHigh
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: {summary: '组卡队列持续超过 80%'}
+      - eval_time: 12m
+        alertname: HotaruUpstreamRateLimited
+        exp_alerts:
+          - exp_labels: {severity: warning, upstream: gateway, mode: hybrid}
+            exp_annotations: {summary: '上游 gateway 的 HTTP 429 比例超过 5%'}
+      - eval_time: 12m
+        alertname: HotaruUpstreamFallbackHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, mode: hybrid}
+            exp_annotations: {summary: '网关回退或熔断绕过比例超过 20%'}
+      - eval_time: 12m
+        alertname: HotaruRenderFailureHigh
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: {summary: '插件最终渲染失败率超过 5%'}
+      - eval_time: 12m
+        alertname: HotaruCloudNotReady
+        exp_alerts:
+          - exp_labels: {severity: critical, job: ournotes-cloud, instance: cloud-a}
+            exp_annotations: {summary: 'Cloud 连续未就绪或抓取失败'}
+          - exp_labels: {severity: critical, job: ournotes-cloud, instance: cloud-b}
+            exp_annotations: {summary: 'Cloud 连续未就绪或抓取失败'}
+      - eval_time: 12m
+        alertname: HotaruRankingSamplerLag
+        exp_alerts:
+          - exp_labels: {severity: warning, region: tw}
+            exp_annotations: {summary: '区服 tw 的榜线采样落后两个周期以上'}
+      - eval_time: 12m
+        alertname: HotaruRankingUpstreamErrorHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, region: tw}
+            exp_annotations: {summary: '区服 tw 的榜线采样上游错误率超过 20%'}
+      - eval_time: 12m
+        alertname: HotaruRankingScrapeDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: moenotes-ranking}
+            exp_annotations: {summary: '榜线指标抓取失败'}
+  - interval: 1m
+    input_series:
+      - series: 'hotarubot_deck_queue_depth'
+        values: '8+0x15'
+      - series: 'hotarubot_deck_queue_capacity'
+        values: '10+0x15'
+      - series: 'hotarubot_upstream_requests_total{upstream="gateway",mode="hybrid"}'
+        values: '0+0x15'
+      - series: 'hotarubot_upstream_responses_total{upstream="gateway",mode="hybrid"}'
+        values: '0+0x15'
+      - series: 'hotarubot_upstream_rate_limited_total{upstream="gateway",mode="hybrid"}'
+        values: '0+0x15'
+      - series: 'hotarubot_upstream_fallbacks_total{mode="hybrid"}'
+        values: '0+0x15'
+      - series: 'hotarubot_upstream_circuit_skips_total{mode="hybrid"}'
+        values: '0+0x15'
+      - series: 'bdon_render_requests_total{result="ok"}'
+        values: '0+96x15'
+      - series: 'bdon_render_requests_total{result="error"}'
+        values: '0+4x15'
+      - series: 'hotarubot_ready{job="ournotes-cloud"}'
+        values: '1+0x15'
+      - series: 'ranking_sampler_lag_periods{region="tw"}'
+        values: '2+0x15'
+      - series: 'ranking_upstream_requests_total{region="tw",result="ok"}'
+        values: '0+83x15'
+      - series: 'ranking_upstream_requests_total{region="tw",result="error"}'
+        values: '0+17x15'
+      - series: 'up{job="moenotes-ranking"}'
+        values: '1+0x15'
+    alert_rule_test:
+      - {eval_time: 12m, alertname: HotaruDeckQueueHigh, exp_alerts: []}
+      - {eval_time: 12m, alertname: HotaruUpstreamRateLimited, exp_alerts: []}
+      - {eval_time: 12m, alertname: HotaruUpstreamFallbackHigh, exp_alerts: []}
+      - {eval_time: 12m, alertname: HotaruRenderFailureHigh, exp_alerts: []}
+      - {eval_time: 12m, alertname: HotaruCloudNotReady, exp_alerts: []}
+      - {eval_time: 12m, alertname: HotaruRankingSamplerLag, exp_alerts: []}
+      - {eval_time: 12m, alertname: HotaruRankingUpstreamErrorHigh, exp_alerts: []}
+      - {eval_time: 12m, alertname: HotaruRankingScrapeDown, exp_alerts: []}
+  - interval: 1m
+    input_series:
+      - series: 'ranking_db_size_bytes'
+        values: '1600000000+0x62'
+    alert_rule_test:
+      - {eval_time: 59m, alertname: HotaruRankingDBSize, exp_alerts: []}
+      - eval_time: 61m
+        alertname: HotaruRankingDBSize
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: {summary: '榜线 SQLite 数据已超过 1.5 GB'}

@@ -12,12 +12,21 @@ import (
 type Stats struct {
 	GatewayRequests    uint64     `json:"gatewayRequests"`
 	GatewayErrors      uint64     `json:"gatewayErrors"`
+	GatewayResponses   uint64     `json:"gatewayResponses"`
+	GatewayRateLimited uint64     `json:"gatewayRateLimited"`
 	OpenRequests       uint64     `json:"openRequests"`
 	OpenErrors         uint64     `json:"openErrors"`
+	OpenResponses      uint64     `json:"openResponses"`
+	OpenRateLimited    uint64     `json:"openRateLimited"`
 	Fallbacks          uint64     `json:"fallbacks"`
 	CircuitSkips       uint64     `json:"circuitSkips"`
 	GatewayCircuitOpen bool       `json:"gatewayCircuitOpen"`
 	GatewayOpenUntil   *time.Time `json:"gatewayOpenUntil,omitempty"`
+}
+
+type providerCounters struct {
+	requests atomic.Uint64
+	errors   atomic.Uint64
 }
 
 // Router selects a provider per query and can fall back from the self-hosted
@@ -28,12 +37,10 @@ type Router struct {
 	open    *OpenPlatform
 	breaker *circuitBreaker
 
-	gatewayRequests atomic.Uint64
-	gatewayErrors   atomic.Uint64
-	openRequests    atomic.Uint64
-	openErrors      atomic.Uint64
-	fallbacks       atomic.Uint64
-	circuitSkips    atomic.Uint64
+	gatewayStats providerCounters
+	openStats    providerCounters
+	fallbacks    atomic.Uint64
+	circuitSkips atomic.Uint64
 }
 
 func NewRouter(mode string, gateway *Gateway, open *OpenPlatform) *Router {
@@ -53,13 +60,21 @@ func (r *Router) OpenConfigured() bool    { return r.open != nil && r.open.Confi
 func (r *Router) Stats() Stats {
 	isOpen, until := r.breaker.snapshot(time.Now())
 	stats := Stats{
-		GatewayRequests:    r.gatewayRequests.Load(),
-		GatewayErrors:      r.gatewayErrors.Load(),
-		OpenRequests:       r.openRequests.Load(),
-		OpenErrors:         r.openErrors.Load(),
+		GatewayRequests:    r.gatewayStats.requests.Load(),
+		GatewayErrors:      r.gatewayStats.errors.Load(),
+		OpenRequests:       r.openStats.requests.Load(),
+		OpenErrors:         r.openStats.errors.Load(),
 		Fallbacks:          r.fallbacks.Load(),
 		CircuitSkips:       r.circuitSkips.Load(),
 		GatewayCircuitOpen: isOpen,
+	}
+	if r.GatewayConfigured() {
+		stats.GatewayRateLimited = r.gateway.rateLimited.Load()
+		stats.GatewayResponses = r.gateway.responses.Load()
+	}
+	if r.OpenConfigured() {
+		stats.OpenRateLimited = r.open.rateLimited.Load()
+		stats.OpenResponses = r.open.responses.Load()
 	}
 	if isOpen {
 		stats.GatewayOpenUntil = &until
@@ -68,14 +83,14 @@ func (r *Router) Stats() Stats {
 }
 
 func (r *Router) callOpen(fn func() ([]byte, error)) ([]byte, error) {
-	return callTracked(&r.openRequests, &r.openErrors, fn)
+	return callTracked(&r.openStats, fn)
 }
 
-func callTracked[T any](reqs, errs *atomic.Uint64, fn func() (T, error)) (T, error) {
-	reqs.Add(1)
+func callTracked[T any](stats *providerCounters, fn func() (T, error)) (T, error) {
+	stats.requests.Add(1)
 	res, err := fn()
 	if err != nil {
-		errs.Add(1)
+		stats.errors.Add(1)
 	}
 	return res, err
 }
@@ -86,28 +101,27 @@ func route[T any](r *Router, primary, secondary func() (T, error)) (T, error) {
 		if !r.OpenConfigured() {
 			return zero, notConfigured("openplatform")
 		}
-		return callTracked(&r.openRequests, &r.openErrors, secondary)
+		return callTracked(&r.openStats, secondary)
 	}
 	if r.mode == "gateway" {
 		if !r.GatewayConfigured() {
 			return zero, notConfigured("gateway")
 		}
-		return callTracked(&r.gatewayRequests, &r.gatewayErrors, primary)
+		return callTracked(&r.gatewayStats, primary)
 	}
 	// hybrid
 	if !r.GatewayConfigured() {
 		if !r.OpenConfigured() {
 			return zero, notConfigured("hybrid")
 		}
-		return callTracked(&r.openRequests, &r.openErrors, secondary)
+		return callTracked(&r.openStats, secondary)
 	}
 	now := time.Now()
 	if r.OpenConfigured() && !r.breaker.allow(now) {
 		r.circuitSkips.Add(1)
-		return callTracked(&r.openRequests, &r.openErrors, secondary)
+		return callTracked(&r.openStats, secondary)
 	}
-	r.gatewayRequests.Add(1)
-	result, err := primary()
+	result, err := callTracked(&r.gatewayStats, primary)
 	if err == nil {
 		r.breaker.recordSuccess()
 		return result, nil
@@ -117,13 +131,12 @@ func route[T any](r *Router, primary, secondary func() (T, error)) (T, error) {
 		r.breaker.recordSuccess()
 		return result, err
 	}
-	r.gatewayErrors.Add(1)
 	r.breaker.recordRetryableFailure(time.Now())
 	if !r.OpenConfigured() {
 		return result, err
 	}
 	r.fallbacks.Add(1)
-	return callTracked(&r.openRequests, &r.openErrors, secondary)
+	return callTracked(&r.openStats, secondary)
 }
 
 func (r *Router) Profile(ctx context.Context, region, profileID string) (json.RawMessage, error) {

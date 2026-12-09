@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"sync"
 
 	"hotarubot/ournotes-cloud/internal/config"
 	"hotarubot/ournotes-cloud/internal/service"
@@ -11,10 +12,18 @@ type Server struct {
 	cfg config.Config
 	svc *service.Service
 	mux *http.ServeMux
+
+	metricsMu    sync.Mutex
+	statusCounts map[int]uint64
 }
 
 func New(cfg config.Config, svc *service.Service) *Server {
-	s := &Server{cfg: cfg, svc: svc, mux: http.NewServeMux()}
+	s := &Server{
+		cfg:          cfg,
+		svc:          svc,
+		mux:          http.NewServeMux(),
+		statusCounts: make(map[int]uint64),
+	}
 	s.routes()
 	return s
 }
@@ -26,6 +35,10 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
+
+	// Prometheus text exposition. Admin-key gated: the cloud binds an internal
+	// address, but the metrics still describe traffic and capacity.
+	s.mux.Handle("GET /metrics", s.adminAuth(http.HandlerFunc(s.handleMetrics)))
 
 	s.mux.Handle("GET /v1/status", s.auth(http.HandlerFunc(s.handleStatus)))
 	s.mux.Handle("GET /v1/openplatform/invite", s.auth(http.HandlerFunc(s.handleOpenPlatformInvite)))

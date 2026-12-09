@@ -13,9 +13,10 @@ import (
 // Config is the moenotes-ranking process configuration. Every field comes from
 // an environment variable; values are never written to logs.
 type Config struct {
-	ListenAddr string
-	DataDir    string
-	DBPath     string
+	ListenAddr  string
+	MetricsAddr string
+	DataDir     string
+	DBPath      string
 
 	APIKey   string
 	AdminKey string
@@ -49,6 +50,7 @@ func LoadConfig() (Config, error) {
 	dataDir := envString("RANKING_DATA_DIR", "./data")
 	cfg := Config{
 		ListenAddr:  envString("RANKING_LISTEN_ADDR", ":8083"),
+		MetricsAddr: envString("RANKING_METRICS_ADDR", ""),
 		DataDir:     dataDir,
 		DBPath:      envString("RANKING_DB_PATH", filepath.Join(dataDir, "ranking.db")),
 		APIKey:      strings.TrimSpace(os.Getenv("RANKING_API_KEY")),
@@ -113,7 +115,7 @@ func LoadConfig() (Config, error) {
 	if raw := strings.TrimSpace(os.Getenv("RANKING_TIERS")); raw != "" {
 		tiers, err := ParseRanks(raw, MaxRanks)
 		if err != nil {
-			return Config{}, fmt.Errorf("RANKING_TIERS: %w", err)
+			return Config{}, fmt.Errorf("RANKING_TIERS must contain up to %d positive ranks separated by commas", MaxRanks)
 		}
 		cfg.Tiers = tiers
 	}
@@ -143,6 +145,7 @@ func (c Config) SamplerConfig() SamplerConfig {
 		MaxRPS:          c.MaxRPS,
 		Workers:         c.SampleWorkers,
 		JitterRatio:     0.1,
+		EnableMetrics:   c.MetricsAddr != "",
 	}
 }
 
@@ -174,7 +177,7 @@ func envInt(key string, fallback int) (int, error) {
 	}
 	value, err := strconv.Atoi(raw)
 	if err != nil {
-		return 0, fmt.Errorf("%s must be an integer: %w", key, err)
+		return 0, fmt.Errorf("%s must be an integer", key)
 	}
 	return value, nil
 }
@@ -186,7 +189,7 @@ func envFloat(key string, fallback float64) (float64, error) {
 	}
 	value, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
-		return 0, fmt.Errorf("%s must be a number: %w", key, err)
+		return 0, fmt.Errorf("%s must be a number", key)
 	}
 	return value, nil
 }
@@ -198,7 +201,7 @@ func envDuration(key string, fallback time.Duration) (time.Duration, error) {
 	}
 	value, err := time.ParseDuration(raw)
 	if err != nil {
-		return 0, fmt.Errorf("%s must be a duration such as 60s or 10m: %w", key, err)
+		return 0, fmt.Errorf("%s must be a duration such as 60s or 10m", key)
 	}
 	if value <= 0 {
 		return 0, fmt.Errorf("%s must be greater than 0", key)

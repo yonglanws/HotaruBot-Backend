@@ -36,10 +36,11 @@ type SamplerConfig struct {
 	MaxRPS          float64
 	Workers         int
 	JitterRatio     float64
+	EnableMetrics   bool
 }
 
 // Sampler polls the gateway for active events, writes change-only samples plus
-// a periodic heartbeat, and records one poll log row per attempt.
+// a periodic heartbeat, and records one poll log row per poll (not per retry).
 type Sampler struct {
 	store    *Store
 	provider RankingProvider
@@ -48,6 +49,7 @@ type Sampler struct {
 	limiter  *rate.Limiter
 	logger   *slog.Logger
 	sem      chan struct{}
+	metrics  *samplerMetrics
 
 	mu       sync.Mutex
 	busy     map[string]struct{}
@@ -64,6 +66,10 @@ func NewSampler(store *Store, provider RankingProvider, cfg SamplerConfig, logge
 	if cfg.MaxRPS > 0 {
 		limiter = rate.NewLimiter(rate.Limit(cfg.MaxRPS), 1)
 	}
+	var metrics *samplerMetrics
+	if cfg.EnableMetrics {
+		metrics = new(samplerMetrics)
+	}
 	return &Sampler{
 		store:    store,
 		provider: provider,
@@ -72,6 +78,7 @@ func NewSampler(store *Store, provider RankingProvider, cfg SamplerConfig, logge
 		limiter:  limiter,
 		logger:   logger,
 		sem:      make(chan struct{}, cfg.Workers),
+		metrics:  metrics,
 		busy:     make(map[string]struct{}),
 		noChange: make(map[string]int),
 	}
@@ -128,14 +135,14 @@ func (s *Sampler) tick(ctx context.Context) {
 	now := s.now().Unix()
 	events, err := s.store.ActiveEvents(ctx, now)
 	if err != nil {
-		s.logger.Error("ranking: list active events", "error", err)
+		s.logger.Error("ranking: list active events")
 		return
 	}
 	for _, event := range events {
 		key := eventKey(event.Region, event.EventID)
 		state, ok, err := s.store.State(ctx, event.Region, event.EventID)
 		if err != nil {
-			s.logger.Error("ranking: load sampler state", "region", event.Region, "event_id", event.EventID, "error", err)
+			s.logger.Error("ranking: load sampler state")
 			continue
 		}
 		if ok && state.NextDueAt > now {
@@ -154,9 +161,10 @@ func (s *Sampler) tick(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			}
-			if err := s.SampleEvent(ctx, event); err != nil {
-				s.logger.Warn("ranking: sample failed", "region", event.Region,
-					"event_id", event.EventID, "error", err)
+			if err := s.SampleEvent(ctx, event); err != nil && ctx.Err() == nil {
+				// Do not attach provider errors: their messages and codes can
+				// contain upstream response data or request URLs.
+				s.logger.Warn("ranking: sample failed", "code", upstreamCode(err))
 			}
 		}(event, key)
 	}
@@ -173,22 +181,23 @@ func (s *Sampler) SampleEvent(ctx context.Context, event Event) error {
 	raw, err := s.fetch(ctx, event, tiers)
 	elapsed := time.Since(started)
 	if err != nil {
-		s.recordPollLog(ctx, event, now, elapsed, len(tiers), 0, "error", upstreamCode(err))
-		s.recordFailure(ctx, event, err, now)
+		code := upstreamCode(err)
+		s.recordPollLog(ctx, event, now, elapsed, len(tiers), 0, "error", code)
+		s.recordFailure(ctx, event, code, now)
 		return err
 	}
 	scores, anomalies, parseErr := parseRanking(raw)
 	if parseErr != nil {
 		s.recordPollLog(ctx, event, now, elapsed, len(tiers), 0, "error", "parse")
-		s.recordFailure(ctx, event, parseErr, now)
+		s.recordFailure(ctx, event, "parse", now)
 		return parseErr
 	}
 	s.recordPollLog(ctx, event, now, elapsed, len(tiers), len(scores), "ok", "")
 
 	changed, writeErr := s.recordSamples(ctx, event, scores, anomalies, now)
 	if writeErr != nil {
-		s.logger.Error("ranking: write samples", "region", event.Region, "event_id", event.EventID, "error", writeErr)
-		s.recordFailure(ctx, event, writeErr, now)
+		s.logger.Error("ranking: write samples")
+		s.recordFailure(ctx, event, "write_samples", now)
 		return writeErr
 	}
 	s.recordSuccess(ctx, event, now, changed)
@@ -205,7 +214,13 @@ func (s *Sampler) fetch(ctx context.Context, event Event, tiers []int) (json.Raw
 				return nil, err
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		raw, err := s.provider.EventRanking(ctx, event.Region, event.EventID, tiers)
+		if counters := s.metrics.forRegion(event.Region); counters != nil {
+			counters.upstream.record(err == nil)
+		}
 		if err == nil {
 			return raw, nil
 		}
@@ -274,8 +289,16 @@ func (s *Sampler) recordSamples(ctx context.Context, event Event, scores map[int
 		}
 	}
 	if len(rows) > 0 {
-		if _, err := s.store.InsertSamples(ctx, rows); err != nil {
+		written, err := s.store.InsertSamples(ctx, rows)
+		if err != nil {
 			return changed, err
+		}
+		if counters := s.metrics.forRegion(event.Region); counters != nil {
+			if changed > 0 {
+				counters.changes.Add(uint64(written))
+			} else {
+				counters.heartbeats.Add(uint64(written))
+			}
 		}
 	}
 	return changed, nil
@@ -298,15 +321,15 @@ func (s *Sampler) recordSuccess(ctx context.Context, event Event, now int64, cha
 		ConsecutiveFailures: 0, NextDueAt: now + int64(seconds),
 		IntervalSecond: seconds,
 	}
-	if err := s.store.SaveState(ctx, state); err != nil {
-		s.logger.Error("ranking: save sampler state", "region", event.Region, "event_id", event.EventID, "error", err)
+	if err := s.store.SaveState(ctx, state); err != nil && ctx.Err() == nil {
+		s.logger.Error("ranking: save sampler state")
 	}
 }
 
-func (s *Sampler) recordFailure(ctx context.Context, event Event, cause error, now int64) {
+func (s *Sampler) recordFailure(ctx context.Context, event Event, code string, now int64) {
 	state, ok, err := s.store.State(ctx, event.Region, event.EventID)
-	if err != nil {
-		s.logger.Error("ranking: load sampler state", "region", event.Region, "event_id", event.EventID, "error", err)
+	if err != nil && ctx.Err() == nil {
+		s.logger.Error("ranking: load sampler state")
 	}
 	if !ok {
 		state = State{Region: event.Region, EventID: event.EventID,
@@ -314,7 +337,7 @@ func (s *Sampler) recordFailure(ctx context.Context, event Event, cause error, n
 	}
 	state.LastAttemptAt = now
 	state.ConsecutiveFailures++
-	state.LastError = truncate(cause.Error(), 240)
+	state.LastError = code
 	backoff := s.cfg.RetryBase
 	for i := 1; i < state.ConsecutiveFailures && backoff < 300*time.Second; i++ {
 		backoff *= 2
@@ -323,13 +346,17 @@ func (s *Sampler) recordFailure(ctx context.Context, event Event, cause error, n
 		backoff = 300 * time.Second
 	}
 	state.NextDueAt = now + int64(backoff/time.Second)
-	if err := s.store.SaveState(ctx, state); err != nil {
-		s.logger.Error("ranking: save sampler state", "region", event.Region, "event_id", event.EventID, "error", err)
+	if err := s.store.SaveState(ctx, state); err != nil && ctx.Err() == nil {
+		s.logger.Error("ranking: save sampler state")
 	}
 }
 
 func (s *Sampler) recordPollLog(ctx context.Context, event Event, now int64, elapsed time.Duration,
 	requested, returned int, result, code string) {
+	counters := s.metrics.forRegion(event.Region)
+	if counters != nil {
+		counters.polls.record(result == "ok")
+	}
 	state, ok, _ := s.store.State(ctx, event.Region, event.EventID)
 	interval := int(s.cfg.DefaultInterval / time.Second)
 	if ok && state.IntervalSecond > 0 {
@@ -345,14 +372,26 @@ func (s *Sampler) recordPollLog(ctx context.Context, event Event, now int64, ela
 		Result: result, ErrorCode: code,
 	}
 	if err := s.store.InsertPollLog(ctx, log); err != nil {
-		s.logger.Error("ranking: write poll log", "region", event.Region, "event_id", event.EventID, "error", err)
+		if ctx.Err() == nil {
+			s.logger.Error("ranking: write poll log")
+		}
+		return
+	}
+	if counters != nil && result == "ok" {
+		previous, found, err := s.store.previousSuccessfulPoll(ctx, log)
+		if err != nil && ctx.Err() == nil {
+			s.logger.Error("ranking: read previous successful poll")
+		}
+		if found && pollGap(previous, log) {
+			counters.gaps.Add(1)
+		}
 	}
 }
 
 func (s *Sampler) tiersFor(ctx context.Context, region string) []int {
 	tiers, err := s.store.Tiers(ctx, region)
-	if err != nil {
-		s.logger.Error("ranking: load tiers", "region", region, "error", err)
+	if err != nil && ctx.Err() == nil {
+		s.logger.Error("ranking: load tiers")
 	}
 	if len(tiers) == 0 {
 		tiers = s.cfg.Tiers
@@ -422,9 +461,23 @@ func NextInterval(endAt, now int64, noChange int, cfg SamplerConfig) time.Durati
 }
 
 func upstreamCode(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	}
 	var upstreamErr *upstream.Error
-	if errors.As(err, &upstreamErr) && upstreamErr.Code != "" {
-		return upstreamErr.Code
+	if errors.As(err, &upstreamErr) {
+		// HTTP error codes can come from the response body. Persist or log
+		// only the fixed vocabulary; never the raw error text.
+		switch upstreamErr.Code {
+		case "canceled", "timeout", "network", "invalid_request", "not_configured",
+			"unauthorized", "forbidden", "not_found", "too_large", "rate_limited", "maintenance", "unavailable":
+			return upstreamErr.Code
+		default:
+			return "upstream_error"
+		}
 	}
 	return "unknown"
 }
@@ -452,15 +505,4 @@ func sleepContext(ctx context.Context, delay time.Duration) bool {
 	case <-timer.C:
 		return true
 	}
-}
-
-func truncate(value string, limit int) string {
-	if len(value) <= limit {
-		return value
-	}
-	runes := []rune(value)
-	if len(runes) <= limit {
-		return value
-	}
-	return string(runes[:limit])
 }

@@ -1,0 +1,28 @@
+name: Prometheus rules
+
+on:
+  push:
+    branches: [main, master]
+    paths: ['deploy/prometheus/**', '.github/workflows/alerts.yml']
+  pull_request:
+    paths: ['deploy/prometheus/**', '.github/workflows/alerts.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  alert-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check and evaluate alert rules
+        run: |
+          docker pull prom/prometheus:v3.5.0
+          docker run --rm --network=none --read-only -v "$PWD/deploy/prometheus:/rules:ro" \
+            -w /rules --entrypoint /bin/promtool prom/prometheus:v3.5.0 \
+            check config --syntax-only prometheus.yml.example
+          docker run --rm --network=none --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 \
+            -v "$PWD/deploy/prometheus:/rules:ro" -w /rules --entrypoint /bin/promtool prom/prometheus:v3.5.0 \
+            test rules alerts.test.yml

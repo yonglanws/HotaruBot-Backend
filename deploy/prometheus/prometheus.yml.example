@@ -1,0 +1,22 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: ournotes-cloud
+    authorization:
+      # Mount a read-only file with CLOUD_ADMIN_KEY; never put its contents here.
+      credentials_file: /run/secrets/cloud_admin_key
+    static_configs:
+      - targets: ['cloud:8081']
+  - job_name: moenotes-ranking
+    # Enable RANKING_METRICS_ADDR on a private listener; never expose it publicly.
+    static_configs:
+      - targets: ['moenotes-ranking:9093']
+  - job_name: astrbot-bdon
+    # Use a scraper on the AstrBot host. Remove this job if the exporter is disabled.
+    static_configs:
+      - targets: ['127.0.0.1:9469']

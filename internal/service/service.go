@@ -59,6 +59,9 @@ type Service struct {
 	worker      *http.Client
 	deckQueue   chan deckTask
 	deckActive  atomic.Int64
+	deckFailed  atomic.Uint64
+	deckRuns    atomic.Uint64
+	deckRunTime atomic.Uint64
 	deckCtx     context.Context
 	deckCancel  context.CancelFunc
 	deckWG      sync.WaitGroup
@@ -107,19 +110,23 @@ func (s *Service) Close() {
 }
 
 type Status struct {
-	UpstreamMode           string          `json:"upstreamMode"`
-	GatewayConfigured      bool            `json:"gatewayConfigured"`
-	OpenPlatformConfigured bool            `json:"openPlatformConfigured"`
-	HaneokaConfigured      bool            `json:"haneokaConfigured"`
-	RankingConfigured      bool            `json:"rankingConfigured"`
-	CacheEntries           int             `json:"cacheEntries"`
-	Bindings               int             `json:"bindings"`
-	SaveImports            int             `json:"saveImports"`
-	DeckQueueDepth         int             `json:"deckQueueDepth"`
-	DeckQueueCap           int             `json:"deckQueueCap"`
-	DeckActive             int64           `json:"deckActive"`
-	Cache                  cache.Stats     `json:"cache"`
-	Upstream               *upstream.Stats `json:"upstream,omitempty"`
+	UpstreamMode           string               `json:"upstreamMode"`
+	GatewayConfigured      bool                 `json:"gatewayConfigured"`
+	OpenPlatformConfigured bool                 `json:"openPlatformConfigured"`
+	HaneokaConfigured      bool                 `json:"haneokaConfigured"`
+	RankingConfigured      bool                 `json:"rankingConfigured"`
+	CacheEntries           int                  `json:"cacheEntries"`
+	Bindings               int                  `json:"bindings"`
+	SaveImports            int                  `json:"saveImports"`
+	DeckQueueDepth         int                  `json:"deckQueueDepth"`
+	DeckQueueCap           int                  `json:"deckQueueCap"`
+	DeckActive             int64                `json:"deckActive"`
+	DeckFailed             uint64               `json:"deckFailed"`
+	DeckRuns               uint64               `json:"deckRuns"`
+	DeckRunSeconds         float64              `json:"deckRunSeconds"`
+	Cache                  cache.Stats          `json:"cache"`
+	Upstream               *upstream.Stats      `json:"upstream,omitempty"`
+	Ranking                *rankingclient.Stats `json:"ranking,omitempty"`
 }
 
 // Ready verifies that the backing database is reachable.
@@ -154,7 +161,8 @@ func (s *Service) PurgePrefix(ctx context.Context, prefix string) (int64, error)
 	return s.cache.PurgePrefix(ctx, prefix)
 }
 
-func (s *Service) Status(ctx context.Context) (Status, error) {
+// RuntimeStatus reports in-process counters without depending on SQLite.
+func (s *Service) RuntimeStatus() Status {
 	status := Status{
 		UpstreamMode:      s.cfg.UpstreamMode,
 		HaneokaConfigured: s.cfg.HaneokaWorkerURL != "",
@@ -162,7 +170,14 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		DeckQueueDepth:    len(s.deckQueue),
 		DeckQueueCap:      cap(s.deckQueue),
 		DeckActive:        s.deckActive.Load(),
+		DeckFailed:        s.deckFailed.Load(),
+		DeckRuns:          s.deckRuns.Load(),
+		DeckRunSeconds:    float64(s.deckRunTime.Load()) / float64(time.Second),
 		Cache:             s.cache.Stats(),
+	}
+	if s.ranking != nil {
+		stats := s.ranking.Stats()
+		status.Ranking = &stats
 	}
 	if router, ok := s.upstream.(*upstream.Router); ok {
 		status.GatewayConfigured = router.GatewayConfigured()
@@ -170,6 +185,11 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		stats := router.Stats()
 		status.Upstream = &stats
 	}
+	return status
+}
+
+func (s *Service) Status(ctx context.Context) (Status, error) {
+	status := s.RuntimeStatus()
 	var err error
 	if status.CacheEntries, err = s.cache.Count(ctx); err != nil {
 		return status, err
