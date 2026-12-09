@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import { Worker } from "node:worker_threads";
 
 export class PoolError extends Error {
@@ -14,6 +15,7 @@ export class Pool {
     this.maxQueue = maxQueue;
     this.queue = [];
     this.slots = [];
+    this.closing = null;
     this.readyPromise = new Promise((resolve, reject) => {
       this.resolveReady = resolve;
       this.rejectReady = reject;
@@ -44,6 +46,7 @@ export class Pool {
   }
 
   spawn(slot) {
+    if (this.closing) return;
     const generation = ++slot.generation;
     slot.ready = false;
     slot.fatal = null;
@@ -85,8 +88,7 @@ export class Pool {
         else this.rejectReady(new PoolError("unavailable", slot.fatal));
       }
       if (!this.slots.some((entry) => entry.ready)) {
-        const error = new PoolError("unavailable", slot.fatal);
-        for (const job of this.queue.splice(0)) job.reject(error);
+        this.rejectQueued(new PoolError("unavailable", slot.fatal));
       }
       return;
     }
@@ -109,7 +111,8 @@ export class Pool {
     slot.ready = false;
     slot.failures += 1;
     if (slot.failures <= 3) {
-      setTimeout(() => {
+      slot.timer = setTimeout(() => {
+        slot.timer = null;
         if (!slot.busy) this.spawn(slot);
       }, 1000);
     }
@@ -125,7 +128,9 @@ export class Pool {
     slot.job = null;
   }
 
-  async submit(payload, timeLimitMs) {
+  async submit(payload, timeLimitMs, signal) {
+    signal?.throwIfAborted();
+    if (this.closing) throw new PoolError("unavailable", "worker pool is closed");
     if (this.queue.length >= this.maxQueue) {
       throw new PoolError("busy", "worker queue is full");
     }
@@ -133,9 +138,25 @@ export class Pool {
       throw new PoolError("unavailable", "no Haneoka worker thread is available");
     }
     return new Promise((resolve, reject) => {
-      this.queue.push({ payload, resolve, reject, timeLimitMs });
+      const job = { payload, resolve, reject, timeLimitMs };
+      if (signal) {
+        job.abortSubscription = addAbortListener(signal, () => {
+          const index = this.queue.indexOf(job);
+          if (index === -1) return;
+          this.queue.splice(index, 1);
+          reject(signal.reason);
+        });
+      }
+      this.queue.push(job);
       this.pump();
     });
+  }
+
+  rejectQueued(error) {
+    for (const job of this.queue.splice(0)) {
+      job.abortSubscription?.[Symbol.dispose]();
+      job.reject(error);
+    }
   }
 
   pump() {
@@ -143,6 +164,9 @@ export class Pool {
       if (this.queue.length === 0) return;
       if (!slot.ready || slot.busy || slot.dead) continue;
       const job = this.queue.shift();
+      // Once assigned, the job is governed by the normal result/deadline path.
+      job.abortSubscription?.[Symbol.dispose]();
+      job.abortSubscription = null;
       slot.busy = true;
       slot.job = job;
       const timeout = Math.max(5_000, job.timeLimitMs + this.jobGraceMs);
@@ -207,6 +231,19 @@ export class Pool {
   }
 
   async close() {
-    await Promise.all(this.slots.map((slot) => slot.worker?.terminate()));
+    if (!this.closing) {
+      this.rejectQueued(new PoolError("unavailable", "worker pool is closed"));
+      this.closing = Promise.all(
+        this.slots.map((slot) => {
+          const job = slot.job;
+          slot.dead = true;
+          slot.ready = false;
+          this.finishJob(slot);
+          job?.reject(new PoolError("worker_failed", "worker pool is closed"));
+          return slot.worker?.terminate();
+        })
+      );
+    }
+    await this.closing;
   }
 }
