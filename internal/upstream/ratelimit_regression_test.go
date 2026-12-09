@@ -33,8 +33,8 @@ func TestOpenPlatformLimiterRejectsDeadlineBeforeRequest(t *testing.T) {
 		t.Fatalf("request using the initial token: %v", err)
 	}
 	var upstreamErr *Error
-	if err := profile(); !errors.As(err, &upstreamErr) || upstreamErr.Status != 0 || upstreamErr.Code != "timeout" || upstreamErr.Upstream != platform.Name() {
-		t.Fatalf("request without time for another token: got %v, want a local timeout", err)
+	if err := profile(); !errors.Is(err, context.DeadlineExceeded) || IsRetryable(err) || !errors.As(err, &upstreamErr) || upstreamErr.Status != 0 || upstreamErr.Code != "timeout" || upstreamErr.Upstream != platform.Name() {
+		t.Fatalf("request without time for another token: got %v, want a non-retryable local timeout", err)
 	}
 	if got := requests.Load(); got != 1 {
 		t.Fatalf("upstream saw %d requests, want 1 before the rejected wait", got)

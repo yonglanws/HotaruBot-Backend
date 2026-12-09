@@ -2,9 +2,12 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -120,45 +123,42 @@ func TestCacheMemoryHitAndPurgePrefix(t *testing.T) {
 }
 
 func TestCacheStoreHitKeepsRemainingTTL(t *testing.T) {
-	ctx := context.Background()
-	backend := newFakeBackend()
-	expires := time.Now().Add(5 * time.Second)
-	backend.entries["profile:tw:1"] = fakeItem{
-		payload:     []byte(`{"ok":true}`),
-		contentType: "application/json",
-		expiresAt:   expires,
-	}
-	c := New(backend)
+	synctest.Test(t, func(t *testing.T) {
+		backend := newFakeBackend()
+		const key = "card:tw:1:1"
+		expires := time.Now().Add(5 * time.Second)
+		backend.entries[key] = fakeItem{payload: []byte("l2 object"), contentType: "image/webp", expiresAt: expires}
+		c := New(backend)
+		loads := 0
+		loader := func(context.Context) ([]byte, error) {
+			loads++
+			return []byte("fresh object"), nil
+		}
 
-	loads := 0
-	if _, err := c.FetchJSON(ctx, "profile:tw:1", time.Hour, func(context.Context) ([]byte, error) {
-		loads++
-		return []byte(`{"ok":true}`), nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if loads != 0 {
-		t.Fatalf("loader ran %d times on an L2 hit", loads)
-	}
-	c.mu.Lock()
-	elem := c.items["profile:tw:1"]
-	c.mu.Unlock()
-	if elem == nil {
-		t.Fatal("expected the L2 hit to populate L1")
-	}
-	entry := elem.Value.(*memEntry)
-	if entry.expiresAt.After(time.Now().Add(10 * time.Second)) {
-		t.Fatalf("L1 TTL was extended to %v instead of preserving %v", entry.expiresAt, expires)
-	}
+		if payload, contentType, err := c.FetchBytes(t.Context(), key, time.Hour, "image/png", loader); err != nil || string(payload) != "l2 object" || contentType != "image/webp" {
+			t.Fatalf("L2 fetch = %q, %q, %v", payload, contentType, err)
+		}
+		if loads != 0 {
+			t.Fatalf("loader ran %d times on an L2 hit", loads)
+		}
+		if elem := c.items[key]; elem == nil || !elem.Value.(*memEntry).expiresAt.Equal(expires) {
+			t.Fatal("L1 did not keep the L2 expiration")
+		}
+		time.Sleep(time.Until(expires))
+		if payload, contentType, err := c.FetchBytes(t.Context(), key, time.Hour, "image/png", loader); err != nil || string(payload) != "fresh object" || contentType != "image/png" || loads != 1 {
+			t.Errorf("fetch at expiration = %q, %q, %v; loads=%d", payload, contentType, err, loads)
+		}
+	})
 }
 
 func TestCacheMemoryByteBudget(t *testing.T) {
 	c := New(newFakeBackend())
 	c.maxBytes = 10
 
-	c.memSet("a", []byte("12345"), "text/plain", time.Minute)
-	c.memSet("b", []byte("67890"), "text/plain", time.Minute)
-	c.memSet("c", []byte("abcde"), "text/plain", time.Minute)
+	expires := time.Now().Add(time.Minute)
+	c.memSet("a", []byte("12345"), "text/plain", expires)
+	c.memSet("b", []byte("67890"), "text/plain", expires)
+	c.memSet("c", []byte("abcde"), "text/plain", expires)
 
 	if _, ok := c.items["a"]; ok {
 		t.Fatal("oldest entry should be evicted when the byte budget is exceeded")
@@ -173,8 +173,265 @@ func TestCacheMemoryByteBudget(t *testing.T) {
 		t.Fatalf("memory bytes = %d, want 10", got)
 	}
 
-	c.memSet("big", make([]byte, 11), "text/plain", time.Minute)
+	c.memSet("big", make([]byte, 11), "text/plain", expires)
 	if _, ok := c.items["big"]; ok {
 		t.Fatal("an item larger than the total budget must not be cached")
+	}
+}
+
+func TestCacheConcurrentWaitersCancelIndependently(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New(newFakeBackend())
+		lead, cancelLead := context.WithTimeout(t.Context(), time.Second)
+		defer cancelLead()
+		follower, cancelFollower := context.WithCancel(t.Context())
+		defer cancelFollower()
+		release := make(chan struct{})
+		finishLoad := sync.OnceFunc(func() { close(release) })
+		defer finishLoad()
+		var loads atomic.Int32
+		loader := func(ctx context.Context) ([]byte, error) {
+			loads.Add(1)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				return []byte(`{"shared":true}`), nil
+			}
+		}
+
+		const key = "ranking:line:tw:1"
+		leadResult := startFetch(c, lead, key, loader)
+		synctest.Wait()
+		followerResult := startFetch(c, follower, key, loader)
+		liveResult := startFetch(c, t.Context(), key, loader)
+		synctest.Wait()
+		cancelFollower()
+		synctest.Wait()
+		assertCanceledFetch(t, followerResult, context.Canceled)
+
+		time.Sleep(time.Second) // only the lead waiter's own deadline expires
+		synctest.Wait()
+		assertCanceledFetch(t, leadResult, context.DeadlineExceeded)
+		if len(liveResult) != 0 {
+			t.Error("the live waiter completed before the shared load was released")
+		}
+		finishLoad()
+		if got := <-liveResult; got.err != nil || got.payload != `{"shared":true}` {
+			t.Errorf("live waiter got %+v, want the shared result", got)
+		}
+		if got := loads.Load(); got != 1 {
+			t.Errorf("ran %d loads for the one active key, want 1", got)
+		}
+	})
+}
+
+func TestCacheLastWaiterCancelsAndDiscardsAbandonedResult(t *testing.T) {
+	for _, timing := range []string{"during replacement load", "after replacement cached"} {
+		t.Run(timing, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				backend := newFakeBackend()
+				c := New(backend)
+				caller, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				const key = "profile:tw:1"
+				oldContext := make(chan context.Context, 1)
+				releaseOld := make(chan struct{})
+				finishOld := sync.OnceFunc(func() { close(releaseOld) })
+				defer finishOld()
+				old := startFetch(c, caller, key, func(ctx context.Context) ([]byte, error) {
+					oldContext <- ctx
+					<-releaseOld // late success even after cancellation
+					return []byte(`{"value":"old"}`), nil
+				})
+				loadCtx := <-oldContext
+				cancel()
+				synctest.Wait()
+				assertCanceledFetch(t, old, context.Canceled)
+				if !errors.Is(loadCtx.Err(), context.Canceled) {
+					t.Errorf("abandoned loader context error = %v, want canceled", loadCtx.Err())
+				}
+
+				releaseFresh := make(chan struct{})
+				finishFresh := sync.OnceFunc(func() { close(releaseFresh) })
+				defer finishFresh()
+				fresh := startFetch(c, t.Context(), key, func(context.Context) ([]byte, error) {
+					<-releaseFresh
+					return []byte(`{"value":"fresh"}`), nil
+				})
+				synctest.Wait()
+				if timing == "during replacement load" {
+					finishOld()
+					synctest.Wait()
+				}
+				var extraLoads atomic.Int32
+				late := startFetch(c, t.Context(), key, func(context.Context) ([]byte, error) {
+					extraLoads.Add(1)
+					return nil, errors.New("replacement should supply the result")
+				})
+				synctest.Wait()
+				finishFresh()
+				synctest.Wait()
+				if len(fresh) == 0 || len(late) == 0 {
+					t.Fatal("replacement callers still blocked on an abandoned load")
+				}
+				for _, result := range []<-chan fetchOutcome{fresh, late} {
+					if got := <-result; got.err != nil || got.payload != `{"value":"fresh"}` {
+						t.Errorf("replacement caller got %+v, want fresh result", got)
+					}
+				}
+				finishOld()
+				synctest.Wait()
+				if extraLoads.Load() != 0 || backend.sets != 1 || string(backend.entries[key].payload) != `{"value":"fresh"}` {
+					t.Errorf("abandoned load disturbed replacement: extra loads=%d, L2 writes=%d, cached=%q", extraLoads.Load(), backend.sets, backend.entries[key].payload)
+				}
+				if got, _, ok := c.memGet(key); !ok || string(got) != `{"value":"fresh"}` {
+					t.Errorf("L1 = %q, want fresh result", got)
+				}
+			})
+		})
+	}
+}
+
+func TestCacheAcceptedFillSurvivesLastWaiterCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backend := &blockedCacheWrite{fakeBackend: newFakeBackend(), started: make(chan context.Context, 1), release: make(chan struct{})}
+		c := New(backend)
+		caller, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		finishWrite := sync.OnceFunc(func() { close(backend.release) })
+		defer finishWrite()
+		const key = "profile:tw:1"
+		first := startFetch(c, caller, key, func(context.Context) ([]byte, error) {
+			return []byte(`{"accepted":true}`), nil
+		})
+		writeCtx := <-backend.started
+		cancel()
+		synctest.Wait()
+		assertCanceledFetch(t, first, context.Canceled)
+		if err := writeCtx.Err(); err != nil {
+			t.Errorf("accepted cache write was canceled: %v", err)
+		}
+		next := startFetch(c, t.Context(), key, func(context.Context) ([]byte, error) {
+			return nil, errors.New("started a new load during accepted cache fill")
+		})
+		synctest.Wait()
+		finishWrite()
+		if got := <-next; got.err != nil || got.payload != `{"accepted":true}` {
+			t.Errorf("next waiter got %+v, want accepted result", got)
+		}
+		if backend.sets != 1 || string(backend.entries[key].payload) != `{"accepted":true}` {
+			t.Errorf("accepted cache fill did not complete: L2 writes=%d, cached=%q", backend.sets, backend.entries[key].payload)
+		}
+	})
+}
+
+func TestCacheSharedLoadHasBoundedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New(newFakeBackend())
+		released := make(chan struct{})
+		defer close(released)
+		deadline := make(chan time.Time, 1)
+		const key = "deck-catalog:intl"
+		start := time.Now()
+		old := startFetch(c, t.Context(), key, func(ctx context.Context) ([]byte, error) {
+			when, _ := ctx.Deadline()
+			deadline <- when
+			<-released // a non-cooperative loader must not indefinitely hold waiters
+			return []byte(`{"late":true}`), nil
+		})
+		when := <-deadline
+		if budget := when.Sub(start); budget <= 3*time.Minute || budget > 5*time.Minute {
+			t.Errorf("load budget = %v, want a cap with headroom for the worker's 3m client timeout", budget)
+		}
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		assertCanceledFetch(t, old, context.DeadlineExceeded)
+		fresh := startFetch(c, t.Context(), key, func(context.Context) ([]byte, error) {
+			return []byte(`{"fresh":true}`), nil
+		})
+		synctest.Wait()
+		select {
+		case got := <-fresh:
+			if got.err != nil || got.payload != `{"fresh":true}` {
+				t.Errorf("replacement after cap got %+v, want a fresh load", got)
+			}
+		default:
+			t.Error("expired load still owns the key")
+		}
+	})
+}
+
+func TestCacheCanceledCallDoesNotStartMiss(t *testing.T) {
+	backend := newFakeBackend()
+	c := New(backend)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := c.FetchJSON(ctx, "key", time.Minute, func(context.Context) ([]byte, error) {
+		return nil, errors.New("unexpected loader invocation")
+	})
+	if !errors.Is(err, context.Canceled) || backend.gets != 0 {
+		t.Fatalf("pre-canceled fetch = %v; L2 reads = %d, want canceled without L2 work", err, backend.gets)
+	}
+}
+
+func TestCacheLoaderPanicRemainsRecoverableByCaller(t *testing.T) {
+	c := New(newFakeBackend())
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("caller did not see loader panic")
+			}
+		}()
+		_, _ = c.FetchJSON(t.Context(), "key", time.Minute, func(context.Context) ([]byte, error) {
+			panic("synthetic loader panic")
+		})
+	}()
+	if _, err := c.FetchJSON(t.Context(), "key", time.Minute, func(context.Context) ([]byte, error) {
+		return []byte(`{}`), nil
+	}); err != nil {
+		t.Fatalf("fetch after loader panic: %v", err)
+	}
+}
+
+type fetchOutcome struct {
+	payload string
+	err     error
+}
+
+func startFetch(c *Cache, ctx context.Context, key string, loader func(context.Context) ([]byte, error)) <-chan fetchOutcome {
+	result := make(chan fetchOutcome, 1)
+	go func() {
+		payload, err := c.FetchJSON(ctx, key, time.Minute, loader)
+		result <- fetchOutcome{string(payload), err}
+	}()
+	return result
+}
+
+func assertCanceledFetch(t *testing.T, result <-chan fetchOutcome, want error) {
+	t.Helper()
+	select {
+	case got := <-result:
+		if !errors.Is(got.err, want) || got.payload != "" {
+			t.Errorf("fetch returned %+v, want %v and no data", got, want)
+		}
+	default:
+		t.Errorf("fetch is still waiting after %v", want)
+	}
+}
+
+type blockedCacheWrite struct {
+	*fakeBackend
+	started chan context.Context
+	release chan struct{}
+}
+
+func (b *blockedCacheWrite) CacheSet(ctx context.Context, key string, payload []byte, contentType string, ttl time.Duration) error {
+	b.started <- ctx
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.release:
+		return b.fakeBackend.CacheSet(ctx, key, payload, contentType, ttl)
 	}
 }
