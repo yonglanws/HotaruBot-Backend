@@ -1,0 +1,50 @@
+name: Plugin contract
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plugin-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Set this repository variable to a reviewed plugin commit accessible
+      # from the fixed repository below. No dispatch input can select code.
+      - name: Validate the reviewed plugin revision
+        env:
+          PLUGIN_SHA: ${{ vars.BDON_CONTRACT_PLUGIN_SHA }}
+        run: |
+          if [[ ! "$PLUGIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            printf '%s\n' 'Set BDON_CONTRACT_PLUGIN_SHA to a reviewed full 40-character lowercase commit SHA.' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          path: cloud
+          persist-credentials: false
+      # The default read-only token can check out a public plugin repository;
+      # it cannot grant access to another private repository. For private or
+      # unpublished plugin revisions use scripts/check-plugin-contract.sh locally.
+      - uses: actions/checkout@v4
+        with:
+          repository: yonglanws/astrbot_plugin_bdon
+          ref: ${{ vars.BDON_CONTRACT_PLUGIN_SHA }}
+          path: astrbot_plugin_bdon
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cloud/go.mod
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install plugin test dependencies
+        run: python -I -m pip install -r "$GITHUB_WORKSPACE/astrbot_plugin_bdon/requirements.txt" pytest tzdata
+      - name: Run loopback contract and plugin pytest
+        working-directory: cloud
+        env:
+          BDON_CONTRACT_PLUGIN_DIR: ${{ github.workspace }}/astrbot_plugin_bdon
+        run: bash scripts/check-plugin-contract.sh
