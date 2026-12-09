@@ -36,7 +36,10 @@
 ```
 
 缓存分两级：进程内 LRU（512 条、单条 2 MiB、总计 64 MiB）做热数据，SQLite `cache` 表
-做重启后仍可用的 L2；`/v1/status` 的 `cache.memoryHits/storeHits/misses/memoryBytes` 可看命中率与内存占用。
+做重启后仍可用的 L2；L2 回填保留原到期时间。共享回源不继承首个请求的取消或截止时间，
+等待者可单独退出；最后一个等待者离开会取消未开始发布的回源。整次填充最长 4 分钟，
+上游客户端仍使用各自较短的请求时限。客户端取消或本地限速等待失败不触发混合回退或计入上游故障。
+`/v1/status` 的 `cache.memoryHits/storeHits/misses/memoryBytes` 可看命中率与内存占用。
 
 ### 查榜
 
@@ -61,9 +64,10 @@ ranking 采样器 → moenotes-api gateway（只走 gateway，默认 0.25 rps）
   `moenotes-ranking` 只提供历史/当前线，不替换它。
 - cloud 代理负责 Bearer、缓存（line 10s / history 60s / events 300s）、错误映射
   （超时显式 504 `ranking_timeout`）与轻量熔断（连续 3 次失败冷却 30 秒）；
-  `RANKING_BASE` 为空时返回 503 `ranking_disabled`。插件在 502/503/504 时回退旧端点。
-- `line` 的缺失档位返回 `missing:true`，绝不拿相邻档位顶替；`history.gaps` 只来自
-  `ranking_poll_log`，档位心跳不算断档。
+  `RANKING_BASE` 为空时返回 503 `ranking_disabled`；榜线下游的参数错误和查无活动分别保留 400、404。
+- 插件遇传输错误或 502/503/504，至多发一次有独立 2 秒预算的快照请求。`line` 的 `missing:true`
+  也可用同一预算补实际返回的档位；没有快照仍显示缺档，不提取时速，也不写历史。快照标注的是
+  查看时间而非采样时间（Cloud 可缓存快照）；历史断档只来自 `ranking_poll_log`。
 - 采样器与 cloud 共用同一个游戏账号时按 0.25 rps 限速；独立账号可单独配置。
   详见 [`ranking-service.md`](ranking-service.md) §2.5。
 
