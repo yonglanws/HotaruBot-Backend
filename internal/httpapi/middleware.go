@@ -47,6 +47,7 @@ func (s *Server) logging(next http.Handler) http.Handler {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(sw, r)
+		s.recordStatus(sw.status)
 		slog.Info("http request",
 			"request_id", requestIDFrom(r),
 			"method", r.Method,

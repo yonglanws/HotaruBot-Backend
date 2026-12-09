@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,44 +26,101 @@ func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevelValue()}))
 	slog.SetDefault(logger)
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, cfg, logger); err != nil {
+		logger.Error("ranking: start or serve", "error", err)
+		os.Exit(1)
+	}
+}
+
+type endpoint struct {
+	name     string
+	server   *http.Server
+	listener net.Listener
+}
+
+func run(ctx context.Context, cfg ranking.Config, logger *slog.Logger) error {
+	// Bind both sockets before starting any goroutines. An explicitly enabled
+	// but unavailable metrics address is a startup error, not a silent disable.
+	apiListener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return errors.New("cannot bind RANKING_LISTEN_ADDR")
+	}
+	defer func() { _ = apiListener.Close() }()
+
+	var metricsListener net.Listener
+	if cfg.MetricsAddr != "" {
+		metricsListener, err = net.Listen("tcp", cfg.MetricsAddr)
+		if err != nil {
+			return errors.New("cannot bind RANKING_METRICS_ADDR")
+		}
+		defer func() { _ = metricsListener.Close() }()
+	}
+
 	store, err := ranking.Open(cfg.DBPath)
 	if err != nil {
-		logger.Error("ranking: open store", "error", err)
-		os.Exit(1)
+		return errors.New("cannot open ranking database; check RANKING_DB_PATH and permissions")
 	}
 	defer func() { _ = store.Close() }()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	go ranking.PruneLoop(ctx, store, cfg.RetentionRaw, cfg.RetentionPollLog, logger)
-
+	var sampler *ranking.Sampler
 	if cfg.GatewayKey != "" {
 		gateway := upstream.NewGateway(cfg.GatewayBase, cfg.GatewayKey,
 			int(cfg.Timeout.Seconds()), cfg.SampleWorkers, 0)
-		sampler := ranking.NewSampler(store, gateway, cfg.SamplerConfig(), logger)
-		go sampler.Run(ctx)
-		logger.Info("ranking: sampler enabled", "gateway", cfg.GatewayBase,
-			"max_rps", cfg.MaxRPS, "workers", cfg.SampleWorkers)
+		sampler = ranking.NewSampler(store, gateway, cfg.SamplerConfig(), logger)
+		logger.Info("ranking: sampler enabled")
 	} else {
 		logger.Warn("ranking: RANKING_GATEWAY_KEY is empty; sampler disabled")
 	}
 
-	server := &http.Server{
-		Addr:              cfg.ListenAddr,
+	endpoints := []endpoint{{"api", &http.Server{
 		Handler:           ranking.NewServer(store, cfg, logger).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+	}, apiListener}}
+	if metricsListener != nil {
+		endpoints = append(endpoints, endpoint{"metrics", &http.Server{
+			Handler:           ranking.NewMetricsHandler(store, sampler),
+			ReadHeaderTimeout: 5 * time.Second,
+			WriteTimeout:      5 * time.Second,
+			IdleTimeout:       30 * time.Second,
+		}, metricsListener})
 	}
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = server.Shutdown(shutdownCtx)
-	}()
 
-	logger.Info("ranking: listening", "addr", cfg.ListenAddr, "db", cfg.DBPath)
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		logger.Error("ranking: serve", "error", err)
-		os.Exit(1)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var workers sync.WaitGroup
+	workers.Go(func() { ranking.PruneLoop(ctx, store, cfg.RetentionRaw, cfg.RetentionPollLog, logger) })
+	if sampler != nil {
+		workers.Go(func() { sampler.Run(ctx) })
 	}
+
+	serveErrors := make(chan error, len(endpoints))
+	for _, ep := range endpoints {
+		logger.Info("ranking: listening", "listener", ep.name)
+		workers.Go(func() {
+			if err := ep.server.Serve(ep.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serveErrors <- errors.New(ep.name + " listener failed")
+			}
+		})
+	}
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case serveErr = <-serveErrors:
+	}
+	cancel()
+
+	shutdownCtx, done := context.WithTimeout(context.Background(), 10*time.Second)
+	defer done()
+	for _, ep := range endpoints {
+		workers.Go(func() {
+			if err := ep.server.Shutdown(shutdownCtx); err != nil {
+				logger.Warn("ranking: forced listener shutdown", "listener", ep.name)
+				_ = ep.server.Close()
+			}
+		})
+	}
+	workers.Wait()
+	return serveErr
 }

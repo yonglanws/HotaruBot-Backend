@@ -21,9 +21,6 @@ const Version = "0.1.0"
 
 const maxRequestBytes = 1 << 20
 
-// stopSamplingAt parks a manually stopped event far in the future.
-const stopSamplingAt = int64(1) << 62
-
 // Server serves the ranking read API and the admin endpoints.
 type Server struct {
 	store   *Store
@@ -699,18 +696,22 @@ func coverageAndGaps(logs []PollLog, from, to int64) (float64, []Gap, bool) {
 	}
 	gaps := make([]Gap, 0)
 	for i := 1; i < len(successes); i++ {
-		interval := successes[i-1].IntervalSecond
-		if successes[i].IntervalSecond > interval {
-			interval = successes[i].IntervalSecond
-		}
-		if interval <= 0 {
-			interval = 60
-		}
-		if successes[i].PolledAt-successes[i-1].PolledAt > int64(3*interval) {
+		if pollGap(successes[i-1], successes[i]) {
 			gaps = append(gaps, Gap{From: successes[i-1].PolledAt, To: successes[i].PolledAt})
 		}
 	}
 	return coverage, gaps, true
+}
+
+// pollGap follows the history API's strict threshold, using the larger of the
+// two recorded poll intervals. Division avoids overflowing large intervals.
+func pollGap(previous, current PollLog) bool {
+	interval := max(previous.IntervalSecond, current.IntervalSecond)
+	if interval <= 0 {
+		interval = 60
+	}
+	elapsed := current.PolledAt - previous.PolledAt
+	return elapsed > 0 && (elapsed-1)/pollGapPeriods >= int64(interval)
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {

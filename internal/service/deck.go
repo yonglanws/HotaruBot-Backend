@@ -112,7 +112,11 @@ func (s *Service) DeckJob(ctx context.Context, id string) (model.DeckJob, error)
 
 // FailStaleDeckJobs closes jobs orphaned by a process restart.
 func (s *Service) FailStaleDeckJobs(ctx context.Context) (int64, error) {
-	return s.store.FailStaleDeckJobs(ctx, "cloud restarted before the deck job finished; resubmit")
+	failed, err := s.store.FailStaleDeckJobs(ctx, "cloud restarted before the deck job finished; resubmit")
+	if err == nil {
+		s.deckFailed.Add(uint64(failed))
+	}
+	return failed, err
 }
 
 // PurgeDeckJobs removes old results while keeping the newest jobs per binding.
@@ -129,6 +133,8 @@ func (s *Service) updateDeckJob(jobID, status string, result json.RawMessage, jo
 	defer cancel()
 	if err := s.store.UpdateDeckJob(ctx, jobID, status, result, jobErr); err != nil {
 		slog.Warn("update deck job failed", "job", jobID, "status", status, "error", err)
+	} else if status == "failed" {
+		s.deckFailed.Add(1)
 	}
 }
 
@@ -151,12 +157,17 @@ func (s *Service) runDeckJob(task deckTask) {
 	songID := task.songID
 	difficulty := task.difficulty
 	goal := task.goal
+	started := time.Now()
 	s.deckActive.Add(1)
-	defer s.deckActive.Add(-1)
+	defer func() {
+		s.deckRunTime.Add(uint64(time.Since(started)))
+		s.deckRuns.Add(1)
+		s.deckActive.Add(-1)
+	}()
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			slog.Error("deck job panicked", "job", jobID, "panic", recovered)
-			_ = s.store.UpdateDeckJob(context.Background(), jobID, "failed", nil, fmt.Sprintf("worker panic: %v", recovered))
+			slog.Error("deck job panicked", "job", jobID, "panic_type", fmt.Sprintf("%T", recovered))
+			s.updateDeckJob(jobID, "failed", nil, "deck worker panicked")
 		}
 	}()
 	ctx, cancel := context.WithTimeout(s.deckCtx, 10*time.Minute)

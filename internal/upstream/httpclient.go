@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -26,6 +27,9 @@ type HTTPClient struct {
 	sem     chan struct{}
 	limiter *rate.Limiter
 	maxBody int64
+
+	responses   atomic.Uint64
+	rateLimited atomic.Uint64
 }
 
 func NewHTTPClient(name, base, key string, timeout time.Duration, concurrency int, requestsPerSecond float64) *HTTPClient {
@@ -84,6 +88,12 @@ func (c *HTTPClient) get(ctx context.Context, path string, query url.Values, acc
 		return nil, classifyTransport(c.name, err)
 	}
 	defer resp.Body.Close()
+	// Count the HTTP response, not local semaphore, limiter or transport
+	// failures. This is the denominator of the upstream 429 alert.
+	c.responses.Add(1)
+	if resp.StatusCode == http.StatusTooManyRequests {
+		c.rateLimited.Add(1)
+	}
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, c.maxBody+1))
 	if readErr != nil {

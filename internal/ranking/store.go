@@ -12,7 +12,14 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 1
+const (
+	schemaVersion       = 1
+	samplingLeadSeconds = 60
+	samplingTailSeconds = 120
+
+	// stopSamplingAt parks a manually stopped event far in the future.
+	stopSamplingAt = int64(1) << 62
+)
 
 // Store is the ranking SQLite store: one serialized writer and a small reader
 // pool, mirroring internal/store so WAL reads do not contend with sampling.
@@ -303,7 +310,7 @@ func (s *Store) ActiveEvents(ctx context.Context, now int64) ([]Event, error) {
 	rows, err := s.readDB.QueryContext(ctx, `SELECT region, event_id, name, event_type,
 	       start_at, end_at, display_end_at, ranking_enabled, source, updated_at, 0
 	FROM ranking_events
-	WHERE ranking_enabled = 1 AND start_at - 60 <= ? AND end_at + 120 >= ?
+	WHERE ranking_enabled = 1 AND start_at <= ? AND end_at >= ?
 	UNION ALL
 	SELECT st.region, st.event_id, '', 0, 0, 0, 0, 1, 'manual', st.last_attempt_at, 0
 	FROM ranking_sampler_state st
@@ -312,7 +319,7 @@ func (s *Store) ActiveEvents(ctx context.Context, now int64) ([]Event, error) {
 	    SELECT 1 FROM ranking_events e
 	    WHERE e.region = st.region AND e.event_id = st.event_id
 	  )
-	ORDER BY region, event_id`, now, now, now)
+	ORDER BY region, event_id`, now+samplingLeadSeconds, now-samplingTailSeconds, now)
 	if err != nil {
 		return nil, err
 	}
@@ -535,6 +542,22 @@ func (s *Store) PollLogs(ctx context.Context, region string, eventID int64, from
 		out = append(out, log)
 	}
 	return out, rows.Err()
+}
+
+// previousSuccessfulPoll returns the successful log preceding the one just
+// written by the sampler. Keep equal-second entries adjacent so a duplicate
+// timestamp does not count the same completed gap twice.
+func (s *Store) previousSuccessfulPoll(ctx context.Context, current PollLog) (PollLog, bool, error) {
+	var previous PollLog
+	err := s.readDB.QueryRowContext(ctx, `SELECT polled_at, interval_seconds
+	FROM ranking_poll_log
+	WHERE region = ? AND event_id = ? AND polled_at <= ? AND result = 'ok'
+	ORDER BY polled_at DESC, id DESC LIMIT 1 OFFSET 1`,
+		current.Region, current.EventID, current.PolledAt).Scan(&previous.PolledAt, &previous.IntervalSecond)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PollLog{}, false, nil
+	}
+	return previous, err == nil, err
 }
 
 // State returns the sampler state for an event.

@@ -1,0 +1,60 @@
+groups:
+  - name: hotarubot
+    rules:
+      - alert: HotaruDeckQueueHigh
+        expr: hotarubot_deck_queue_depth / clamp_min(hotarubot_deck_queue_capacity, 1) > 0.8
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: '组卡队列持续超过 80%'}
+      - alert: HotaruUpstreamRateLimited
+        expr: |
+          rate(hotarubot_upstream_rate_limited_total[5m])
+            / clamp_min(rate(hotarubot_upstream_responses_total[5m]), 1e-9) > 0.05
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: '上游 {{ $labels.upstream }} 的 HTTP 429 比例超过 5%'}
+      - alert: HotaruUpstreamFallbackHigh
+        expr: |
+          (rate(hotarubot_upstream_fallbacks_total{mode="hybrid"}[5m])
+            + rate(hotarubot_upstream_circuit_skips_total{mode="hybrid"}[5m]))
+          / clamp_min(
+            sum without (upstream) (rate(hotarubot_upstream_requests_total{upstream="gateway",mode="hybrid"}[5m]))
+              + rate(hotarubot_upstream_circuit_skips_total{mode="hybrid"}[5m]), 1e-9
+          ) > 0.2
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: '网关回退或熔断绕过比例超过 20%'}
+      - alert: HotaruRenderFailureHigh
+        expr: |
+          sum without (result) (rate(bdon_render_requests_total{result="error"}[5m]))
+            / clamp_min(sum without (result) (rate(bdon_render_requests_total[5m])), 1e-9) > 0.05
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: '插件最终渲染失败率超过 5%'}
+      - alert: HotaruCloudNotReady
+        expr: hotarubot_ready == 0 or up{job="ournotes-cloud"} == 0
+        for: 3m
+        labels: {severity: critical}
+        annotations: {summary: 'Cloud 连续未就绪或抓取失败'}
+      - alert: HotaruRankingSamplerLag
+        expr: ranking_sampler_lag_periods > 2
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: '区服 {{ $labels.region }} 的榜线采样落后两个周期以上'}
+      - alert: HotaruRankingUpstreamErrorHigh
+        expr: |
+          sum without (result) (rate(ranking_upstream_requests_total{result="error"}[10m]))
+            / clamp_min(sum without (result) (rate(ranking_upstream_requests_total[10m])), 1e-9) > 0.2
+        for: 10m
+        labels: {severity: warning}
+        annotations: {summary: '区服 {{ $labels.region }} 的榜线采样上游错误率超过 20%'}
+      - alert: HotaruRankingDBSize
+        expr: ranking_db_size_bytes > 1.5e9
+        for: 1h
+        labels: {severity: warning}
+        annotations: {summary: '榜线 SQLite 数据已超过 1.5 GB'}
+      - alert: HotaruRankingScrapeDown
+        expr: up{job="moenotes-ranking"} == 0
+        for: 3m
+        labels: {severity: critical}
+        annotations: {summary: '榜线指标抓取失败'}
