@@ -112,7 +112,7 @@ func TestLocalCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpsertSaveImport(ctx, binding.ID, "intl", "synthetic", "synthetic", blob, model.InventorySummary{}, time.Now()); err != nil {
+	if err := st.UpsertSaveImport(ctx, binding, blob, model.InventorySummary{AccountID: "synthetic", SHA256: "synthetic", ImportedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	cfg := config.Config{APIKey: newRequestID(), AdminKey: newRequestID(), UpstreamMode: "gateway",

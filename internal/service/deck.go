@@ -49,7 +49,7 @@ func (s *Service) CreateDeckJob(ctx context.Context, bindingID, eventID, songID 
 	if err != nil {
 		return model.DeckJob{}, err
 	}
-	if _, _, err := s.store.GetSaveImport(ctx, bindingID); err != nil {
+	if _, _, err := s.store.GetSaveImport(ctx, binding); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return model.DeckJob{}, &ValidationError{Field: "bindingId", Message: "no imported save; bind the profile and import the save first"}
 		}
@@ -174,7 +174,7 @@ func (s *Service) runDeckJob(task deckTask) {
 	defer cancel()
 	s.updateDeckJob(jobID, "running", nil, "")
 
-	player, err := s.playerObject(ctx, binding.ID)
+	player, err := s.playerObject(ctx, binding)
 	if err != nil {
 		s.updateDeckJob(jobID, "failed", nil, "cannot read inventory: "+err.Error())
 		return

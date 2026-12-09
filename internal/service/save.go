@@ -73,6 +73,10 @@ func (s *Service) ImportSave(ctx context.Context, bindingID int64) (model.Invent
 	if err != nil {
 		return model.InventorySummary{}, err
 	}
+	return s.importSaveSingleflight(ctx, binding)
+}
+
+func (s *Service) importSave(ctx context.Context, binding model.Binding) (model.InventorySummary, error) {
 	saveServer := model.SaveServer(binding.Region)
 	raw, err := s.upstream.Save(ctx, saveServer, binding.ProfileID)
 	if err != nil {
@@ -94,48 +98,37 @@ func (s *Service) ImportSave(ctx context.Context, bindingID int64) (model.Invent
 	if err != nil {
 		return model.InventorySummary{}, err
 	}
-	if err := s.store.UpsertSaveImport(ctx, binding.ID, saveServer, summary.AccountID, summary.SHA256, encrypted, summary, now); err != nil {
+	if err := s.store.UpsertSaveImport(ctx, binding, encrypted, summary); err != nil {
 		return model.InventorySummary{}, err
-	}
-
-	// Refresh the binding's cached display fields from the save.
-	if summary.Name != "" || summary.ProfileID != "" {
-		if summary.Name != "" {
-			binding.DisplayName = summary.Name
-		}
-		if summary.ProfileID != "" {
-			binding.PlayerID = summary.ProfileID
-		}
-		if _, err := s.store.UpsertBinding(ctx, binding); err != nil {
-			return summary, err
-		}
 	}
 	return summary, nil
 }
 
 func (s *Service) Inventory(ctx context.Context, bindingID int64) (model.InventorySummary, error) {
-	if bindingID <= 0 {
-		return model.InventorySummary{}, &ValidationError{Field: "bindingId", Message: "must be positive"}
+	binding, err := s.GetBinding(ctx, bindingID)
+	if err != nil {
+		return model.InventorySummary{}, err
 	}
-	_, summary, err := s.store.GetSaveImport(ctx, bindingID)
+	_, summary, err := s.store.GetSaveImport(ctx, binding)
 	return summary, err
 }
 
 func (s *Service) SaveProgression(ctx context.Context, bindingID int64, refresh, autoImport bool) (model.SaveProgression, error) {
-	if bindingID <= 0 {
-		return model.SaveProgression{}, &ValidationError{Field: "bindingId", Message: "must be positive"}
+	binding, err := s.GetBinding(ctx, bindingID)
+	if err != nil {
+		return model.SaveProgression{}, err
 	}
 	if refresh {
-		if _, err := s.importSaveSingleflight(ctx, bindingID); err != nil {
+		if _, err := s.importSaveSingleflight(ctx, binding); err != nil {
 			return model.SaveProgression{}, err
 		}
 	}
-	blob, summary, err := s.store.GetSaveImport(ctx, bindingID)
+	blob, summary, err := s.store.GetSaveImport(ctx, binding)
 	if errors.Is(err, store.ErrNotFound) && autoImport && !refresh {
-		if _, importErr := s.importSaveSingleflight(ctx, bindingID); importErr != nil {
+		if _, importErr := s.importSaveSingleflight(ctx, binding); importErr != nil {
 			return model.SaveProgression{}, importErr
 		}
-		blob, summary, err = s.store.GetSaveImport(ctx, bindingID)
+		blob, summary, err = s.store.GetSaveImport(ctx, binding)
 	}
 	if err != nil {
 		return model.SaveProgression{}, err
@@ -153,10 +146,10 @@ func (s *Service) SaveProgression(ctx context.Context, bindingID int64, refresh,
 	return buildSaveProgression(player, summary), nil
 }
 
-func (s *Service) importSaveSingleflight(ctx context.Context, bindingID int64) (model.InventorySummary, error) {
-	key := fmt.Sprintf("import:%d", bindingID)
+func (s *Service) importSaveSingleflight(ctx context.Context, binding model.Binding) (model.InventorySummary, error) {
+	key := fmt.Sprintf("import:%d:%d", binding.ID, binding.Generation)
 	v, err, _ := s.importGroup.Do(key, func() (any, error) {
-		return s.ImportSave(ctx, bindingID)
+		return s.importSave(ctx, binding)
 	})
 	if err != nil {
 		return model.InventorySummary{}, err
@@ -165,8 +158,8 @@ func (s *Service) importSaveSingleflight(ctx context.Context, bindingID int64) (
 }
 
 // playerObject returns the decrypted _player JSON for the deck worker.
-func (s *Service) playerObject(ctx context.Context, bindingID int64) (map[string]any, error) {
-	blob, _, err := s.store.GetSaveImport(ctx, bindingID)
+func (s *Service) playerObject(ctx context.Context, binding model.Binding) (map[string]any, error) {
+	blob, _, err := s.store.GetSaveImport(ctx, binding)
 	if err != nil {
 		return nil, err
 	}
@@ -195,9 +188,6 @@ func summarizePlayer(player map[string]any, region, profileID, saveServer, sha s
 	sort.Strings(keys)
 
 	accountID := scalarString(player["_profileId"])
-	if accountID == "" {
-		accountID = profileID
-	}
 	name := scalarString(player["_name"])
 
 	memberList := firstList(player, "_memberCards", "memberCards", "_cards", "cards")
@@ -207,7 +197,7 @@ func summarizePlayer(player map[string]any, region, profileID, saveServer, sha s
 
 	return model.InventorySummary{
 		Region:           region,
-		ProfileID:        accountID,
+		ProfileID:        profileID,
 		Name:             name,
 		SaveServer:       saveServer,
 		AccountID:        accountID,

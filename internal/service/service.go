@@ -30,8 +30,8 @@ type Store interface {
 	ListBindings(ctx context.Context, platform, userID string) ([]model.Binding, error)
 	CountBindings(ctx context.Context) (int, error)
 	DeleteBinding(ctx context.Context, id int64) error
-	UpsertSaveImport(ctx context.Context, bindingID int64, saveServer, accountID, sha256 string, playerBlob []byte, summary model.InventorySummary, importedAt time.Time) error
-	GetSaveImport(ctx context.Context, bindingID int64) (playerBlob []byte, summary model.InventorySummary, err error)
+	UpsertSaveImport(ctx context.Context, binding model.Binding, playerBlob []byte, summary model.InventorySummary) error
+	GetSaveImport(ctx context.Context, binding model.Binding) (playerBlob []byte, summary model.InventorySummary, err error)
 	CountSaveImports(ctx context.Context) (int, error)
 	CreateDeckJob(ctx context.Context, job model.DeckJob) error
 	UpdateDeckJob(ctx context.Context, id, status string, result json.RawMessage, jobErr string) error

@@ -87,7 +87,8 @@ Authorization: Bearer <CLOUD_API_KEY>
 ```
 
 会尽力读取公开 profile 填充 `playerId`/`displayName`；404 会拒绝绑定，
-上游临时不可用时仍允许绑定（后续查询可补齐）。
+上游临时不可用时仍允许绑定。相同用户在同区服换绑会保留绑定 ID、推进内部代次，
+不继承旧目标的存档。存档导入不会改写这些公开字段。
 
 ### `GET /v1/bindings/{platform}/{userId}`
 
@@ -127,7 +128,10 @@ Authorization: Bearer <CLOUD_API_KEY>
 }
 ```
 
-原始 `_player` 不返回；它用 AES-256-GCM 加密存储，仅组卡 worker 内部读取。
+`profileId` 是绑定时使用的下载目标，`accountId` 是存档里的账号标识（不存在则为空），两者不能互换。
+原始 `_player` 不返回；它用 AES-256-GCM 加密存储。下载期间换绑或解绑，
+旧请求不能写入新绑定，返回 `409 binding_changed`；请重新读取当前绑定后再操作。
+缺少来源记录的旧快照不能复用，须重新导入。
 
 ### `GET /v1/inventory/{bindingId}`
 

@@ -176,8 +176,8 @@ burst 为 1 意味着请求间隔不小于 `1/RPS`；等待受 `ctx` 控制，ct
 
 SQLite WAL，四张表：
 
-- `bindings`：平台用户 ↔ 区服 ↔ 资料 ID
-- `save_imports`：加密 `_player` + 摘要
+- `bindings`：平台用户 ↔ 区服 ↔ 资料 ID；同服换绑推进代次
+- `save_imports`：加密 `_player` + 摘要，记录下载目标与绑定代次
 - `cache`：TTL 缓存（JSON/图片）
 - `deck_jobs`：组卡任务
 
@@ -187,6 +187,10 @@ SQLite WAL，四张表：
 4 条并行；`:memory:` 模式退化为单池。`store.Store` 已按领域拆成
 `bindings.go` / `saves.go` / `cache_store.go` / `deck_jobs.go`，`service.Store`
 是接口，换成 Postgres 时不需要改业务层。
+
+存档在 SQLite 写操作外下载、解析、加密，随后用同一条写语句校验当前绑定的代次、区服和
+下载目标。换绑后即使换回原对象，也不能使用旧代次；解绑级联删除快照。升级前无法确定
+来源的快照保留原密文，不继承代次；未核实的旧展示字段清空，不影响公开资料查询。
 
 ## 安全与隐私
 
