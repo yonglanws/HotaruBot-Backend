@@ -122,6 +122,32 @@ func TestErrorMapping(t *testing.T) {
 	}
 }
 
+func TestCanceledRankingRequestDoesNotCountAsUpstreamFailure(t *testing.T) {
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client := New(server.URL, "fixture", "", time.Second)
+	done := make(chan error, 1)
+	go func() { _, err := client.Get(ctx, "/v1/events/tw", nil); done <- err }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("ranking request did not start")
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("wanted local cancellation, got %v", err)
+	}
+	if stats := client.Stats(); stats.Requests != 1 || stats.Errors != 0 || stats.CircuitOpen {
+		t.Fatalf("local cancellation was counted as upstream failure: %+v", stats)
+	}
+}
+
 func TestTimeoutMapsTo504(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		time.Sleep(150 * time.Millisecond)

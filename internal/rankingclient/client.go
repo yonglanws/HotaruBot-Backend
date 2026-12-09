@@ -99,6 +99,9 @@ func (c *Client) PostAdmin(ctx context.Context, path string, body []byte) (json.
 }
 
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body []byte, admin bool) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !c.Configured() {
 		return nil, ErrDisabled
 	}
@@ -113,6 +116,9 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	c.requests.Add(1)
 	payload, err := c.call(ctx, method, path, query, body, admin)
+	if localErr := ctx.Err(); localErr != nil {
+		return nil, localErr
+	}
 	if err != nil {
 		c.errors.Add(1)
 	}
@@ -157,7 +163,7 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 	defer func() { _ = response.Body.Close() }()
 	payload, readErr := io.ReadAll(io.LimitReader(response.Body, maxBody))
 	if readErr != nil {
-		return nil, &upstream.Error{Status: 0, Code: "ranking_unreachable", Message: "reading ranking response failed", Upstream: upstreamName}
+		return nil, classifyTransport(readErr)
 	}
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		if len(payload) == 0 {
