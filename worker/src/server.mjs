@@ -174,9 +174,25 @@ const server = http.createServer(async (req, res) => {
       const timeLimitMs = Number.isFinite(requested)
         ? Math.min(120_000, Math.max(1_000, requested))
         : 20_000;
-      const result = await pool.submit(payload, timeLimitMs);
-      status = 200;
-      writeJson(res, status, result, requestId);
+      const controller = new AbortController();
+      const socket = req.socket;
+      // IncomingMessage can close after a normal upload. Watch the response, or
+      // the socket if a preceding pipelined response still owns it.
+      const closeTarget = res.socket ? res : socket;
+      const onClose = () => controller.abort();
+      const disconnected = () => controller.signal.aborted || res.destroyed || socket.destroyed;
+      closeTarget.once("close", onClose);
+      try {
+        if (disconnected()) onClose();
+        const result = await pool.submit(payload, timeLimitMs, controller.signal);
+        status = disconnected() ? 499 : 200;
+        if (status === 200) writeJson(res, status, result, requestId);
+      } catch (error) {
+        if (!disconnected()) throw error;
+        status = 499; // For access logs only; the client is gone.
+      } finally {
+        closeTarget.off("close", onClose);
+      }
       return;
     }
 
