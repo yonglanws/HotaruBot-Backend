@@ -2,9 +2,9 @@
 
 > **状态**：P0 核心已落地（2026-12-09）：`cmd/moenotes-ranking` + `internal/ranking` 提供
 > 5 张 P0 表、采样器与 `events`/`line`/`history`/`health` API（含 `admin/events/import`、
-> `admin/tiers`、`admin/sampling`）；cloud 代理（§6.1）也已落地（X-02）。预测、订阅、
-> 回测、Prometheus 指标仍是设计稿（P1/P2）。实现与本文的差异集中在 §8.1 末尾的
-> “P0 落地差异”。
+> `admin/tiers`、`admin/sampling`）；cloud 代理（X-02）、插件活动日历同步（X-05）与
+> Prometheus 指标（X-08）已落地。预测、订阅、回测仍是 Later 设计。采样实现与本文的差异
+> 集中在 §8.1 末尾的“P0 落地差异”。
 >
 > **证据约定**：【事实】= 本次读到的代码/文档/数据；【推断】= 由现状推导、未实测；【建议】= 设计选择。JSON 里的数字均为**格式示例**；环境变量、DDL 默认值与标“建议默认值”的数字是设计参数，不是生产数据。
 >
@@ -1008,44 +1008,25 @@ SQLite 与 Postgres 各实现一份；`cmd/moenotes-ranking`（【规划】）�
 }
 ```
 
-`GET /metrics`（Prometheus 文本）：
+`GET /metrics`（Prometheus 0.0.4 文本）只在独立的 `RANKING_METRICS_ADDR` 监听上开放，
+默认关闭。按固定 4 个区服暴露指标，不用活动 ID、玩家名或 HTTP 路径作 label。
 
-```text
-# HELP ranking_sampler_lag_seconds Seconds since the last successful poll.
-# TYPE ranking_sampler_lag_seconds gauge
-ranking_sampler_lag_seconds{region="tw",event_id="42"} 12
+| 指标 | 语义 |
+|---|---|
+| `ranking_polls_total{region,result}` | 完成一次采样的抓取/解析结果（`ok`/`error`），不按重试倍增 |
+| `ranking_upstream_requests_total{region,result}` | 实际上游调用结果，计入已发起的重试 |
+| `ranking_samples_written_total{region,kind}` | 实际落库的 `change`/`heartbeat` 样本行 |
+| `ranking_sampler_lag_seconds{region}` | 当前应采样活动的最大延迟秒数 |
+| `ranking_sampler_lag_periods{region}` | 按每个活动自己的间隔折算后再取最大值；告警用此指标 |
+| `ranking_sampler_gap_events{region}` | 当前超过三周期未成功采样的活动数 |
+| `ranking_poll_gaps_total{region}` | 本进程观测到两次成功 poll 之间的断档次数，阈值与 history 相同 |
+| `ranking_db_size_bytes` | SQLite 逻辑数据页大小，不含 WAL 或旁路文件 |
 
-# HELP ranking_polls_total Sampling polls.
-# TYPE ranking_polls_total counter
-ranking_polls_total{region="tw",result="ok"} 1024
-ranking_polls_total{region="tw",result="error"} 3
-
-# HELP ranking_upstream_requests_total Upstream ranking requests.
-# TYPE ranking_upstream_requests_total counter
-ranking_upstream_requests_total{region="tw",result="ok"} 1024
-ranking_upstream_requests_total{region="tw",result="error"} 3
-
-# HELP ranking_samples_written_total Sample rows written.
-# TYPE ranking_samples_written_total counter
-ranking_samples_written_total{region="tw",event_id="42",kind="change"} 9876
-ranking_samples_written_total{region="tw",event_id="42",kind="heartbeat"} 288
-
-# HELP ranking_predictions_total Prediction computations.
-# TYPE ranking_predictions_total counter
-ranking_predictions_total{region="tw",result="published"} 120
-ranking_predictions_total{region="tw",result="suppressed"} 40
-ranking_predictions_total{region="tw",result="refused"} 12
-
-# HELP ranking_notifications_pending Undelivered notifications.
-# TYPE ranking_notifications_pending gauge
-ranking_notifications_pending 3
-
-# HELP ranking_db_size_bytes SQLite file size.
-# TYPE ranking_db_size_bytes gauge
-ranking_db_size_bytes 1.2e+08
-```
-
-指标名建议固定；告警规则见 §7.4。
+延迟从上次成功量起；尚未成功时从进程启动与进入采样窗口中较晚的时刻量起。排除停采、
+没开榜与已结束活动；无日历的手动采样一旦到期或尝试过，在重试间隔内仍保留。无采样器时
+延迟为 0，数据库不可用时抓取返回 503。计数器随进程重启清零；历史断档仍以 SQLite 的
+poll log 为准。
+预测与订阅的指标随 Later 功能再加。告警规则见 §7.4。
 
 ### 4.9 管理端点
 
@@ -1534,40 +1515,17 @@ GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe build -trimpath -ldflags="-s -w" -o
 | `RANKING_PREDICT_STOP_BEFORE_END` | `1h` | 结束前停止预测 |
 | `RANKING_PREDICT_MIN_ELAPSED` | `2h` | 开赛后最少时长 |
 | `RANKING_MODEL_VERSION` | `baseline-v1` | 写入预测记录 |
-| `RANKING_METRICS_ADDR` | `:9093` | Prometheus 独立监听（仅 compose 内网；不要映射宿主端口） |
+| `RANKING_METRICS_ADDR` | 空（关闭） | Prometheus 独立监听，例如 `127.0.0.1:9093`；只绑回环或容器私网，不映射公网端口 |
 | `RANKING_LOG_LEVEL` | `info` | 日志 |
 
 **不写**：`RANKING_GATEWAY_KEY`、`RANKING_API_KEY`、`RANKING_ADMIN_KEY` 的值；只写变量名。
 
 ### 7.4 监控与告警
 
-**抓取**：Prometheus 抓 `moenotes-ranking:9093/metrics`（仅内网）；不要通过公网暴露。
-
-**告警规则（示例）**：
-
-```yaml
-groups:
-  - name: ranking
-    rules:
-      - alert: RankingSamplerLag
-        expr: ranking_sampler_lag_seconds > 3 * 60
-        for: 5m
-        labels: {severity: warning}
-        annotations: {summary: "榜线采样延迟超过 3 分钟"}
-      - alert: RankingUpstreamErrorRate
-        expr: rate(ranking_upstream_requests_total{result="error"}[10m]) /
-              rate(ranking_upstream_requests_total[10m]) > 0.2
-        for: 10m
-        labels: {severity: warning}
-      - alert: RankingDBSize
-        expr: ranking_db_size_bytes > 1.5e9
-        for: 1h
-        labels: {severity: warning}
-      - alert: RankingReadyzFailing
-        expr: up{job="moenotes-ranking"} == 0
-        for: 3m
-        labels: {severity: critical}
-```
+**抓取**：启用 `RANKING_METRICS_ADDR` 后，从同主机或容器私网抓取 `/metrics`，不要公网暴露。
+抓取与规则见 [`deploy/prometheus/`](../deploy/prometheus/)：按区服延迟超过两个采样周期、
+上游错误率 >20%、SQLite 逻辑大小 >1.5 GB 和抓取失败均有本地 `promtool` 触发测试。
+采样延迟告警比较的是每个活动自己的间隔，不是固定的 180 秒。
 
 **日志**：结构化 `slog`，字段 `region`、`event_id`、`rank_count`、`duration_ms`、`result`、`error_code`；**不要**打印原始上游 JSON（可能含玩家名）。
 
@@ -1617,8 +1575,8 @@ groups:
 
 **P0 落地差异（2026-12-09）**：
 
-- 已落地 P0-1..P0-3 与 P0-6 的服务端部分（`internal/ranking`、`cmd/moenotes-ranking`）；
-  P0-4/P0-5（cloud 代理、插件输出）属于路线图的 X-02/X-03，尚未开始。
+- X-01 落地 P0-1..P0-3 与 P0-6 的首批服务端测试；P0-4/P0-5（cloud 代理、插件输出）
+  由 X-02/X-03 落地，X-09 补足端到端契约回归。
 - `history` 的 `1h`/`1d` 直接从 `ranking_samples` 聚合，未创建 `ranking_tier_hourly` /
   `ranking_tier_daily`；P1 引入汇总表后再切换。`5m` 同样按 300 秒桶聚合。
 - `no_change` 退避计数只在内存中，重启归零；`interval_seconds` 与 `next_due_at`
@@ -1626,7 +1584,7 @@ groups:
 - 新增 `RANKING_HEARTBEAT`（默认 `30m`）：连续无变化时按该间隔写心跳。
 - 手动采样用 `ranking_sampler_state.next_due_at` 实现；无日历行的事件由
   `ActiveEvents` 的 UNION 分支纳入采样，`stop` 把 `next_due_at` 推到远期。
-- `/metrics` 未实现（X-08）；`admin/backtest`、`admin/backup` 未实现（P1/P2）。
+- `/metrics` 已由 X-08 独立监听；`admin/backtest`、`admin/backup` 未实现（Later）。
 
 ### 8.2 P1：预测、日历、订阅、出图（12–18 人日）
 

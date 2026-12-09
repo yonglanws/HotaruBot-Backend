@@ -214,15 +214,18 @@ SQLite WAL，四张表：
 
 - `GET /healthz`：进程存活，不碰数据库。
 - `GET /readyz`：`Ping` SQLite；docker compose 的 cloud healthcheck 用它。
-- `GET /v1/status` / `/v1/admin/status`：缓存命中、组卡队列深度/在跑数、上游
-  请求/错误/回退/熔断状态。
-- `moenotes-ranking`：`/healthz`、`/readyz`、`/v1/health`（事件/采样摘要）；
-  Prometheus `/metrics` 属 X-08，尚未实现。
+- `GET /v1/status` / `/v1/admin/status`：缓存命中、组卡队列深度/在跑数/失败/耗时、上游
+  请求/错误/429/回退/熔断状态。
+- Cloud 的 `/metrics` 使用 `CLOUD_ADMIN_KEY`，输出缓存、上游、组卡、ranking 代理和
+  readiness 指标。SQLite 不可用时仍可抓计数，`hotarubot_ready` 为 0。
+- `moenotes-ranking`：`/healthz`、`/readyz`、`/v1/health`（事件/采样摘要）；选择启用
+  独立 `/metrics` 监听后可按区服观测采样延迟、断档、成功/失败与写入行数。
+- 插件可在回环地址导出渲染耗时、失败率和缓存命中率。抓取配置、告警和本地容量复测见
+  [`deployment.md`](deployment.md#10-指标与告警) 与 [`capacity-test.md`](capacity-test.md)。
 
 ## 不在本仓库
 
-- `moenotes-ranking` 的 P1/P2：预测、订阅、回测、Prometheus 指标（P0 核心已在本仓库
-  `cmd/moenotes-ranking` + `internal/ranking`）
-- 订阅推送/管理后台/压测脚本
+- 榜线预测、订阅与回测（Later，达到门禁再启用）
+- 订阅推送、管理后台
 - t2i 渲染模板（沿用现有 AstrBot 渲染）
 - 游戏素材与账号

@@ -382,4 +382,18 @@ Authorization: Bearer <CLOUD_API_KEY>
 - `history.gaps` 只来自 `ranking_poll_log`（采样器断档），不受“档位没变化”的心跳影响；
   没有 poll log 时 `gapsAvailable=false`。
 - `stale` 的判定是 `now - lastSuccessAt > max(3 × interval, 180s)`。
-- 预测/订阅/回测/`/metrics` 尚未实现（P1/P2、X-08）。
+- 预测、订阅与回测尚未实现（Later）。
+
+## Prometheus 指标
+
+- Cloud `GET /metrics`：与 API 同一内网监听，使用 Bearer `CLOUD_ADMIN_KEY`（未配置为
+  403，凭据错误为 401）。Prometheus 0.0.4 文本，不缓存。`hotarubot_ready` 与
+  `/readyz` 用同一 SQLite 探测，失败为 `0`；进程计数仍可抓取。
+- `hotarubot_cache_*` 包含 L1/L2 命中、miss、L1 条目与字节数；`hotarubot_deck_*` 包含
+  队列深度/容量、运行中与失败数，以及执行时间 `sum/count`（不含排队）。
+- `hotarubot_upstream_*` 按固定 provider/mode 标注调用、错误（含明确的 4xx）、HTTP 响应、429、
+  回退与熔断。429 比率以收到的 HTTP 响应为分母，不把本机排队、限流等待或传输失败算作响应。
+  `hotarubot_ranking_*` 记录 cloud 的历史代理调用、错误、熔断。HTTP 响应只按
+  状态码聚合，不输出路径、活动或玩家 ID。
+- ranking `GET /metrics` 只通过独立的 `RANKING_METRICS_ADDR` 提供，默认关闭；只能在
+  内网开放。指标语义见 [`ranking-service.md`](ranking-service.md#48-健康与指标)。

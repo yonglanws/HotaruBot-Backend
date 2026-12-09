@@ -322,10 +322,9 @@ python -m pytest tests -q
   隔离，开第二个池会看到空库（`internal/store/store.go:28-58`）。
 - 四张表：`bindings`、`save_imports`、`cache`、`deck_jobs`；`save_imports` 对 `bindings`
   有 `ON DELETE CASCADE`（`internal/store/store.go:91-141`）。
-- 涉及 SQLite 的测试都用 `t.TempDir()` 下的文件库（`internal/store/store_test.go:13`、`:54`、
-  `internal/service/service_test.go:82-85`、`internal/httpapi/server_test.go:77-80`、`:165-168`），
-  **没有任何测试覆盖 `:memory:` 分支**。改 `Open` 的内存库路径时，至少补一个 `:memory:`
-  用例，确认读写用的是同一个 `*sql.DB`。
+- 业务测试通常用 `t.TempDir()` 下的文件库；`internal/store/memory_regression_test.go` 单独
+  覆盖 `:memory:` 与 `mode=memory`，验证共用连接池并能读回写入的绑定。改 `Open` 的内存库路径时
+  保留该回归，必要时补新用例。
 
 ### 4.9 错误映射与探针
 
@@ -562,9 +561,9 @@ race，需要先装 MinGW/GCC 并设 `CGO_ENABLED=1`，但项目不要求这样�
   `.toolchain/`（`grep -vc '^\.toolchain'` 为 0），与仓库代码无关。用 `go fmt ./...`（无输出即已格式化）
   或给 `gofmt -l` 显式文件列表并排除 `.toolchain/`。CI 的 `gofmt -l .` 在干净 checkout 上
   运行，没有 `.toolchain/`，不要把这个命令直接搬回本机。
-- **`:memory:` 没有测试覆盖**：内存 SQLite 按连接隔离，读写必须用同一个 `*sql.DB`
-  （`internal/store/store.go:28-58`）。涉及 SQLite 的测试都用 `t.TempDir()` 下的文件库；如果要加
-  `:memory:` 用例，不要另开第二个池去读同一个内存库。
+- **`:memory:` 必须共用读写池**：内存 SQLite 按连接隔离，读写必须用同一个 `*sql.DB`
+  （`internal/store/store.go:28-58`）。`TestCloudMemoryStoreBindingRoundTripSharesPool` 已验证
+  `:memory:` 与 `mode=memory`；不要另开第二个池去读同一个内存库。
 - **L2 TTL 被延长**：从 SQLite 回填 L1 时必须用剩余时间；用完整 TTL 会让热点 key 永不过期。
 - **空结果不缓存**：loader 返回空 payload 时不会写 L2/L1，这是故意的；不要为了“缓存未找到”
   改成缓存空值（会把 404 永久化）。

@@ -3,7 +3,7 @@
 > 审计对象：`D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon`（AstrBot 插件，独立 git 仓库；审计阶段只读，R-07/R-10/R-11 的修复见 §8）。
 > 渲染服务参考：本地检出 `D:/Users/桌面/astrbot-work/astrbot-t2i-service`（部署实例版本未核对，见 §7）。
 > 审计日期：2026-12-09。所有数字均为本机实测，复现方式见 §3.8。
-> 行号默认指修复后的当前工作树（`bdon/render.py` 507 行），标注「修复前/HEAD」的除外；§2–§7 的实测数字仍来自修复前版本。
+> §0–§4 与 §7–§8 保留首次审计的版本、行号和数字；当前优化结果和待实测项见 §5–§6。
 
 ---
 
@@ -402,20 +402,20 @@ Q1+Q2 合计可把「最坏情况请求体」从 **70.3 MiB 降到 ≈ 1.7 MiB�
 ### 5.2 中期（1–2 周）
 
 > **落地状态（2026-12-09，X-07）**：M1–M6 已落地（插件仓库 v1.12.0）。M1 缓存键包含
-> `resource_version` 与字体/图标指纹；M2 名片 data URI 按内容摘要缓存；M3 脚本新增
-> `--region` / `--static-weight`，jp 静态 400 子集 base64 约 464 KB（默认全区服可变
-> 1,553,736 B）；M4 详情/组卡改 WebP q90；M5 两套后端共用 `screenshot_options()`；
-> M6 由 `tests/test_render_cache.py` 等渲染测试覆盖。默认仍使用全区服可变字体，
-> 保留 600–800 真实字重；按区服字体是部署选项，不是默认。
+> MasterData 发布代次及实际字体/图标指纹；M2 名片 data URI 按内容摘要做有界缓存；M3 支持
+> `--region` / `--static-weight`，jp 静态 400 子集 base64 约 464 KiB（默认全区服可变约
+> 1.48 MiB）；M4 详情/组卡兼容 PNG 截图后在本地转 WebP q90，转码不可用则保留 PNG；
+> M5 两套后端共用 `screenshot_options()`；M6 由 `test_render_cache.py` 等测试覆盖。
+> 默认保留 600–800 真实字重；按区服字体是部署选项，不是默认。
 
 | # | 动作 | 说明 |
 |---|---|---|
-| M1 | 插件内渲染结果 LRU（R-04） | `help/catalog/event_list` 长 TTL；详情页按 `masterdata_version` 失效；命中直接返回文件 |
-| M2 | 名片底图 data URI 与 PNG 一起缓存 | 省掉每页 27–54 ms 的 PIL 重编码 |
-| M3 | 字体子集按部署区服重建 + 去掉可变轴（R-03） | 1.16 MB → 估计 0.5–0.7 MB |
-| M4 | 详情页/组卡页 PNG → WebP q90 | 实测同图 427 KB → 145 KB（2.9×）、1,389 KB → 500 KB（2.8×） |
-| M5 | 统一 `_screenshot_options`，回退传 requested scale（R-09） | 行为一致 |
-| M6 | 补齐 R-14 的 6 个测试 | 防回归 |
+| M1 | 插件内渲染结果 LRU（R-04） | 帮助/图鉴 30 分钟；详情/列表 10 分钟，MasterData 发布立即失效；命中直接返回已验证的图片路径 |
+| M2 | 名片底图 data URI 按内容摘要缓存 | 重复命中跳过 PIL 解码与重编码；8 份/4 MiB/10 分钟 |
+| M3 | 字体子集按部署区服重建（R-03） | 可选静态字重；默认保留可变轴 |
+| M4 | 详情页/组卡页 PNG → WebP q90 | 兼容截图后本地转码；样例体积见 §3.6 |
+| M5 | 共用 `screenshot_options()`，回退传 requested scale（R-09） | 截图选项一致 |
+| M6 | 补 R-14 的渲染回归 | 验收证据见 §6 |
 
 ### 5.3 长期
 
@@ -441,9 +441,19 @@ Q1+Q2 合计可把「最坏情况请求体」从 **70.3 MiB 降到 ≈ 1.7 MiB�
 | A9 | `_inject_font_face` 对 U+0130 输入仍保留 `</head>` | 单测：断言 `html.count("</head>") == 1` |
 | A10 | 测试全绿且渲染相关测试 ≥ 15 个（当前 12：修复前 9 + §8 新增 3） | `pytest -q` 计数 |
 
-**验收结果（2026-12-09，X-07）**：A1–A5、A7–A9 由 `test_render_budget.py` / `test_render_fixes.py`
-覆盖；A6 由 `test_render_cache.py::test_static_page_hits_the_render_cache` 覆盖（第二次渲染
-0 次 t2i 调用）；A10 渲染相关测试已超过 15 个，插件全套 `197 passed`。
+**本地验收（2026-12-09，X-07/X-09）**：
+
+- A1–A4：`test_render_budget.py` 用合成 MasterData 回归 40/100/500/2000 条命中，实际
+  列表模板、内嵌字体和 JSON 请求体最大约 1.65 MiB；最多展示 40 条且有缩小范围提示。
+  20 卡页 HTML 为 88,593 B，每个已用图标只内嵌一次。无需下载 `tests/.data`。
+- A5：`test_render_budget.py` 断言 Jinja 和 `build_sheet` 不在事件循环线程执行，另有
+  50 ms 容差的心跳回归。它不是 5 ms 的部署实测，严格延迟目标仍需在目标环境验证。
+- A6：`test_render_cache.py::test_static_page_hits_the_render_cache` 的帮助、图鉴各自第二次
+  渲染均在 100 ms 内、额外截图请求数为 0；更新 MasterData 或字体/图标后不复用旧文件。
+- A7–A9：回退路径、缺字体告警和 U+0130 注入回归保留。两条后端的 q90 WebP 产物均经
+  Pillow 解码，模拟缺编码器时保留可解码的 PNG；不缓存空图与错误响应。
+- A10：渲染、预算与渲染指标相关的聚焦回归共 66 项；最终插件全套 283 项通过。干净检出
+  282 项通过，1 项历史用例因没有忽略目录中的样例 MasterData 跳过。
 
 ---
 

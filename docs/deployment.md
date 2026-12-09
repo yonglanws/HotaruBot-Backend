@@ -221,9 +221,9 @@ docker compose logs -f haneoka-worker
 
 ## 9. 榜线服务（可选，`moenotes-ranking`）
 
-榜线历史是**独立进程**，不替换 cloud 的实时榜线端点。P0 只提供
-`events`/`line`/`history`/`health` 与管理导入；cloud 的 `/v1/ranking/*` 代理已接线
-（X-02），插件指令属 X-03，尚未接线。
+榜线历史是**独立进程**，不替换 cloud 的实时榜线端点。它提供
+`events`/`line`/`history`/`health` 与管理导入；插件经 cloud 的 `/v1/ranking/*` 查询，
+管理员可用 `同步榜线活动` 导入活动日历。
 
 ```bash
 cd D:/Users/桌面/mzkbot/HotaruBot
@@ -239,8 +239,7 @@ cloud 侧（`deploy/.env`）指向它；两个 `RANKING_*_KEY` 必须与 `deploy
 
 ```bash
 RANKING_BASE=http://127.0.0.1:8083      # compose 内用 http://moenotes-ranking:8083
-RANKING_API_KEY=change-me
-RANKING_ADMIN_KEY=change-me
+# 另行注入 RANKING_API_KEY 与 RANKING_ADMIN_KEY。
 RANKING_CLIENT_TIMEOUT=5s
 RANKING_CACHE_TTL_LINE=10s
 RANKING_CACHE_TTL_HISTORY=60s
@@ -260,6 +259,48 @@ RANKING_CACHE_TTL_EVENTS=300s
   没有 `startAt`/`endAt` 的活动不要导入，`rankingEnabled=false` 的活动不采样。
 - 手动采样：`POST /v1/admin/sampling/{region}/{eventID}`，`{"action":"start"}` /
   `{"action":"stop"}`；`stop` 只停新采样，不删历史。
-- 观测：`GET /healthz`（进程）、`GET /readyz`（SQLite）、`GET /v1/health`
-  （采样摘要，需要 API key）。Prometheus `/metrics` 属 X-08，尚未实现。
+- 探针：`GET /healthz`（进程）、`GET /readyz`（SQLite）、`GET /v1/health`
+  （采样摘要，需要 `RANKING_API_KEY`）。采样指标走独立监听，见下一节。
+
+## 10. 指标与告警
+
+| 服务 | 路径 | 访问限制 |
+|---|---|---|
+| cloud | `GET /metrics`（与 API 同监听） | 内网 + Bearer `CLOUD_ADMIN_KEY` |
+| ranking | `GET /metrics`（独立 `RANKING_METRICS_ADDR`） | 默认关闭；仅绑回环地址或容器私网，不做公网端口映射 |
+| AstrBot 插件 | `GET /metrics`（`render_metrics_enabled`，端口 `render_metrics_port`） | 默认关闭；启用后仅 `127.0.0.1`，在 AstrBot 同主机/网络命名空间抓取 |
+
+参考 [`deploy/prometheus/prometheus.yml.example`](../deploy/prometheus/prometheus.yml.example)
+复制抓取配置，按实际内网地址调整目标。cloud 的 Bearer 由只读凭据文件提供；不要内联
+密钥。未开启的 exporter 从配置删除。没有运行中的外部监控依赖也可本地核验：
+
+```bash
+promtool check rules deploy/prometheus/alerts.yml
+promtool check config --syntax-only deploy/prometheus/prometheus.yml.example
+promtool test rules deploy/prometheus/alerts.test.yml
+bash scripts/loadtest.sh
+```
+
+[`alerts.yml`](../deploy/prometheus/alerts.yml) 包含组卡队列 >80%、上游 429 >5%、回退
+或熔断绕过 >20%、渲染失败 >5%、cloud 持续未就绪、榜线落后两周期，以及榜线上游错误、
+库容量和抓取失败。规则使用分钟级持续窗口避免瞬时噪音；启用后按两周实测量校准。
+合成 2× 峰值测试的结果和不可外推的项目见 [`capacity-test.md`](capacity-test.md)。
+
+## 11. 跨仓库契约验证
+
+在已安装插件 `requirements.txt`、`pytest` 和 `tzdata` 的本机 Python 3.12 环境运行。
+若要同时跑可选的静态 WOFF2 字重测试，再安装 `fonttools` 与 `brotli`；缺少它们只跳过
+该生成用例，不跳过用已随插件分发字体的渲染预算测试。
+
+```bash
+BDON_CONTRACT_PLUGIN_DIR=/absolute/path/to/astrbot_plugin_bdon bash scripts/check-plugin-contract.sh
+```
+
+脚本起临时 cloud 和 ranking，用真实 `CloudClient` 走 loopback 验证鉴权、存档导入/刷新、
+日历导入、line/history 与旧端点降级，然后跑插件 pytest。它不启动 AstrBot、不加载部署密钥，
+也不访问真实平台。只传入可信的插件检出路径；网络护栏用于防止测试误访问，并非安全沙箱。
+
+公开可检出的插件提交可用 GitHub 的手动 `Plugin contract` 工作流；将仓库变量
+`BDON_CONTRACT_PLUGIN_SHA` 固定到审过的完整 SHA。默认只读 token 不用于访问其他私库；
+私库或尚未推送的提交继续用上面的本地命令。普通 cloud CI 仍独立执行 Linux Go race 与 Node 22。
 

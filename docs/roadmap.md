@@ -2,12 +2,10 @@
 
 > 输入文档：[`comparison-haruki.md`](comparison-haruki.md)、[`ranking-service.md`](ranking-service.md)、[`rendering.md`](rendering.md)、[`AGENTS.md`](../AGENTS.md)，以及盘点笔记 `C:/Users/21557/AppData/Local/Temp/zcode-refs/notes/` 下的 `current-cloud.md`、`current-plugin.md`、`haruki-cloud.md`、`lunabot.md`、`moebot-sekai.md`。
 >
-> 阅读基线：cloud `main`（`a74c7ed`）加 2026-12-09 工作树中的未提交文件；插件 `astrbot_plugin_bdon` v1.10.1 加未提交改动（未 commit）。本文引用的是**工作树当前内容**，不是已发布版本。
+> 审计基线：cloud `main`（`a74c7ed`）与插件 v1.10.1 的早期工作树。§1 保留当时的评分和实测；当前验收以 §2.3 的落地记录为准，不代表已发布或部署。
 >
-> **落地状态（2026-12-09）**：Now 阶段 N-01..N-09 全部完成，见 §2.5；Next 阶段的 X-01
-> （榜线服务 P0 核心）、X-02（cloud 代理）、X-03（插件文本输出）、X-04（榜线图）、
-> X-05（活动日历导入）、X-06（事件选择器）与 X-07（渲染中期）已完成，见 §2.3 末尾的
-> 落地记录。
+> **落地状态（2026-12-09）**：Now 的 N-01..N-09 已落地；Next 的 X-01..X-09 已实现并通过
+> 本地验证。Staging 与真实上游、WASM、t2i 的联调仍待验证，见 §2.3 阶段出口。
 >
 > 标注约定：**【事实】** = 本次读到代码/文档或实际运行；**【推断】** = 由代码与运行形态推断，未实测；**【建议】** = 面向维护者的落地建议。工作量单位是**人日**，估算假设 1 名熟悉本仓库的开发者，不含等待活动周期、产品决策与美术时间；这是【推断】，不是实测。
 >
@@ -15,7 +13,7 @@
 
 ---
 
-## 1. 现状评分
+## 1. 现状评分（历史审计基线）
 
 ### 1.1 评分口径
 
@@ -97,8 +95,7 @@ N-01..N-09 已全部完成；下表只记实际结果与证据，细节见各仓
 | **N-08** | 完成 | `bdon/help.py`：`<指令> help` / `-h` / `--help` / `?` 返回纯文本，29 个 kind 全覆盖；`help.html` 增加“Haruki 兼容写法”分组与“不适用玩法”说明 |
 | **N-09** | 完成 | `bash scripts/check.sh` → `all checks passed`（Go fmt/vet/test + worker 24 项）；插件 `pytest` **144 passed**（原 90）；`README.md` / `CHANGELOG.md` / `metadata.yaml` / 两份 `AGENTS.md` / `docs/api.md` / `docs/architecture.md` / `docs/deployment.md` 已同步 |
 
-> 未做（按阶段划分，属 Next/Later）：榜线历史与独立服务（X-01..X-05）、渲染结果缓存（X-07）、
-> 指标与告警（X-08）、榜线图（X-04）、事件选择器（X-06）。本轮**没有**提交任何 commit。
+Now 验收不包含榜线历史、事件选择器、渲染缓存和指标；这些交付物与本地验证见 §2.3。
 
 **Now 阶段出口（30 天检查表）**：
 
@@ -118,12 +115,12 @@ N-01..N-09 已全部完成；下表只记实际结果与证据，细节见各仓
 | **X-01** | 榜线服务 P0 核心（独立 `cmd/moenotes-ranking`，**已完成 2026-12-09**） | 按 `ranking-service.md` §8.1 的 P0-1..P0-3 落地：`ranking_events`/`ranking_tiers`/`ranking_samples`/`ranking_sampler_state`/`ranking_poll_log` + 迁移 + 采样器 + `line`/`history`/`events`/`health` API；复用 `internal/upstream`、`internal/model`；独立 SQLite `ranking.db`。 | D-01 选型；gateway 凭据；`moenotes-api` 可用 | 上游不接受多档位、`point` 类型异常、采样挤占查询预算、SQLite 写放大（`ranking-service.md` §8.4 R1/R2/R3/R7）。 | §8.1 中采样/存储/查询部分的验收：3 次轮询写 2 条 change + 1 条 heartbeat；`missing` 不返回邻居点数；`poll_log` 能标出人为断档；新增包测试通过。 | 6–8 人日 |
 | **X-02** | cloud 代理 `/v1/ranking/*`（**已完成 2026-12-09**） | 新增 ranking 客户端、`RANKING_BASE`/`RANKING_API_KEY` 等配置（`ranking-service.md` §6.1）、路由、缓存键、错误映射与轻量熔断；`RANKING_BASE` 为空时 503 `ranking_disabled`；旧 `/v1/event/.../ranking` 保持不变。 | X-01 | 超时被错误映射成 502（需显式 504）；鉴权与缓存键排序；新旧端点语义混淆。 | 404/429/503/504 映射符合 §6.1；`RANKING_BASE` 空时 503；旧端点行为不变；`docs/api.md` 已更新；测试通过。 | 2–3 人日 |
 | **X-03** | 插件榜线文本输出（**已完成 2026-12-09**） | `bdon/cloud.py` 增加 ranking 客户端；`查线`/`榜线历史` 文本输出；ranking 502/503/504 时回退旧 `/v1/event/.../ranking`，400/404 不回退；cloud 不自己回退。 | X-02 | 指令冲突；回退循环；旧端点也失败时的错误文案。 | §8.1 插件验收：新端点失败回退旧端点仍能出文本；旧端点也失败给明确错误；`COMMAND_RE` 不抢词。 | 1–2 人日 |
-| **X-04** | 榜线图 `ranking.html`（**已完成 2026-12-09**） | 新增 `bdon/templates/ranking.html`（当前不存在，属【规划】）；图优先、文本兜底；默认隐藏玩家名；显示档位/点数/与上一档差值/采样时间。 | X-03；N-07 | 页面高度与数据量；字体成本；默认隐藏名字与现有用户习惯冲突。 | 图能出且文本兜底；默认不显示玩家名；`rendering.md` A1/A2 仍满足；测试通过。 | 2 人日 |
+| **X-04** | 榜线图 `ranking.html`（**已完成 2026-12-09**） | 新增 `bdon/templates/ranking.html`；图优先、文本兜底；默认隐藏玩家名；显示档位/点数/与上一档差值/采样时间。 | X-03；N-07 | 页面高度与数据量；字体成本；默认隐藏名字与现有用户习惯冲突。 | 图能出且文本兜底；默认不显示玩家名；`rendering.md` A1/A2 仍满足；测试通过。 | 2 人日 |
 | **X-05** | 活动日历与导入（**已完成 2026-12-09**） | 插件管理员命令 → cloud → ranking `events/import`；`ranking_enabled` 映射；无日期活动不导入；时间统一 Unix 秒。 | X-01/X-02 | 时区/活动时间错误；`_isRankingDisabled` 漏判（`ranking-service.md` §8.4 R4/R5）。 | 活动列表可查；无日期活动被跳过；`rankingEnabled=false` 不被采样；测试通过。 | 2–3 人日 |
 | **X-06** | 兼容行为第二批（**已完成 2026-12-09**） | 事件选择器 `当期/上期/下期/-1/+1`；确认 `查bpm` 别名（`活动` 已是现有触发词，补选择器即可）；统一“图优先、文本兜底”的输出规则；把新增行为写进帮助。 | N-03/N-04；X-05 | 选择器歧义；活动日历缺失时无法解析；别名指向不存在的能力。 | 选择器能解析到 event ID；非法输入友好报错；8 条清单全部有结论（`活动`/`榜线` 已有；6 条实际缺口均有落地或明确不做结论）；`sk线` 已落地；帮助与 README 同步。 | 2–3 人日 |
 | **X-07** | 渲染中期：缓存/模板（**已完成 2026-12-09**） | 插件内渲染结果 LRU：键 = `template + 规范化 context + masterdata_version + 资源/字体版本`；TTL 按页面类型（静态页长、详情页随 masterdata 失效、榜线 30–60 秒）；字体子集按区服重建；PNG → WebP q90；统一两套后端的截图选项；补 R-14 测试。 | N-07；masterdata 版本号 | 缓存陈旧；内存占用；字体子集缺字；两套后端行为分叉。 | 静态页第二次请求 0 次 t2i 调用（A6）；`rendering.md` A10 测试数 ≥15；masterdata 版本变化后详情页缓存失效；WebP 输出可被下游解码。 | 6–8 人日 |
-| **X-08** | 可观测性与容量 | 新增指标导出（Prometheus 文本格式，路径在实现前定稿）；覆盖缓存命中/未命中、上游请求/错误/回退/熔断、组卡队列深度/失败、ranking 采样延迟/缺口、渲染失败（插件侧）；配置 §6.3 的告警，首批至少 3 条；写压测脚本并出报告。 | X-01/X-02 | 指标基数爆炸；告警噪音；压测环境与生产不一致。 | `/v1/status` 之外有可抓取指标；首批 3 条告警能触发；压测报告含 p50/p95/p99、错误率、429 率、队列深度；2× 预期峰值下无雪崩。 | 4–5 人日 |
-| **X-09** | CI 与测试补强 | 增加 ranking 采样/缺口/排序去重测试、限速测试、`:memory:` 用例、渲染体积预算测试；评估跨仓库插件契约测试（定时或手动触发）。 | X-01..X-08 | 跨仓库 CI 需要凭据；测试运行时间变长。 | CI 的 `go test -race`、`node --test` 通过；新增测试覆盖上述分支；插件 pytest 通过。 | 2–3 人日 |
+| **X-08** | 可观测性与容量（**已本地验收 2026-12-09**） | 新增指标导出（Prometheus 文本格式，路径在实现前定稿）；覆盖缓存命中/未命中、上游请求/错误/回退/熔断、组卡队列深度/失败、ranking 采样延迟/缺口、渲染失败（插件侧）；配置 §6.3 的告警，首批至少 3 条；写压测脚本并出报告。 | X-01/X-02 | 指标基数爆炸；告警噪音；压测环境与生产不一致。 | `/v1/status` 之外有可抓取指标；首批 3 条告警能触发；压测报告含 p50/p95/p99、错误率、429 率、队列深度；2× 预期峰值下无雪崩。 | 4–5 人日 |
+| **X-09** | CI 与测试补强（**已本地验收 2026-12-09**） | 补 ranking 失败轮询/缺口、限速截止时间、`:memory:` 和干净检出的渲染体积预算回归；保留排序去重、采样与心跳测试；提供本地契约脚本及固定审阅提交的手动工作流。 | X-01..X-08 | 跨仓库用例必须离线、仅检出可信插件版本；测试运行时间变长。 | 本地 Go race、Node 22、插件 pytest 和实际 loopback HTTP 契约通过；远端工作流另验。 | 2–3 人日 |
 
 > X-01..X-03 加 X-09 中的 P0 测试合计约 10–14 人日，与 `ranking-service.md` §8.1 的 P0 估算一致；X-04..X-08 属于 P1/运维增强，不计入这个数。
 
@@ -175,11 +172,12 @@ N-01..N-09 已全部完成；下表只记实际结果与证据，细节见各仓
 - 模板：`bdon/templates/ranking.html`，表格展示档位、点数、1h 增量、时速、相邻档差与
   每档采样时间；`missing` 档位显示“暂无采样”，`stale` 有警告条；活动窗口与采样时间按
   区服时区格式化。
-- 输出：`查榜` 图优先，渲染异常时自动改发原文本；当前线与实时快照共用同一模板。
-- 隐私：当前线采样本身不含玩家名；快照回退默认隐藏玩家名，配置
-  `ranking_show_names`（默认 `false`）才显示。
-- 验收：新增 `tests/test_ranking_image.py`（7 项，含页面 ≤150 KiB、无图标 data URI、
-  缺档/相邻档差、快照隐藏名字、图优先与文本兜底）；全套 `167 passed`。
+- 输出：`查榜` 图优先，图片最多 40 档并提示缩小范围；渲染异常/为空时改发最多 100 档文本。
+  当前线与快照共用模板；相邻档差是本档减上一展示档，遇缺档不跨档计算。
+- 隐私：当前线和文本兜底不带玩家身份；快照图默认隐藏玩家名，`ranking_show_names` 只显示姓名，
+  不显示玩家 ID。
+- 验收：`test_ranking_image.py` 覆盖图文降级、隐藏身份、顺序与缺档；最坏的 100 档输入生成
+  40 行，含字体和 JSON 的两条渲染路径最大约 1.56 MiB（A1/A2），并做了本地浏览器截图。
 - 未做：榜线历史曲线图（仍是文本摘要）；预测/订阅（P1）。
 
 **X-05 落地记录（2026-12-09）**：活动日历导入完成（插件仓库 v1.12.0）。
@@ -194,45 +192,72 @@ N-01..N-09 已全部完成；下表只记实际结果与证据，细节见各仓
   保持原样：`startAt > 0`、`endAt > startAt`。
 - 采样：`ActiveEvents` 已按 `ranking_enabled = 1` 过滤，导入 `rankingEnabled=false`
   的活动不会被采样。
-- 验收：新增 `tests/test_ranking_sync.py`（9 项，含字段映射、无日期跳过、零长度窗口、
-  指令路由、cloud 路径、管理员校验、全服同步与错误回报）；全套 `176 passed`。
+- 验收：`tests/test_ranking_sync.py` 覆盖字段、时区、无效窗口、管理员检查及单区服/全服；
+  帮助和非法后缀不触发导入。`TestPluginCloudContract/loopback` 用实际 Go handler 导入并
+  读回日历，确认禁榜活动不进入采样资格集合。
 
 **X-06 落地记录（2026-12-09）**：兼容行为第二批完成（插件仓库 v1.12.0）。
 
 - 选择器：`当期` / `上期` / `下期`（含繁体）与 `-1` / `+1` 相对偏移；`当期` 优先取
   进行中的活动，没有进行中时取最近的未开始活动，再退到最近结束的活动。
-- 覆盖：`查榜`、`榜线历史`、`查卡组`、`查活动`、`组卡`；越界或活动日历缺失时明确报错，
-  不会把选择器当成活动 ID 或歌曲 ID。
-- 输出规则：榜线统一为“图优先、文本兜底”（X-04）；组卡保持图失败转文本。
-- 帮助：`bdon/help.py`、`help.html`、插件 README、`DECK_USAGE` 同步新增写法。
-- 验收：新增 `tests/test_event_selector.py`（9 项）；全套 `185 passed`。
-- 8 条 Haruki 清单结论：`活动`/`榜线` 原本已有；`个人信息`/`打歌进度`/`卡牌列表`/`查bpm`
-  N-03 已落地；`sk线`/`挑战组卡`/`长草组卡` N-03/N-06 已落地；本轮补事件选择器与
-  图优先输出，清单无剩余缺口。
+- 覆盖：`查榜`、`榜线历史`、`查卡组`、`查活动`、`组卡` 及其变体共用同一区服日历规则；
+  显式 ID 保留原有写法。越界或日历缺失时明确报错，不会把选择器当活动 ID 或歌曲 ID。
+- 输出与帮助：榜线图优先、文本兜底；组卡保留文本兜底与 Haneoka 署名。
+  `bdon/help.py`、`help.html`、插件 README 与 `DECK_USAGE` 都补充了写法。
+- 验收：`tests/test_event_selector.py` 用固定时钟回归各指令和异常分支，
+  `tests/test_help.py` 与 `tests/test_commands.py` 覆盖帮助和别名。§4.1 的 8 条清单已
+  覆盖（2 条原有、6 条补齐），额外支持 `sk线`；不注册裸 `sk`。
 
 **X-07 落地记录（2026-12-09）**：渲染中期优化完成（插件仓库 v1.12.0）。
 
-- M1 渲染结果 LRU：`bdon/render.py` 的 `RenderCache`，键 = 模板 + 规范化 context +
-  `resource_version` + 字体/图标指纹；帮助/图鉴 1800s、榜线 30s、资料卡 600s、详情/列表
-  600s、组卡结果与模拟抽卡 0（不缓存）。命中直接复用图片文件，A6 第二次静态页请求
-  0 次 t2i 调用。
-- M2 名片底图 data URI 按内容摘要缓存（8 份），省掉重复 PIL 重编码。
-- M3 `tests/build_font.py --region/--static-weight/--out-dir`：按区服收窄字符集；
-  实测 jp 可变子集 676,900 B（base64 902,536），jp 静态 400 356,916 B（base64 475,888），
-  全区服默认 1,165,300 B（base64 1,553,736）。运行时优先读取
-  `res/noto-subset.<region>.b64.txt`，默认仍用全区服可变字体（保留真实 600–800 字重）。
-- M4 详情页与组卡结果改 WebP q90；M5 两套后端共用 `screenshot_options()`，回退保留
-  请求 scale；M6 新增 12 项渲染测试，渲染相关测试已超过 A10 的 15 项下限。
-- 验收：`tests/test_render_cache.py` 12 项通过；全套 `197 passed`。
+- M1 渲染结果 LRU：最多 128 条/96 MiB，键包含规范化上下文、模板/截图选项、MasterData
+  代次及实际字体/图标指纹；帮助/图鉴 1800s、榜线 30s、资料卡与详情/列表 600s，组卡与
+  模拟抽卡不缓存。MasterData 热更新即使不改 `resource_version` 也让旧渲染失效。
+- M2 名片底图 data URI 按内容摘要缓存（8 份、4 MiB、10 分钟），重复读取不再做 PIL 转码。
+- M3 `tests/build_font.py --region/--static-weight/--out-dir`：实测 jp 可变子集 676,900 B
+  （base64 902,536 B），jp 静态 400 子集 356,916 B（base64 475,888 B），全区服默认
+  1,165,300 B（base64 1,553,736 B）。运行时优先读取 `res/noto-subset.<region>.b64.txt`；
+  默认仍用可变字体保留真实字重；静态字重检测需 `fonttools` 与 `brotli`。
+- M4 详情页与组卡结果从兼容的 PNG 截图转 WebP q90；缺编码器保留 PNG。M5 两套后端
+  共用 `screenshot_options()`，回退保留请求 scale。
+- M6 验收：`test_render_cache.py` 证实帮助与图鉴各自第二次请求在 100 ms 内、无额外
+  t2i 调用（A6），真实 MasterData 更新使旧缓存失效，两种产物可由 Pillow 解码。
+  渲染、预算与指标聚焦回归 66 项，超过 A10 的 15 项下限。
+
+**X-08 本地落地记录（2026-12-09）**：cloud、ranking 与插件分别导出 Prometheus 指标。
+Cloud 指标用管理 Bearer；ranking 用独立私网监听；插件 opt-in，仅回环监听。标签仅含固定
+区服、provider、mode、status 或结果类别。`promtool` 验证 9 条告警能触发、正常时不触发；
+内网抓取配置见 [`deployment.md`](deployment.md#10-指标与告警)。`bash scripts/loadtest.sh`
+在 4.8 QPS 的本地合成负载下完成 288 请求，错误与 429 均为 0，p99 约 910 ms，4 次采样
+均落库；刻意打满组卡队列时只拒绝溢出提交，查询不受影响，队列可排空。真实账号/WASM/t2i 与 staging
+仍需独立受控复核；详见 [`capacity-test.md`](capacity-test.md)。
+
+**X-09 本地落地记录（2026-12-09）**：
+
+- 榜线回归：`TestSamplerHistoryFailedPollsDoNotBridgeGap` 验证失败轮询不能桥接断档；
+  保留 change/heartbeat、缺档与 `TestRankingLineCachesCanonicalRanks` 测试。
+- 限速/存储：`TestOpenPlatformLimiterRejectsDeadlineBeforeRequest` 验证超时无上游请求且槽位释放；
+  `TestCloudMemoryStoreBindingRoundTripSharesPool` 覆盖两个内存库 DSN 的共用池和绑定读写。
+- 渲染：`tests/test_render_budget.py` 的 40/100/500/2000 份合成命中走实际模板、内嵌字体
+  与 JSON 序列化；最多 40 条，最大 1,726,030 B，20 卡页 88,593 B，同一图标只内嵌一次。
+- 跨仓库：[`scripts/check-plugin-contract.sh`](../scripts/check-plugin-contract.sh) 中真实
+  `CloudClient` 走临时 cloud/ranking HTTP 与 SQLite，验收鉴权、资料、存档导入/读/刷新、
+  日历、当前线/历史、禁用与旧端点回退；只使用合成数据。插件 283 项通过，干净检出
+  282 项通过、1 项因未下载样例 MasterData 跳过。
+- CI：`scripts/check.sh`、Go 构建与 `go test -race -count=1 ./...` 本地通过（Windows 上
+  临时为 race 使用 cgo/LLVM MinGW）；Node v22.23.5 worker 24/24。现有 Linux CI 保持不变；
+  新增可选手动 `Plugin contract` 工作流，固定已审阅的插件 SHA，本次未触发远端工作流。
 
 **Next 阶段出口（90 天检查表）**：
 
-- [ ] 榜线 `line`/`history`/`events`/`health` 在 staging 可用，P0 验收全过。
-- [ ] 插件能用新端点出文本并在 502/503/504 时回退旧端点；图可选。
-- [ ] 渲染静态页有缓存命中；列表体积预算进测试。
-- [ ] 指标可抓取，至少 3 条告警；压测报告完成。
-- [ ] 8 条 Haruki 清单全部有结论（已有 2 条、6 条实际缺口落地或明确不做）。
-- [ ] `docs/api.md`、`docs/architecture.md`、`docs/deployment.md`、插件 README/CHANGELOG 同步。
+- [x] 本地榜线 P0 回归、`line`/`history`/`events` 合成联调通过。
+- [x] 插件新端点图文输出、502/503/504 旧端点回退、400/404 不回退均有回归。
+- [x] 帮助与图鉴渲染缓存命中，列表体积预算在干净检出可测。
+- [x] 本地指标可以抓取，9 条告警通过测试，2× 峰值合成容量报告已记录。
+- [x] 8 条 Haruki 清单全部有结论（2 条原有、6 条补齐）。
+- [x] `docs/api.md`、`docs/architecture.md`、`docs/deployment.md`、插件 README/CHANGELOG 同步。
+- [ ] staging 验证 `line`/`history`/`events`/`health`、真实账号采样与查询并行不超预算、
+  WASM/t2i 长时负载和渲染事件循环延迟；本地合成测试不能代替这一门禁。
 
 ### 2.4 Later（90–180 天）
 
@@ -301,19 +326,20 @@ Later 不是日历承诺，而是**门禁驱动**：每项开始前先记录触�
 
 ### 4.1 第一步：别名（Now）
 
-**范围**：只给**已实现**的能力加别名。按 `comparison-haruki.md` §4.8 的 8 条清单，`活动`（`bdon/constants.py:355`）与 `榜线`（`bdon/constants.py:485`）已是现有触发词，实际缺口 6 条：`卡牌列表`、`查bpm`、`打歌进度`、`个人信息`、`挑战组卡`、`长草组卡`。N-03 已于 2026-12-09 落地前 4 条（`个人信息`/`打歌进度`/`卡牌列表`/`查bpm`）；剩余 `sk线`/`挑战组卡`/`长草组卡` 需要额外防误吞判断或新 kind，不强行塞进别名批次。
+**范围**：只给**已实现**的能力加别名。`comparison-haruki.md` §4.8 的 8 条清单中，`活动`/`榜线`
+原本已有，另 6 条已在 Now 补齐；`sk线` 是清单外额外兼容的触发词，不注册裸 `sk`。
 
 | Haruki 写法 | 我们的 kind | 状态 | 备注 |
 |---|---|---|---|
-| `个人信息` | `profile` | 已落地（2026-12-09） | 已有 `查资料` 能力 |
-| `打歌进度` | `song_progress` | 已落地（2026-12-09） | 已有进度查询 |
-| `卡牌列表` | `card` | 已落地（2026-12-09） | 已有 `查卡` |
-| `sk线` | `ranking` | 未落地 | 与已有 `榜线` 同义；裸 `sk` 易误吞，需先定前缀策略 |
-| `挑战组卡` | `deck_challenge` | 未落地（依赖 N-06） | 需要默认 `goal.kind=challenge` |
-| `长草组卡` | `deck_power` | 未落地（依赖 N-06） | 需要默认 `goal.kind=power` |
-| `查bpm` | `song` | 已落地（2026-12-09） | 输出为歌曲详情图，不是纯文本 |
-
-> `活动`/`榜线` 不是别名缺口：`bdon/constants.py:355` 已有 `"活动": "event"`，`:485` 已有 `"榜线": "ranking"`；真正缺的是 `当期/上期/下期/-1/+1` 选择器与 Haruki 风格写法，选择器放到 §4.2 与 X-06。
+| `活动` | `event` | 原有 | X-06 补相对选择器 |
+| `榜线` | `ranking` | 原有 | 与 `查榜` 同义 |
+| `个人信息` | `profile` | 已落地 | 已有 `查资料` 能力 |
+| `打歌进度` | `song_progress` | 已落地 | 已有进度查询 |
+| `卡牌列表` | `card` | 已落地 | 已有 `查卡` |
+| `挑战组卡` | `deck_challenge` | 已落地 | 默认 `goal.kind=challenge` |
+| `长草组卡` | `deck_power` | 已落地 | 默认 `goal.kind=power` |
+| `查bpm` | `song` | 已落地 | 输出歌曲详情图，不是纯文本 |
+| `sk线` / `sk線` | `ranking` | 额外兼容 | 与 `榜线` 同义 |
 
 **护栏**：
 
@@ -379,14 +405,15 @@ Later 不是日历承诺，而是**门禁驱动**：每项开始前先记录触�
 
 | 项 | 动作 | 说明 | 验收 | 事项 |
 |---|---|---|---|---|
-| M1 | 插件内渲染结果 LRU | 键 = `template + 规范化 context + masterdata_version + 资源/字体版本`；TTL 按页面类型 | 静态页第二次请求 0 次 t2i 调用（A6） | X-07 |
-| M2 | 名片底图 data URI 与 PNG 一起缓存 | 省掉每页 27–54 ms 的 PIL 重编码 | 重复查资料不重编码 | X-07 |
-| M3 | 字体子集按部署区服重建 + 去掉可变轴 | 1.16 MB → 估计 0.5–0.7 MB | 页面字符不缺；体积测量 | X-07 |
-| M4 | 详情页/组卡页 PNG → WebP q90 | 实测同图 427 KB → 145 KB（2.9×） | 下游可解码；体积下降 | X-07 |
-| M5 | 统一 `_screenshot_options`，回退传 requested scale | 两套后端行为一致 | 选项对比测试 | X-07 |
-| M6 | 补 R-14 的 6 个测试 | 体积/图标去重/上限/超时/字体降级 | A10 ≥15 个渲染测试 | X-07 |
+| M1 | 插件内渲染结果 LRU | 键 = 模板 + 规范化上下文/截图选项 + MasterData 代次 + 实际资源/字体指纹 | 静态页第二次请求 0 次 t2i 调用（A6） | X-07 |
+| M2 | 名片底图 data URI 按内容摘要缓存 | 有界缓存，省去重复 PIL 解码/转码 | 重复查资料不重编码 | X-07 |
+| M3 | 字体子集按部署区服重建 | 默认可变，静态字重可选；大小见 X-07 实测 | 合成字体生成与字重回归 | X-07 |
+| M4 | 详情页/组卡页 PNG → WebP q90 | 本地转码；无法编码时保留 PNG | 两种产物均可解码 | X-07 |
+| M5 | 共用 `screenshot_options()`，回退保留请求 scale | 两套后端行为一致 | 选项对比测试 | X-07 |
+| M6 | 补 R-14 的渲染回归 | 体积/图标去重/上限/超时/字体降级 | A10 ≥15 个渲染测试 | X-07/X-09 |
 
-**缓存失效规则**：`masterdata_version` 变化使详情页缓存失效；字体/图标版本变化使全部缓存失效；榜线缓存 30–60 秒；资料卡 10 分钟；卡面/曲绘 24 小时。不要用“完整 TTL”回填热点键（与 cloud L2 的剩余 TTL 语义一致，`internal/cache/cache.go:120-125`）。
+**缓存失效规则**：MasterData 代次变化使对应区服页面失效；实际字体/图标内容变化不会
+复用旧结果。榜线缓存 30 秒，帮助/图鉴 30 分钟，资料卡及详情/列表 10 分钟；组卡和模拟抽卡不缓存。
 
 ### 5.3 独立渲染服务（Later，指标驱动）
 
@@ -439,24 +466,18 @@ Later 不是日历承诺，而是**门禁驱动**：每项开始前先记录触�
 
 ### 6.3 可观测性
 
-**现状**：`/healthz` 不碰 DB；`/readyz` Ping SQLite；`/v1/status` 暴露缓存/队列/上游计数；请求日志只有 method/path/status/duration（`internal/httpapi/middleware.go:18-58`、`internal/service/service.go:102-115`）。本次未发现 Prometheus 导出或告警配置。
+`/healthz` 不访问 DB；`/readyz` 检查 SQLite；`/v1/status` 返回缓存、队列和上游状态。
+X-08 在此之外提供 Prometheus 文本指标：
 
-**要补的指标**（命名在实现前定稿，避免和现有字段冲突）：
+- Cloud：L1/L2 命中/未命中与 L1 容量，组卡队列深度、容量、活跃/失败与执行耗时，上游
+  请求/错误/HTTP 响应/429、回退与熔断，以及 ranking 代理状态；`/metrics` 需管理 Bearer。
+- Ranking：采样与上游尝试、落后周期、缺口、落库样本与逻辑库大小，只在独立私网监听暴露。
+- 插件：渲染成功/失败、耗时计数、结果缓存命中/未命中；可选回环监听，不含用户标识。
 
-- 缓存：命中/未命中、L1/L2 命中、条目数、字节数；
-- 上游：按 upstream/mode 的请求数、错误数、429 数、回退数、熔断状态；
-- 组卡：队列深度/容量、活跃数、失败数、任务耗时；
-- ranking：采样延迟、失败率、缺口、预测拒绝原因；
-- 插件/渲染：渲染失败数、渲染耗时、缓存命中率（插件侧上报或日志聚合）。
-
-**告警**（阈值先按 `comparison-haruki.md` §6.4.5，运行两周后校准）：
-
-- 组卡队列深度 >80% 容量；
-- 上游 429 率 >5%；
-- 回退率 >20%；
-- 渲染失败率 >5%；
-- `/readyz` 连续失败；
-- ranking 采样延迟超过 2 个采样周期。
+[`deploy/prometheus/alerts.yml`](../deploy/prometheus/alerts.yml) 含队列 >80%、上游 HTTP 429 率
+超过 5%、回退或熔断绕过 >20%、渲染失败 >5%、cloud 持续未就绪、采样落后 >2 周期，以及榜线
+上游错误、容量、抓取失败。测试和抓取边界见 [`deployment.md`](deployment.md#10-指标与告警)；
+上线两周后按实测量校准阈值，预测拒绝原因留到 L-01。
 
 **日志**：只记录 `request_id`、`upstream`、`status`、`code`、耗时、计数；不记录 `Authorization`、key/token、存档 `_player`、完整请求体（`AGENTS.md` §6.2）。
 
@@ -464,35 +485,25 @@ Later 不是日历承诺，而是**门禁驱动**：每项开始前先记录触�
 
 | 项 | 现状/预算 | 依据 |
 |---|---|---|
-| 上游 | 单账号约 1 req/s；10k 注册/2k DAU 估算峰值上游 0.24–0.48 QPS | `docs/architecture.md:113-138` |
-| 榜线采样 | 0.25 rps 令牌桶；gateway-only；最后冲刺期限流跳过并记录 | `ranking-service.md` §2.5、§8.4 R3 |
-| 组卡 | cloud 并发不大于 worker 的 `HANEOKA_WORKER_CONCURRENCY`（worker 内部读 `WORKER_CONCURRENCY`），让突发在 cloud 排队 | `docs/deployment.md:78-83`、`worker/src/config.mjs:51` |
-| 渲染 | 全局 `Semaphore(2~4)` + 每用户节流 | `rendering.md` §5.3 |
+| 上游 | 单账号约 1 req/s；10k 注册/2k DAU 估算峰值上游 0.24–0.48 QPS | `architecture.md` 容量模型 |
+| 榜线采样 | 默认 0.25 rps 独立令牌桶；gateway-only；与 cloud 共用账号时仍竞争额度 | `ranking-service.md` §2.5、§8.4 R3 |
+| 组卡 | cloud 并发不大于 worker 的 `HANEOKA_WORKER_CONCURRENCY`（worker 内部读 `WORKER_CONCURRENCY`），让突发在 cloud 排队 | `deployment.md`、`worker/src/config.mjs` |
+| 渲染 | 本地结果 LRU；全局并发队列等改动留到有部署指标后 | `rendering.md` §5.2/§5.3 |
 
-**压测**：至少覆盖 2× 预期峰值；报告含 p50/p95/p99、错误率、429 率、队列深度、缓存命中率。没有压测报告，不上多实例、不调大队列。
+**压测**：已记录本地 [2× 入口峰值](capacity-test.md) 的延迟、错误、429、队列与缓存命中。
+该测试不模拟真实账号排队、WASM 或 t2i，不据此扩大队列或上多实例。
 
 ### 6.5 CI
 
-**现状**：`.github/workflows/ci.yml` 两个 job：`go-cloud`（`go vet` → `gofmt -l .` → `go test -race -count=1`）与 `haneoka-worker`（Node 22，`node --test "test/*.test.mjs"`）。`bash scripts/check.sh` 跑 fmt/vet/test + worker，但**不跑**插件测试和 `-race`（`AGENTS.md` §8）。
-
-**要补**：
-
-- ranking 包测试（采样 diff、缺口、排序去重）；预测/订阅测试随 L-01/L-02 补；
-- 限速测试（limiter 非 nil、间隔）；
-- `:memory:` 用例（当前无覆盖，`AGENTS.md` §4.8/§7.5）；
-- 渲染体积预算测试（A1–A4）；
-- 跨仓库插件契约测试：定时或手动触发，checkout 插件仓库跑 `pytest`；需要凭据时不要写进日志。
+`.github/workflows/ci.yml` 保留 `go-cloud`（vet、格式、race）与 `haneoka-worker`（Node 22）。
+`bash scripts/check.sh` 不跑插件或 race；告警有独立测试工作流。可选的跨仓库
+`Plugin contract` 手动工作流固定审阅过的插件 SHA；未公开的提交用本地脚本验证，
+前置条件见 [`deployment.md`](deployment.md#11-跨仓库契约验证)。
 
 ### 6.6 测试
 
-| 缺口 | 补什么 | 验收 |
-|---|---|---|
-| 榜线缓存键未排序 | `[10,1,100]` vs `[1,10,100]` 同一上游调用 | `go test ./internal/service` |
-| 上游 limiter 恒 nil | `UPSTREAM_RPS` 配置后非 nil；假上游观测间隔 | `internal/upstream` 测试 |
-| `:memory:` 无覆盖 | 读写同一个 `*sql.DB` | `internal/store` 新增用例 |
-| ranking 采样/缺口 | 假 gateway、固定时钟、临时 SQLite | `ranking-service.md` §8.1 |
-| 渲染体积/图标/上限 | A1–A4、A7、A8 | 插件 pytest |
-| 别名/参数/help | 每个别名匹配、`parse_rank_spec`、27 个 kind 有 help 或明确豁免（22 个 `KIND_COMMANDS` 键全部覆盖） | 插件 pytest |
+本地排序去重、限速间隔/超时、`:memory:`、ranking 变化/心跳/缺口、渲染预算、别名/参数/help
+回归详见 §2.3；预测与订阅测试随 L-01/L-02 补。
 
 ---
 
