@@ -5,10 +5,14 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
+
+	"hotarubot/ournotes-cloud/internal/model"
+	"hotarubot/ournotes-cloud/internal/service"
 )
 
 type contextKey string
@@ -23,7 +27,7 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				slog.Error("panic in HTTP handler", "request_id", requestIDFrom(r), "panic", recovered)
+				slog.Error("panic in HTTP handler", "request_id", requestIDFrom(r), "panic_type", fmt.Sprintf("%T", recovered))
 				writeJSONError(w, http.StatusInternalServerError, "internal", "internal server error")
 			}
 		}()
@@ -51,7 +55,7 @@ func (s *Server) logging(next http.Handler) http.Handler {
 		slog.Info("http request",
 			"request_id", requestIDFrom(r),
 			"method", r.Method,
-			"path", r.URL.Path,
+			"route", r.Pattern,
 			"status", sw.status,
 			"duration_ms", time.Since(start).Milliseconds(),
 		)
@@ -65,6 +69,52 @@ func (s *Server) auth(next http.Handler) http.Handler {
 			return
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+type scopePolicy int
+
+const (
+	metadataScope scopePolicy = iota
+	privateScope
+	privateJobLookup
+)
+
+// A scope only identifies who the trusted app is acting for. The service
+// still has to verify independent save ownership for every private request.
+func (s *Server) bdonScope(next http.HandlerFunc, policy scopePolicy) http.Handler {
+	authenticated := s.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var scope model.RequestScope
+		present := false
+		for name, target := range map[string]*string{
+			"X-BDON-Platform": &scope.Platform, "X-BDON-Sender": &scope.Sender,
+			"X-BDON-Region": &scope.Region, "X-BDON-Audience": &scope.Audience,
+		} {
+			values := r.Header.Values(name)
+			if len(values) == 0 {
+				continue
+			}
+			present = true
+			if len(values) != 1 || values[0] == "" || strings.Contains(values[0], ",") {
+				writeError(w, r, service.ErrProofRequired)
+				return
+			}
+			*target = values[0]
+		}
+		if (present || policy != metadataScope) && !scope.Valid() ||
+			policy != metadataScope && scope.Audience != "private" ||
+			policy == privateScope && scope.Region == "" {
+			writeError(w, r, service.ErrProofRequired)
+			return
+		}
+		if present {
+			r = r.WithContext(service.WithRequestScope(r.Context(), scope))
+		}
+		next(w, r)
+	}))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		authenticated.ServeHTTP(w, r)
 	})
 }
 

@@ -18,11 +18,13 @@ Authorization: Bearer <CLOUD_API_KEY>
 |---|---|
 | 400 | 参数/请求体不合法 |
 | 401 | Bearer 缺失或错误 |
-| 404 | 玩家/绑定/存档/任务不存在 |
-| 429 | 上游限流或组卡队列已满；带 `Retry-After` |
+| 403 | 私有范围、属主证明或版本不匹配（`proof_required`）；也用于部分运维鉴权错误 |
+| 404 | 公开资源不存在，或已经核验属主但没有可用存档 |
+| 429 | 上游限流或组卡队列已满；已知等待时间带 `Retry-After` |
+| 499 | 调用方取消请求（`request_canceled`） |
 | 502 | 上游协议/传输失败 |
-| 503 | 上游维护/未配置/游戏会话不可用 |
-| 504 | 上游超时 |
+| 503 | 上游或属主核验服务不可用、未配置或游戏会话不可用 |
+| 504 | 上游或请求超时（如本地请求的 `request_timeout`） |
 
 ## 查询
 
@@ -78,29 +80,76 @@ Authorization: Bearer <CLOUD_API_KEY>
 
 `tab`：`ALL` / `OPENING_EVENTS` / `BUG`。
 
-## 绑定
+## 绑定（公开资料元数据）
+
+绑定只是发送者保存的公开资料书签。填充 `playerId` / `displayName` 的公开资料查询、应用 Bearer、
+Open Platform 开发者密钥或 `saves:read` 授权均不证明聊天发送者拥有存档。
+
+受信客户端对新绑定使用 `X-BDON-Platform: bot:<28 位十六进制>`（稳定的适配器/Bot 命名空间）
+和 `X-BDON-Sender`（稳定且非空，不得使用 `default`）。创建、删除必须携带区服头
+`X-BDON-Region: tw|jp|en|kr`；列表带该头时只查该服，省略时只查该发送者的全部区服。
+元数据不要求私聊或独立存档证明。使用任一 `X-BDON-*` 范围头时，不匹配的请求返回
+403 `proof_required`，不会带出别的发送者或区服的绑定。
+
+为兼容旧客户端，未带这四个头的请求仍可创建、列出、删除非 `bot:` 命名空间的旧公开元数据；
+不得据此触碰 `bot:` 行（按 ID 删除时与不存在一样返回 404），也不能访问下述私有接口。
 
 ### `POST /v1/bindings`
 
 ```json
-{"platform":"qq","platformUserId":"12345","region":"tw","profileId":"21119987976"}
+{"platform":"bot:0123456789abcdef0123456789ab","platformUserId":"sender","region":"tw","profileId":"21119987976"}
 ```
 
-会尽力读取公开 profile 填充 `playerId`/`displayName`；404 会拒绝绑定，
-上游临时不可用时仍允许绑定。相同用户在同区服换绑会保留绑定 ID、推进内部代次，
-不继承旧目标的存档。存档导入不会改写这些公开字段。
+`platform` / `platformUserId` 必须与范围头完全一致，规范化后的 `region` 必须等于区服头。会尽力
+读取公开 profile 填充 `playerId` / `displayName`；404 会拒绝绑定，上游临时不可用时仍允许。相同
+发送者同服换绑保留绑定 ID、推进内部代次，不继承旧目标的存档。导入不会改写公开字段。
 
 ### `GET /v1/bindings/{platform}/{userId}`
 
+路径中的平台和发送者必须与范围头完全一致。路径尾段 `save-access` 保留给下述私有接口。
+
 ```json
-{"bindings":[{"id":1,"platform":"qq","platformUserId":"12345","region":"tw","profileId":"21119987976"}]}
+{"bindings":[{"id":1,"platform":"bot:0123456789abcdef0123456789ab","platformUserId":"sender","region":"tw","profileId":"21119987976"}]}
 ```
 
 ### `DELETE /v1/bindings/{bindingId}`
 
-204；同时删除该绑定的存档快照。
+按 ID 与平台、发送者、区服同时匹配；成功返回 204，级联删除该绑定的存档快照，使旧组卡任务不可见。
+解绑不代表在 Open Platform 撤销授权。
 
-## 存档 / 卡池
+## 私有接口：属主核验、存档及组卡任务
+
+除应用 Bearer 外，下述 `save-access`、导入、库存、进度、组卡创建和查询需要：
+
+```http
+X-BDON-Platform: bot:0123456789abcdef0123456789ab
+X-BDON-Sender: sender
+X-BDON-Region: tw
+X-BDON-Audience: private
+```
+
+`private` 是唯一允许的私有场景值，群聊/其他场景禁止。仅 `GET /v1/deck/jobs/{jobId}` 可以省略区服头，
+由服务端从该发送者的任务元数据确定；若显式给出区服，必须精确匹配。缺失、冲突或错误的范围、绑定或
+任务不匹配、没有属主证明及旧任务版本均返回相同的 403 `proof_required`，不确认对象是否存在。私有响应
+带 `Cache-Control: no-store`。
+
+应用身份由服务端配置 `OPEN_PLATFORM_CLIENT_ID`，不会采用请求头或 Bearer 的值作为应用标识。独立
+核验器须证明应用、Bot 命名空间、发送者、区服、公开资料 ID 与实际下载账号的关联，并给出可撤销、
+不可复用的证明版本。**目前没有文档支持的 StarMoe 终端用户回调，也没有生产核验器、签发接口或配置
+旁路。部署默认只提供公开查询和绑定元数据，配置 Client ID、开发者密钥或邀请链接不解除私有限制。**
+
+### `GET /v1/bindings/{bindingId}/save-access`
+
+已核验时返回 200（不解密或下载存档）：
+
+```json
+{"bindingId":1,"region":"tw","profileId":"21119987976","generation":1,"snapshotVersion":0,"proofVersion":"example-revision"}
+```
+
+`bindingId`、`generation`、`snapshotVersion` 是整数；`proofVersion` 是非空、不透明且非密钥的字符串。
+仅此接口以 `snapshotVersion: 0` 表示当前没有可用快照（包括只有旧版或旧证明的快照）。每次成功导入
+推进快照版本。导入、库存、进度的成功响应具有同样的身份和版本字段；组卡任务有 `bindingId`、`region`
+和三个版本字段，不带 `profileId`。发送私有结果前客户端可再次读取 `save-access` 并检查版本一致。
 
 ### `POST /v1/saves/import`
 
@@ -108,16 +157,20 @@ Authorization: Bearer <CLOUD_API_KEY>
 {"bindingId":1}
 ```
 
-后端用 `saves:read` 从 StarMoe Open Platform 下载 gzip 存档，解析 `_player`，
-加密落库，返回摘要：
+核验通过后，后端才用 `saves:read` 从 StarMoe Open Platform 下载已验证账号的 gzip 存档，
+核对 `_player._profileId`，加密落库，返回摘要：
 
 ```json
 {
+  "bindingId":1,
   "region":"tw",
   "profileId":"21119987976",
+  "generation":1,
+  "snapshotVersion":1,
+  "proofVersion":"example-revision",
   "name":"玩家名",
   "saveServer":"intl",
-  "accountId":"21119987976",
+  "accountId":"51",
   "sha256":"...",
   "importedAt":"2026-12-07T10:00:00Z",
   "counts":{"_memberCards":123,"_supportCards":45},
@@ -128,24 +181,30 @@ Authorization: Bearer <CLOUD_API_KEY>
 }
 ```
 
-`profileId` 是绑定时使用的下载目标，`accountId` 是存档里的账号标识（不存在则为空），两者不能互换。
-原始 `_player` 不返回；它用 AES-256-GCM 加密存储。下载期间换绑或解绑，
-旧请求不能写入新绑定，返回 `409 binding_changed`；请重新读取当前绑定后再操作。
-缺少来源记录的旧快照不能复用，须重新导入。
+`profileId` 是公开绑定目标，`accountId` 是核验器确认、且从下载内容再次核对的实际账号；两者不能互换。
+下载内容缺少账号或账号不一致返回 502 `invalid_save`，不会覆盖旧快照。原始 `_player` 不返回，只以
+AES-256-GCM 密文落库。下载期间换绑、解绑、证明失效或快照被并发替换时，旧请求无法写入当前绑定，
+返回 `403 proof_required`；请重新检查 `save-access`。旧版缺失属主证明的密文不会在迁移时被解密或
+补发证明；必须在获得有效证明后重新导入。
+
+上游 429/超时分别返回 `429 save_rate_limited`（可带 `Retry-After`）/`504 save_timeout`。平台 404 返回
+`404 save_unavailable`，不代表已确认不存在、无权或被撤销；其他不可取得的下载返回 502 或 503
+`save_unavailable`。独立核验服务若明确不可用、限流或超时，分别返回 `503 proof_unavailable`、
+`429 proof_rate_limited` 或 `504 proof_timeout`，均不会放行。
 
 ### `GET /v1/inventory/{bindingId}`
 
-返回同一份摘要。
+返回当前已核验快照的同一份摘要，不读取密文。已有证明但没有可用快照时返回 404 `not_found`。
 
 ### `GET /v1/saves/progression/{bindingId}?autoImport=1&refresh=0`
 
-从加密存档解密提取角色经验、歌曲通关/FC/AP、高分评级、持有卡与激奏进度摘要（用于渲染 1160×688 资料卡与歌曲进度页），不返回原始 `_player`。`autoImport=1` 时若本地尚无存档会自动触发一次导入；`refresh=1` 时强制重新拉取。
+从加密存档解密提取角色经验、歌曲通关/FC/AP、高分评级、持有卡与激奏进度摘要（用于渲染 1160×688 资料卡与歌曲进度页），不返回原始 `_player`。`autoImport=1` 时若无合格快照会自动触发一次核验后的导入，`refresh=1` 时强制重新拉取；它们都不放宽核验。两者均未开启且没有可用快照时返回 404 `not_found`。
 
 ## 开放平台授权
 
 ### `GET /v1/openplatform/invite`
 
-返回存档授权邀请链接；Client ID 只出现在 URL 里，Secret 不会返回。
+`Client ID` 为公开应用标识，Secret 不会返回。邀请链接用于授予开发者下载权限，不核验聊天发送者或存档属主。
 
 ```json
 {
@@ -226,9 +285,10 @@ Authorization: Bearer <CLOUD_API_KEY>
 返回 202 + 任务：
 
 ```json
-{"id":"...","status":"queued","bindingId":1,"region":"tw","eventId":4}
+{"id":"...","status":"queued","bindingId":1,"region":"tw","eventId":4,"generation":1,"snapshotVersion":1,"proofVersion":"example-revision"}
 ```
 
+创建必须有当前已核验的快照；以当前绑定代次、快照版本和证明版本写入任务，队列入口不读 BLOB。
 任务进入有界队列，由 `DECK_MAX_CONCURRENT` 个 worker 并发消费；队列容量为
 `DECK_QUEUE_SIZE`（默认 `max(16, 并发数 × 8)`）。队列已满时返回
 429 `deck_queue_full`，带 `Retry-After: 5`，任务标记为 `failed`。
@@ -240,8 +300,9 @@ Authorization: Bearer <CLOUD_API_KEY>
 
 ### `GET /v1/deck/jobs/{jobId}`
 
-返回 `queued` / `running` / `done` / `failed` / `unavailable`。`done` 时
-`result` 是 worker 的精简结果：
+确认当前发送者、绑定代次、快照和证明版本与任务一致后，才返回
+`queued` / `running` / `done` / `failed` / `unavailable`；否则统一返回 403 `proof_required`。
+计算前与写入结果前均重校验，过期任务的结果不再保存或提供。`done` 的 `result` 是 worker 精简结果：
 
 ```json
 {
@@ -270,8 +331,7 @@ Authorization: Bearer <CLOUD_API_KEY>
 }
 ```
 
-`failed` 时带 `error`；如果 worker 已返回结构化错误，`result.errors` 里也有
-原始 `haneoka-...` 诊断。
+`failed` 时带固定的 `error`；worker 繁忙、超时或不可用给不同提示，不透传原始诊断、请求或存档。
 
 ## 运维
 

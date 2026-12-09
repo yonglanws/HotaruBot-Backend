@@ -29,46 +29,64 @@ type Store interface {
 	GetBindingByUser(ctx context.Context, platform, userID, region string) (model.Binding, error)
 	ListBindings(ctx context.Context, platform, userID string) ([]model.Binding, error)
 	CountBindings(ctx context.Context) (int, error)
-	DeleteBinding(ctx context.Context, id int64) error
-	UpsertSaveImport(ctx context.Context, binding model.Binding, playerBlob []byte, summary model.InventorySummary) error
-	GetSaveImport(ctx context.Context, binding model.Binding) (playerBlob []byte, summary model.InventorySummary, err error)
+	DeleteBinding(ctx context.Context, id int64, scope *model.RequestScope) error
+	SaveVersions(ctx context.Context, snapshot model.SaveSnapshot) (current, eligible int64, err error)
+	UpsertSaveImport(ctx context.Context, snapshot model.SaveSnapshot, expectedVersion int64, playerBlob []byte, summary model.InventorySummary) (int64, error)
+	GetSaveSummary(ctx context.Context, snapshot model.SaveSnapshot) (model.InventorySummary, error)
+	GetSaveImport(ctx context.Context, snapshot model.SaveSnapshot) (playerBlob []byte, summary model.InventorySummary, err error)
 	CountSaveImports(ctx context.Context) (int, error)
-	CreateDeckJob(ctx context.Context, job model.DeckJob) error
-	UpdateDeckJob(ctx context.Context, id, status string, result json.RawMessage, jobErr string) error
+	CreateDeckJob(ctx context.Context, job model.DeckJob, snapshot model.SaveSnapshot) error
+	StartDeckJob(ctx context.Context, id string, snapshot model.SaveSnapshot) error
+	FailDeckJob(ctx context.Context, id, jobErr string) error
+	SaveDeckResult(ctx context.Context, id string, snapshot model.SaveSnapshot, result json.RawMessage) error
 	FailStaleDeckJobs(ctx context.Context, message string) (int64, error)
 	PurgeDeckJobs(ctx context.Context, before time.Time, keep int) (int64, error)
-	GetDeckJob(ctx context.Context, id string) (model.DeckJob, error)
+	LookupDeckJob(ctx context.Context, id string, scope model.RequestScope) (model.DeckJobRef, error)
+	GetDeckJob(ctx context.Context, id string, snapshot model.SaveSnapshot) (model.DeckJob, error)
 }
 
 type deckTask struct {
-	jobID      string
-	binding    model.Binding
-	eventID    int64
-	songID     int64
-	difficulty string
-	goal       json.RawMessage
+	job      model.DeckJob
+	scope    model.RequestScope
+	snapshot model.SaveSnapshot
 }
 
 type Service struct {
-	cfg         config.Config
-	store       Store
-	cache       *cache.Cache
-	box         *secret.Box
-	upstream    upstream.Provider
-	ranking     *rankingclient.Client
-	worker      *http.Client
-	deckQueue   chan deckTask
-	deckActive  atomic.Int64
-	deckFailed  atomic.Uint64
-	deckRuns    atomic.Uint64
-	deckRunTime atomic.Uint64
-	deckCtx     context.Context
-	deckCancel  context.CancelFunc
-	deckWG      sync.WaitGroup
-	importGroup singleflight.Group
+	cfg           config.Config
+	store         Store
+	cache         *cache.Cache
+	box           *secret.Box
+	upstream      upstream.Provider
+	ranking       *rankingclient.Client
+	worker        *http.Client
+	deckQueue     chan deckTask
+	deckActive    atomic.Int64
+	deckFailed    atomic.Uint64
+	deckRuns      atomic.Uint64
+	deckRunTime   atomic.Uint64
+	deckCtx       context.Context
+	deckCancel    context.CancelFunc
+	deckWG        sync.WaitGroup
+	importGroup   singleflight.Group
+	ownerVerifier SaveOwnerVerifier
+}
+
+// SaveOwnerVerifier checks current, independently established ownership. It
+// must return ErrProofRequired if there is no usable grant, and must not reuse
+// a proof revision after revocation/regrant or a change of download target.
+// Implementations must be safe for concurrent use and must not trust caller
+// context or a successful download as evidence of ownership.
+type SaveOwnerVerifier interface {
+	VerifySaveOwner(context.Context, model.SaveOwnerSubject) (model.SaveOwnerGrant, error)
 }
 
 func New(cfg config.Config, st Store, c *cache.Cache, box *secret.Box, provider upstream.Provider) *Service {
+	return NewWithSaveOwnerVerifier(cfg, st, c, box, provider, nil)
+}
+
+// NewWithSaveOwnerVerifier accepts a trusted server-side dependency; there is
+// no production verifier wired while an independent proof source is unavailable.
+func NewWithSaveOwnerVerifier(cfg config.Config, st Store, c *cache.Cache, box *secret.Box, provider upstream.Provider, verifier SaveOwnerVerifier) *Service {
 	concurrency := cfg.DeckMaxConcurrent
 	if concurrency < 1 {
 		concurrency = 1
@@ -83,16 +101,20 @@ func New(cfg config.Config, st Store, c *cache.Cache, box *secret.Box, provider 
 		ranking = rankingclient.New(cfg.RankingBase, cfg.RankingAPIKey, cfg.RankingAdminKey, cfg.RankingClientTimeout)
 	}
 	s := &Service{
-		cfg:        cfg,
-		store:      st,
-		cache:      c,
-		box:        box,
-		upstream:   provider,
-		ranking:    ranking,
-		worker:     &http.Client{Timeout: 180 * time.Second},
-		deckQueue:  make(chan deckTask, queueSize),
-		deckCtx:    deckCtx,
-		deckCancel: deckCancel,
+		cfg:      cfg,
+		store:    st,
+		cache:    c,
+		box:      box,
+		upstream: provider,
+		ranking:  ranking,
+		// Never redirect a private worker request (which contains the raw save).
+		worker: &http.Client{Timeout: 180 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
+		deckQueue:     make(chan deckTask, queueSize),
+		deckCtx:       deckCtx,
+		deckCancel:    deckCancel,
+		ownerVerifier: verifier,
 	}
 	for i := 0; i < concurrency; i++ {
 		s.deckWG.Add(1)

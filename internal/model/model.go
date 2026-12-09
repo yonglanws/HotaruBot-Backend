@@ -2,11 +2,14 @@ package model
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // FlexibleInt64 accepts both JSON numbers and decimal strings. The game gateway
@@ -71,6 +74,35 @@ type Profile struct {
 	FavoriteMemberCard FavoriteMemberCard `json:"favoriteMemberCard"`
 }
 
+// RequestScope is asserted by the authenticated application, not by the save owner verifier.
+type RequestScope struct {
+	Platform string
+	Sender   string
+	Region   string
+	Audience string
+}
+
+func (s RequestScope) Valid() bool {
+	if len(s.Platform) != 32 || !strings.HasPrefix(s.Platform, "bot:") ||
+		s.Sender == "" || s.Sender == "default" || len(s.Sender) > 128 || !utf8.ValidString(s.Sender) || strings.TrimSpace(s.Sender) != s.Sender {
+		return false
+	}
+	if _, err := hex.DecodeString(s.Platform[4:]); err != nil {
+		return false
+	}
+	for _, r := range s.Sender {
+		if unicode.IsControl(r) || r == ',' {
+			return false
+		}
+	}
+	region, ok := NormalizeRegion(s.Region)
+	return s.Region == "" || ok && s.Region == region
+}
+
+func (s RequestScope) Private() bool {
+	return s.Valid() && s.Region != "" && s.Audience == "private"
+}
+
 // Binding maps one chat-platform user to one game profile in one region.
 type Binding struct {
 	ID             int64     `json:"id"`
@@ -84,9 +116,53 @@ type Binding struct {
 	Generation     int64     `json:"-"`
 }
 
-// InventorySummary is the small, cacheable view of a save. The raw player JSON
+// SaveOwnerSubject is the exact private target for which the verifier must
+// have independent evidence. AppID comes from server configuration.
+type SaveOwnerSubject struct {
+	AppID     string
+	Platform  string
+	Sender    string
+	Region    string
+	ProfileID string
+}
+
+type SaveOwnerGrant struct {
+	Subject           SaveOwnerSubject
+	DownloadAccountID string
+	ProofVersion      string
+}
+
+// SaveSnapshot pins a verified owner and an eligible snapshot, if one exists.
+// This is an internal storage selector; only SaveAccess/SaveRevision go on the wire.
+type SaveSnapshot struct {
+	BindingID  int64
+	Generation int64
+	Grant      SaveOwnerGrant
+	Version    int64
+}
+
+type SaveRevision struct {
+	Generation      int64  `json:"generation"`
+	SnapshotVersion int64  `json:"snapshotVersion"`
+	ProofVersion    string `json:"proofVersion"`
+}
+
+func (s SaveSnapshot) Revision() SaveRevision {
+	return SaveRevision{s.Generation, s.Version, s.Grant.ProofVersion}
+}
+
+type SaveAccess struct {
+	BindingID int64  `json:"bindingId"`
+	Region    string `json:"region"`
+	ProfileID string `json:"profileId"`
+	SaveRevision
+}
+
+// InventorySummary is the small derived view of a save. The raw player JSON
 // is encrypted separately and never returned by the API.
 type InventorySummary struct {
+	BindingID int64 `json:"bindingId"`
+	SaveRevision
 	Region           string         `json:"region"`
 	ProfileID        string         `json:"profileId"`
 	Name             string         `json:"name,omitempty"`
@@ -118,6 +194,8 @@ type OwnedCardProgress struct {
 // SaveProgression is the extracted progression summary from an encrypted save,
 // used to render player profile cards and song progress without returning raw _player.
 type SaveProgression struct {
+	BindingID int64 `json:"bindingId"`
+	SaveRevision
 	Region               string              `json:"region"`
 	ProfileID            string              `json:"profileId"`
 	AccountID            string              `json:"accountId"`
@@ -136,7 +214,16 @@ type SaveProgression struct {
 	MissionStageCounts   map[string]int      `json:"missionStageCounts"`
 }
 
+// DeckJobRef excludes every private result/status field. It is used to locate
+// the exact scoped snapshot before the payload can be read.
+type DeckJobRef struct {
+	BindingID int64
+	Region    string
+	SaveRevision
+}
+
 type DeckJob struct {
+	SaveRevision
 	ID         string          `json:"id"`
 	BindingID  int64           `json:"bindingId"`
 	Region     string          `json:"region"`

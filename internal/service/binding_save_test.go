@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,11 +18,11 @@ func TestRebindingRequiresFreshSave(t *testing.T) {
 	const second = "22222222222"
 	fake := &fakeProvider{profileJSON: []byte(`{"playerProfile":{"id":"public-player","name":"Public"}}`)}
 	fake.saveGzip = gzipJSON(t, map[string]any{"_player": map[string]any{"_profileId": 51, "_name": "Save", "_memberCards": []any{}}})
-	svc, _ := newTestService(t, fake)
-	ctx := t.Context()
+	svc, _ := newTestService(t, fake, fixtureGrant(first, "51"), fixtureGrant(second, "52"))
+	ctx := WithRequestScope(t.Context(), fixtureScope)
 	bind := func(profileID string) model.Binding {
 		t.Helper()
-		b, err := svc.CreateBinding(ctx, "test", "sender", "tw", profileID)
+		b, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", profileID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -76,14 +78,18 @@ func TestImportDoesNotGuessSaveAccount(t *testing.T) {
 	fake := &fakeProvider{saveGzip: gzipJSON(t, map[string]any{
 		"_player": map[string]any{"_memberCards": []any{}},
 	})}
-	svc, _ := newTestService(t, fake)
-	b, err := svc.CreateBinding(t.Context(), "test", "sender", "tw", "21111111111")
+	svc, _ := newTestService(t, fake, fixtureGrant("21111111111", "51"))
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	b, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", "21111111111")
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, err := svc.ImportSave(t.Context(), b.ID)
-	if err != nil || summary.AccountID != "" || summary.ProfileID != b.ProfileID {
+	_, err = svc.ImportSave(ctx, b.ID)
+	if !errors.Is(err, ErrSaveFormat) {
 		t.Fatalf("missing account identity must not be derived from the public profile: %v", err)
+	}
+	if n, err := svc.store.CountSaveImports(t.Context()); err != nil || n != 0 {
+		t.Fatalf("an unidentified save was committed: count=%d err=%v", n, err)
 	}
 }
 
@@ -91,9 +97,9 @@ func TestFailedImportPreservesCurrentSnapshot(t *testing.T) {
 	fake := &fakeProvider{saveGzip: gzipJSON(t, map[string]any{
 		"_player": map[string]any{"_profileId": 51, "_memberCards": []any{}},
 	})}
-	svc, _ := newTestService(t, fake)
-	ctx := t.Context()
-	b, err := svc.CreateBinding(ctx, "test", "sender", "tw", "21111111111")
+	svc, _ := newTestService(t, fake, fixtureGrant("21111111111", "51"))
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	b, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", "21111111111")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,13 +107,48 @@ func TestFailedImportPreservesCurrentSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fake.saveGzip = []byte("invalid gzip")
-	if _, err := svc.ImportSave(ctx, b.ID); !errors.Is(err, ErrSaveFormat) {
-		t.Fatalf("expected import to fail: %v", err)
+	for _, invalid := range [][]byte{
+		[]byte("invalid gzip"),
+		gzipJSON(t, map[string]any{"_player": map[string]any{"_profileId": 52, "_memberCards": []any{}}}),
+	} {
+		fake.saveGzip = invalid
+		if _, err := svc.ImportSave(ctx, b.ID); !errors.Is(err, ErrSaveFormat) {
+			t.Fatalf("expected import to fail: %v", err)
+		}
+		current, err := svc.Inventory(ctx, b.ID)
+		if err != nil || current.SHA256 != first.SHA256 || current.SaveRevision != first.SaveRevision {
+			t.Errorf("failed import replaced the eligible snapshot: %v", err)
+		}
 	}
-	current, err := svc.Inventory(ctx, b.ID)
-	if err != nil || current.SHA256 != first.SHA256 {
-		t.Errorf("failed import replaced the eligible snapshot: %v", err)
+}
+
+func TestPrivateDownloadErrorsAreDistinctAndRedacted(t *testing.T) {
+	grant := fixtureGrant("21111111111", "51")
+	fake := &fakeProvider{profileJSON: []byte(`{"playerProfile":{"id":"synthetic"}}`)}
+	svc, _ := newTestService(t, fake, grant)
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	b, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", grant.Subject.ProfileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const internal = "synthetic-upstream-diagnostic"
+	for _, tc := range []struct {
+		input  error
+		status int
+		code   string
+		after  time.Duration
+	}{
+		{&upstream.Error{Status: 429, Message: internal, RetryAfter: 7 * time.Second}, 429, "save_rate_limited", 7 * time.Second},
+		{&upstream.Error{Code: "timeout", Message: internal}, 504, "save_timeout", 0},
+		{&upstream.Error{Status: 404, Message: internal}, 404, "save_unavailable", 0},
+		{errors.New(internal), 502, "save_unavailable", 0},
+	} {
+		fake.err = tc.input
+		_, err := svc.ImportSave(ctx, b.ID)
+		var got *upstream.Error
+		if !errors.As(err, &got) || got.Status != tc.status || got.Code != tc.code || got.RetryAfter != tc.after || strings.Contains(got.Message, internal) {
+			t.Errorf("unexpected private failure; want %d %s", tc.status, tc.code)
+		}
 	}
 }
 
@@ -128,16 +169,27 @@ func (p pausedSaveProvider) Save(ctx context.Context, server, profileID string) 
 }
 
 func TestInFlightImportRequiresCurrentBinding(t *testing.T) {
-	for _, change := range []string{"unbind", "rebind"} {
+	for _, change := range []string{"unbind", "rebind", "revoke"} {
 		t.Run(change, func(t *testing.T) {
 			fake := &fakeProvider{
 				profileJSON: []byte(`{"playerProfile":{"id":"public-player","name":"Public"}}`),
 				saveGzip:    gzipJSON(t, map[string]any{"_player": map[string]any{"_profileId": 51, "_memberCards": []any{}}}),
 			}
-			svc, _ := newTestService(t, fake)
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			first, second := fixtureGrant("21111111111", "51"), fixtureGrant("22222222222", "52")
+			var revoked atomic.Bool
+			verifier := fixtureVerifierFunc(func(_ context.Context, subject model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+				if !revoked.Load() && subject == first.Subject {
+					return first, nil
+				}
+				if subject == second.Subject {
+					return second, nil
+				}
+				return model.SaveOwnerGrant{}, ErrProofRequired
+			})
+			svc := newFixtureService(t, testConfig(t), fake, verifier)
+			ctx, cancel := context.WithTimeout(WithRequestScope(t.Context(), fixtureScope), 5*time.Second)
 			defer cancel()
-			b, err := svc.CreateBinding(ctx, "test", "sender", "tw", "21111111111")
+			b, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", first.Subject.ProfileID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -151,11 +203,15 @@ func TestInFlightImportRequiresCurrentBinding(t *testing.T) {
 				t.Fatal("save request did not start")
 			}
 			var wantProfile string
-			if change == "unbind" {
+			switch change {
+			case "unbind":
 				err = svc.DeleteBinding(ctx, b.ID)
-			} else {
-				wantProfile = "22222222222"
-				_, err = svc.CreateBinding(ctx, "test", "sender", "tw", wantProfile)
+			case "rebind":
+				wantProfile = second.Subject.ProfileID
+				_, err = svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", wantProfile)
+			case "revoke":
+				wantProfile = first.Subject.ProfileID
+				revoked.Store(true)
 			}
 			close(p.release)
 			if err != nil {
@@ -163,8 +219,8 @@ func TestInFlightImportRequiresCurrentBinding(t *testing.T) {
 			}
 			select {
 			case err := <-done:
-				if !errors.Is(err, store.ErrBindingChanged) {
-					t.Errorf("expected a binding-change error, got %v", err)
+				if !errors.Is(err, ErrProofRequired) {
+					t.Errorf("stale import did not fail closed: %v", err)
 				}
 			case <-ctx.Done():
 				t.Fatal("save request did not return")

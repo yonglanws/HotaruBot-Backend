@@ -5,7 +5,7 @@
 - Haruki 式全功能：个人资料、榜线、卡组、名片、公告、组卡
 - 万级注册用户，单 bot
 - 自建 `moenotes-api` 查询网关
-- 存档走官方 StarMoe Box + 开放平台 `saves:read`
+- 存档下载只走官方 StarMoe Box + 开放平台 `saves:read`；没有独立属主核验时，仅启用公开资料相关功能
 - 图片渲染先用 `astrbot-t2i`（不在本仓库内）
 
 ## 组件
@@ -69,27 +69,39 @@ ranking 采样器 → moenotes-api gateway（只走 gateway，默认 0.25 rps）
 
 ### 绑定存档
 
+公开资料绑定与存档属主证明分离。`bot:` + 28 位十六进制是受信插件声明的稳定适配器/Bot 命名空间，
+和发送者、区服一道定位公开绑定；兼容的旧命名空间只保留公开元数据。应用 Bearer 只认证插件，
+`OPEN_PLATFORM_CLIENT_ID` 是服务端应用身份，不是聊天属主凭据。
+
 ```text
-用户：官方 StarMoe Box 上传存档 → bdon.moe
-用户：/open-platform?invite=<clientID> 授权
-插件 → cloud /v1/saves/import
-  → 开放平台 GET /saves/{intl|jp}/{accountId}
-  → gzip 解压 → _player
-  → 摘要 + AES-256-GCM 加密原文
-  → SQLite
+用户：StarMoe Box 上传存档 → bdon.moe，可在 Open Platform 给应用授权
+插件 → cloud GET /v1/bindings/{id}/save-access（私聊范围）
+  → 匹配当前绑定 → 独立核验（应用、Bot、发送者、区服、资料、下载账号、证明版本）
+  → 未核验或已失效：403 proof_required；不读存档或联系下载 API
+  → 已核验：只读快照版本，不读 BLOB
+插件 → cloud POST /v1/saves/import（同一私聊范围）
+  → 先核验 → 开放平台 GET /saves/{intl|jp}/{已核验账号}
+  → 解析 gzip，精确核对存档账号 → 摘要 + AES-256-GCM 密文
+  → 再核验 → SQLite 按绑定及预期快照版本条件提交
 ```
 
-**关键**：`moenotes-api` 没有存档接口；存档上传属于 `starmoe-api`。所以自建
-`moenotes-api` 不影响 Box 上传；Box 仍传官方 bdon.moe。
+**默认只提供公开功能。** StarMoe 开发者密钥、授权成功和公开资料无法证明聊天账号与下载账号的关联。
+没有已知可信的终端用户回调，因此生产不配置 `SaveOwnerVerifier`，也没有证书签发端点或运行时放行开关。
+只有离线测试注入精确的合成证明。证明必须可撤销，变更或重新授予时不能复用旧版本。
+
+`moenotes-api` 没有存档接口；Box 上传仍走官方 StarMoe 服务。私有读取先核验属主、当前绑定代次及
+快照/证明版本，再按同一身份和版本读取摘要或密文，返回前重校验。库存不会加载密文，进度只在内存解密。
+详见 [HTTP 契约](api.md#私有接口属主核验存档及组卡任务)。
 
 ### 组卡
 
 ```text
 插件 → cloud /v1/deck/jobs
-  → 检查 inventory 是否存在
-  → 建 job（SQLite）
-  → 入有界队列（DECK_QUEUE_SIZE，默认 max(16, 并发×8)）；满则 429 deck_queue_full
-  → DECK_MAX_CONCURRENT 个 worker 异步 POST {HANEOKA_WORKER_URL}/v1/recommend
+  → 核验属主；只检查当前快照的版本/资格（不读 BLOB）
+  → SQLite 条件写入，固定当前绑定代次、快照版本、证明版本
+  → 入有界队列（DECK_QUEUE_SIZE，默认 max(16, 并发×8)）；满则 429 deck_queue_full + Retry-After: 5
+  → DECK_MAX_CONCURRENT 个 worker 通过受同一版本约束的 SQLite 状态转换领取任务
+  → 重校验 → 读 BLOB 并解密 → 再核验后 POST {HANEOKA_WORKER_URL}/v1/recommend
        body: {region, profileId, eventId, songId, difficulty, goal, player}
   → worker:
        1. region → intl / jp
@@ -100,8 +112,8 @@ ranking 采样器 → moenotes-api gateway（只走 gateway，默认 0.25 rps）
        4. 线程池里的 DeckSolver 调 WASM
        5. 精简结果（队伍、综合力、得分、PT、加成、成员/支援 ID、
           成员 Lv/R/Sk 与支援 R）
-  → cloud 存 result → job done
-插件 → /v1/deck/jobs/{id} 查询
+  → 再核验，按当前绑定/快照和任务版本条件写入精简结果；失效则丢弃
+插件 → /v1/deck/jobs/{id}：先按发送者定位任务版本 → 核验当前存档 → 再读状态/结果
 ```
 
 worker 启动时从 `bdon.moe/haneoka-team-engine/runtime.json` 和
@@ -176,10 +188,10 @@ burst 为 1 意味着请求间隔不小于 `1/RPS`；等待受 `ctx` 控制，ct
 
 SQLite WAL，四张表：
 
-- `bindings`：平台用户 ↔ 区服 ↔ 资料 ID；同服换绑推进代次
-- `save_imports`：加密 `_player` + 摘要，记录下载目标与绑定代次
-- `cache`：TTL 缓存（JSON/图片）
-- `deck_jobs`：组卡任务
+- `bindings`：平台命名空间、发送者、区服 ↔ 公开资料 ID；同服换绑推进代次
+- `save_imports`：加密 `_player` + 摘要；记录绑定代次、公开资料、应用、下载账号、证明版本与快照版本
+- `cache`：TTL 缓存（JSON/图片）；不存私有快照或组卡结果
+- `deck_jobs`：组卡任务，固定绑定代次、快照和证明版本
 
 单实例足够 10k 用户；多实例时换 Postgres/Redis，并把 `cache` 换成共享缓存。
 
@@ -188,9 +200,10 @@ SQLite WAL，四张表：
 `bindings.go` / `saves.go` / `cache_store.go` / `deck_jobs.go`，`service.Store`
 是接口，换成 Postgres 时不需要改业务层。
 
-存档在 SQLite 写操作外下载、解析、加密，随后用同一条写语句校验当前绑定的代次、区服和
-下载目标。换绑后即使换回原对象，也不能使用旧代次；解绑级联删除快照。升级前无法确定
-来源的快照保留原密文，不继承代次；未核实的旧展示字段清空，不影响公开资料查询。
+存档在 SQLite 写操作外下载、解析和加密；提交语句同时比较现有绑定、下载授权对应的区服与公开资料、
+以及导入开始时的快照版本，不允许旧请求覆盖较新的导入。换绑再换回仍产生新代次；解绑级联删除快照。
+数据库迁移保留旧密文且不补填证明或快照版本，旧任务也未固定版本，二者均不具备读取资格。凭独立证明
+重新导入才能创建合格快照；旧版不明来源展示字段仍按 O-01 迁移规则处理。
 
 ## 安全与隐私
 
@@ -198,8 +211,11 @@ SQLite WAL，四张表：
 - `CLOUD_API_KEY` 只给插件；`CLOUD_ADMIN_KEY` 只给运维。
 - `MOENOTES_API_KEY`、`OPEN_PLATFORM_APP_KEY` 只在 cloud。
 - 存档是敏感数据：AES-256-GCM 加密，只返回摘要；备份 `save.key`。
-- 绑定验证不要求游戏密码；用公开 profile 的 `name` 做可选校验。
-- 用户撤销授权后，`saves:read` 返回 404；cloud 返回明确错误。
+- 公开 profile 只补充元数据，不是属主证明。下载 404 可能来自多种原因，不推断为撤销授权。
+- 私有快照和组卡状态/结果不进入共享缓存；HTTP 禁止缓存。日志使用路由模板、状态码及耗时，
+  不记录发送者、命名空间、证明值、Bearer 或 `_player` 内容。
+- 独立核验与 SQLite 写入不是跨系统事务；SQLite 条件写保护绑定/快照版本，读取和交付还需
+  重查证明。已经发送给内部 worker 的数据或已交付给用户的回复不能撤回。
 
 ## Haneoka 接入
 

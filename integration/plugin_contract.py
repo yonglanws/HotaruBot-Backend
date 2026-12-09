@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import sys
 from types import ModuleType, SimpleNamespace
+from urllib.parse import quote
 
 
 def loopback_only(event, args):
@@ -78,6 +79,113 @@ async def check_http(settings):
         else:
             raise AssertionError(f"expected HTTP {status} {code}, but request succeeded")
 
+    async def check_private(profile_id):
+        platform = "bot:0123456789abcdef0123456789ab"
+        sender = "contract-user"
+        region = "tw"
+        revision = "contract-fixture-v1"
+        has_owner_client = hasattr(cloud, "save_access")
+        if has_owner_client:
+            from astrbot_plugin_bdon.bdon.owner import Actor
+
+            actor = Actor(platform, sender, True)
+
+        async def scoped(method, path, *, body=None, params=None, scope_region=region, private=True, user=sender):
+            if has_owner_client:
+                return await cloud.request(
+                    method, path, json_body=body, params=params,
+                    actor=Actor(platform, user, private), region=scope_region,
+                )
+            # The CI-pinned pre-O-02 client still checks denial. Use generic
+            # JSON for its positive case without patching or subclassing it.
+            import aiohttp
+
+            headers = {
+                "Authorization": "Bearer " + settings["api_key"],
+                "X-BDON-Platform": platform,
+                "X-BDON-Sender": user,
+                "X-BDON-Audience": "private" if private else "group",
+            }
+            if scope_region is not None:
+                headers["X-BDON-Region"] = scope_region
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5), headers=headers) as session:
+                async with session.request(method, settings["cloud_url"] + path, json=body, params=params) as response:
+                    payload = await response.json()
+                    if response.status >= 400:
+                        error = payload["error"]
+                        raise CloudError(error["message"], status=response.status, code=error["code"])
+                    return payload
+
+        if has_owner_client:
+            binding = await cloud.create_binding(platform, sender, region, profile_id, actor=actor)
+            assert (await cloud.list_bindings(platform, sender, actor=actor, region=region))[0]["id"] == binding["id"]
+        else:
+            binding = await scoped("POST", "/v1/bindings", body={
+                "platform": platform, "platformUserId": sender, "region": region, "profileId": profile_id,
+            })
+            path = f"/v1/bindings/{quote(platform, safe='')}/{quote(sender, safe='')}"
+            assert (await scoped("GET", path))["bindings"][0]["id"] == binding["id"]
+        binding_id = binding["id"]
+        access_path = f"/v1/bindings/{binding_id}/save-access"
+        progression_path = f"/v1/saves/progression/{binding_id}"
+        import_path = "/v1/saves/import"
+        job_path = "/v1/deck/jobs"
+
+        async def check_access(snapshot_version):
+            expected = {
+                "bindingId": binding_id, "region": region, "profileId": profile_id,
+                "generation": 1, "snapshotVersion": snapshot_version, "proofVersion": revision,
+            }
+            assert await scoped("GET", access_path) == expected
+            if has_owner_client:
+                parsed = await cloud.save_access(binding_id, actor=actor, region=region)
+                assert parsed.matches(expected)
+            return expected
+
+        await check_access(0)
+        await expect_error(scoped("GET", access_path, private=False), 403, "proof_required")
+        await expect_error(scoped("GET", progression_path), 404, "not_found")
+        if has_owner_client:
+            summary = await cloud.import_save(binding_id, actor=actor, region=region)
+            saved = await cloud.save_progression(binding_id, actor=actor, region=region, auto_import=False)
+            job = await cloud.create_deck_job(
+                binding_id=binding_id, event_id=42, song_id=7, difficulty="expert",
+                goal={"kind": "power"}, actor=actor, region=region,
+            )
+        else:
+            summary = await scoped("POST", import_path, body={"bindingId": binding_id})
+            saved = await scoped("GET", progression_path)
+            job = await scoped("POST", job_path, body={"bindingId": binding_id, "eventId": 42})
+        assert (summary["saveServer"], summary["accountId"], summary["memberCardIds"]) == ("intl", "51", [101])
+        assert saved["sha256"] == summary["sha256"] and saved["characterExps"] == {"1": 1000}
+        stamp = await check_access(1)
+        for payload in (summary, saved):
+            assert all(payload[key] == value for key, value in stamp.items())
+        assert job["status"] == "unavailable"
+        assert all(job[key] == value for key, value in stamp.items() if key != "profileId")
+        job_path += "/" + job["id"]
+        if has_owner_client:
+            assert await cloud.get_deck_job(job["id"], actor=actor) == job
+        else:
+            assert await scoped("GET", job_path, scope_region=None) == job
+        await expect_error(scoped("GET", job_path, scope_region="jp"), 403, "proof_required")
+        await expect_error(scoped("GET", job_path, scope_region=None, user="other-user"), 403, "proof_required")
+
+        if has_owner_client:
+            refreshed = await cloud.save_progression(binding_id, refresh=True, auto_import=False, actor=actor, region=region)
+        else:
+            refreshed = await scoped("GET", progression_path, params={"refresh": "1"})
+        assert refreshed["characterExps"] == {"1": 2000}, "refresh must read the changed fixture"
+        inventory = await scoped("GET", f"/v1/inventory/{binding_id}")
+        assert inventory["sha256"] == refreshed["sha256"] != summary["sha256"]
+        assert inventory["memberCardIds"] == [102]
+        stamp = await check_access(2)
+        for payload in (refreshed, inventory):
+            assert all(payload[key] == value for key, value in stamp.items())
+        await expect_error(scoped("GET", job_path, scope_region=None), 403, "proof_required")
+        for payload in (summary, saved, refreshed, inventory):
+            assert "_player" not in payload and "fixture-internal-only" not in json.dumps(payload)
+
     cloud = CloudClient(settings["cloud_url"], settings["api_key"], timeout=5)
     disabled = CloudClient(settings["disabled_url"], settings["api_key"], timeout=5)
     anonymous = CloudClient(settings["cloud_url"], timeout=5)
@@ -89,18 +197,9 @@ async def check_http(settings):
         binding = await cloud.create_binding("qq", "contract-user", "TW", profile_id)
         binding_id = binding["id"]
         assert (await cloud.list_bindings("qq", "contract-user"))[0]["id"] == binding_id
-        await expect_error(cloud.save_progression(binding_id, auto_import=False), 404, "not_found")
-        summary = await cloud.import_save(binding_id)
-        assert (summary["saveServer"], summary["memberCardIds"]) == ("intl", [101])
-        saved = await cloud.save_progression(binding_id, auto_import=False)
-        assert saved["sha256"] == summary["sha256"] and saved["characterExps"] == {"1": 1000}
-        refreshed = await cloud.save_progression(binding_id, refresh=True, auto_import=False)
-        assert refreshed["characterExps"] == {"1": 2000}, "refresh must read the changed fixture"
-        inventory = await cloud.get_json(f"/v1/inventory/{binding_id}")
-        assert inventory["sha256"] == refreshed["sha256"] != summary["sha256"]
-        assert inventory["memberCardIds"] == [102]
-        for payload in (summary, saved, refreshed, inventory):
-            assert "_player" not in payload and "fixture-internal-only" not in json.dumps(payload)
+        await expect_error(cloud.import_save(binding_id), 403, "proof_required")
+        await expect_error(cloud.save_progression(binding_id, auto_import=True), 403, "proof_required")
+        await check_private(profile_id)
 
         now = settings["now"]
         window = {"startAt": now - 7200, "endAt": now + 7200}
@@ -134,7 +233,7 @@ async def check_http(settings):
     finally:
         for client in (cloud, disabled, anonymous):
             await client.close()
-    print("CloudClient contract passed: auth/profile, save import/read/refresh, ranking sync/read, disabled ranking and legacy fallback")
+    print("CloudClient contract passed: public auth/profile, denied unscoped saves, scoped save/deck versions, ranking and legacy fallback")
 
 
 def main():
