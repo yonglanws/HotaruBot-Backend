@@ -23,6 +23,7 @@ import (
 	"hotarubot/ournotes-cloud/internal/cache"
 	"hotarubot/ournotes-cloud/internal/config"
 	"hotarubot/ournotes-cloud/internal/httpapi"
+	"hotarubot/ournotes-cloud/internal/model"
 	"hotarubot/ournotes-cloud/internal/ranking"
 	"hotarubot/ournotes-cloud/internal/secret"
 	"hotarubot/ournotes-cloud/internal/service"
@@ -31,6 +32,20 @@ import (
 )
 
 const pluginDirEnv = "BDON_CONTRACT_PLUGIN_DIR"
+
+var contractGrant = model.SaveOwnerGrant{
+	Subject:           model.SaveOwnerSubject{AppID: "contract-app", Platform: "bot:0123456789abcdef0123456789ab", Sender: "contract-user", Region: "tw", ProfileID: "20000000001"},
+	DownloadAccountID: "51", ProofVersion: "contract-fixture-v1",
+}
+
+type contractVerifier struct{}
+
+func (contractVerifier) VerifySaveOwner(_ context.Context, subject model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+	if subject != contractGrant.Subject {
+		return model.SaveOwnerGrant{}, service.ErrProofRequired
+	}
+	return contractGrant, nil
+}
 
 type contractInput struct {
 	CloudURL    string `json:"cloud_url"`
@@ -145,11 +160,11 @@ func checkLoopbackContract(t *testing.T, check func(*contractInput)) {
 		legacyReads.Add(1)
 		_, _ = io.WriteString(w, `{"ranking":[{"rank":1,"point":125},{"rank":10,"point":65}]}`)
 	})
-	fixture("/saves/intl/20000000001", openKey, func(w http.ResponseWriter, _ *http.Request) {
+	fixture("/saves/intl/"+contractGrant.DownloadAccountID, openKey, func(w http.ResponseWriter, _ *http.Request) {
 		version := saveReads.Add(1)
 		w.Header().Set("Content-Type", "application/gzip")
 		gzipWriter := gzip.NewWriter(w)
-		_, _ = fmt.Fprintf(gzipWriter, `{"_player":{"_name":"Contract Player","_private":"fixture-internal-only","_memberCards":[{"_masterId":%d}],"_characters":[{"_masterId":1,"_exp":%d}]}}`, 100+version, 1000*version)
+		_, _ = fmt.Fprintf(gzipWriter, `{"_player":{"_profileId":%q,"_name":"Contract Player","_private":"fixture-internal-only","_memberCards":[{"_masterId":%d}],"_characters":[{"_masterId":1,"_exp":%d}]}}`, contractGrant.DownloadAccountID, 100+version, 1000*version)
 		_ = gzipWriter.Close()
 	})
 	source := httptest.NewServer(upstreamMux)
@@ -183,22 +198,22 @@ func checkLoopbackContract(t *testing.T, check func(*contractInput)) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	startCloud := func(db string, cfg config.Config) string {
+	startCloud := func(db string, cfg config.Config, verifier service.SaveOwnerVerifier) string {
 		st, err := store.Open(filepath.Join(dir, db))
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = st.Close() })
-		svc := service.New(cfg, st, cache.New(st), box, router)
+		svc := service.NewWithSaveOwnerVerifier(cfg, st, cache.New(st), box, router, verifier)
 		t.Cleanup(svc.Close)
 		server := httptest.NewServer(httpapi.New(cfg, svc).Handler())
 		t.Cleanup(server.Close)
 		return server.URL
 	}
-	cfg := config.Config{APIKey: rand.Text(), UpstreamMode: "hybrid"}
-	disabledURL := startCloud("disabled.db", cfg)
+	cfg := config.Config{APIKey: rand.Text(), UpstreamMode: "hybrid", OpenPlatformClientID: contractGrant.Subject.AppID}
+	disabledURL := startCloud("disabled.db", cfg, nil)
 	cfg.RankingBase, cfg.RankingAPIKey, cfg.RankingAdminKey = rankHTTP.URL, rankingConfig.APIKey, rankingConfig.AdminKey
-	cloudURL := startCloud("cloud.db", cfg)
+	cloudURL := startCloud("cloud.db", cfg, contractVerifier{})
 
 	check(&contractInput{CloudURL: cloudURL, DisabledURL: disabledURL, APIKey: cfg.APIKey, Now: now})
 

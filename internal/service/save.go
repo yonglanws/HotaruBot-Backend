@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +19,7 @@ import (
 
 	"hotarubot/ournotes-cloud/internal/model"
 	"hotarubot/ournotes-cloud/internal/store"
+	"hotarubot/ournotes-cloud/internal/upstream"
 )
 
 const (
@@ -69,111 +72,205 @@ func extractPlayer(raw []byte) (map[string]any, error) {
 }
 
 func (s *Service) ImportSave(ctx context.Context, bindingID int64) (model.InventorySummary, error) {
-	binding, err := s.GetBinding(ctx, bindingID)
+	state, err := s.authorizeSave(ctx, bindingID)
 	if err != nil {
 		return model.InventorySummary{}, err
 	}
-	return s.importSaveSingleflight(ctx, binding)
-}
-
-func (s *Service) importSave(ctx context.Context, binding model.Binding) (model.InventorySummary, error) {
-	saveServer := model.SaveServer(binding.Region)
-	raw, err := s.upstream.Save(ctx, saveServer, binding.ProfileID)
+	snapshot, err := s.importSaveSingleflight(ctx, state)
 	if err != nil {
 		return model.InventorySummary{}, err
+	}
+	return s.readInventory(ctx, snapshot)
+}
+
+func (s *Service) downloadSave(ctx context.Context, snapshot model.SaveSnapshot) ([]byte, model.InventorySummary, error) {
+	grant := snapshot.Grant
+	region, profileID := grant.Subject.Region, grant.Subject.ProfileID
+	saveServer := model.SaveServer(region)
+	raw, err := s.upstream.Save(ctx, saveServer, grant.DownloadAccountID)
+	if err != nil {
+		return nil, model.InventorySummary{}, privateDependencyError(err, "save", http.StatusBadGateway)
 	}
 	player, err := extractPlayer(raw)
 	if err != nil {
-		return model.InventorySummary{}, err
+		return nil, model.InventorySummary{}, err
+	}
+	if saveAccountID(player["_profileId"]) != grant.DownloadAccountID {
+		return nil, model.InventorySummary{}, fmt.Errorf("%w: downloaded account does not match verified target", ErrSaveFormat)
 	}
 	sum := sha256.Sum256(raw)
-	now := time.Now().UTC()
-	summary := summarizePlayer(player, binding.Region, binding.ProfileID, saveServer, hex.EncodeToString(sum[:]), now)
-
+	summary := summarizePlayer(player, region, profileID, saveServer, hex.EncodeToString(sum[:]), time.Now().UTC())
 	plain, err := json.Marshal(player)
 	if err != nil {
-		return model.InventorySummary{}, err
+		return nil, model.InventorySummary{}, err
 	}
 	encrypted, err := s.box.Encrypt(plain)
-	if err != nil {
-		return model.InventorySummary{}, err
-	}
-	if err := s.store.UpsertSaveImport(ctx, binding, encrypted, summary); err != nil {
-		return model.InventorySummary{}, err
-	}
-	return summary, nil
+	return encrypted, summary, err
 }
 
 func (s *Service) Inventory(ctx context.Context, bindingID int64) (model.InventorySummary, error) {
-	binding, err := s.GetBinding(ctx, bindingID)
+	state, err := s.authorizeSave(ctx, bindingID)
 	if err != nil {
 		return model.InventorySummary{}, err
 	}
-	_, summary, err := s.store.GetSaveImport(ctx, binding)
-	return summary, err
+	if state.snapshot.Version == 0 {
+		return model.InventorySummary{}, store.ErrNotFound
+	}
+	return s.readInventory(ctx, state.snapshot)
+}
+
+func (s *Service) readInventory(ctx context.Context, snapshot model.SaveSnapshot) (model.InventorySummary, error) {
+	summary, err := s.store.GetSaveSummary(ctx, snapshot)
+	if err != nil {
+		return model.InventorySummary{}, hideStalePrivate(err)
+	}
+	if err := s.checkCurrentSnapshot(ctx, snapshot); err != nil {
+		return model.InventorySummary{}, err
+	}
+	summary.BindingID = snapshot.BindingID
+	summary.SaveRevision = snapshot.Revision()
+	return summary, nil
 }
 
 func (s *Service) SaveProgression(ctx context.Context, bindingID int64, refresh, autoImport bool) (model.SaveProgression, error) {
-	binding, err := s.GetBinding(ctx, bindingID)
+	state, err := s.authorizeSave(ctx, bindingID)
 	if err != nil {
 		return model.SaveProgression{}, err
 	}
-	if refresh {
-		if _, err := s.importSaveSingleflight(ctx, binding); err != nil {
+	snapshot := state.snapshot
+	if refresh || autoImport && snapshot.Version == 0 {
+		snapshot, err = s.importSaveSingleflight(ctx, state)
+		if err != nil {
+			return model.SaveProgression{}, err
+		}
+		// An import waiter must also authorize the actual version before any BLOB read.
+		if err := s.checkCurrentSnapshot(ctx, snapshot); err != nil {
 			return model.SaveProgression{}, err
 		}
 	}
-	blob, summary, err := s.store.GetSaveImport(ctx, binding)
-	if errors.Is(err, store.ErrNotFound) && autoImport && !refresh {
-		if _, importErr := s.importSaveSingleflight(ctx, binding); importErr != nil {
-			return model.SaveProgression{}, importErr
-		}
-		blob, summary, err = s.store.GetSaveImport(ctx, binding)
+	if snapshot.Version == 0 {
+		return model.SaveProgression{}, store.ErrNotFound
 	}
+	player, summary, err := s.readPlayer(ctx, snapshot)
 	if err != nil {
 		return model.SaveProgression{}, err
 	}
-	plain, err := s.box.Decrypt(blob)
-	if err != nil {
+	progression := buildSaveProgression(player, summary)
+	if err := s.checkCurrentSnapshot(ctx, snapshot); err != nil {
 		return model.SaveProgression{}, err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(plain))
-	decoder.UseNumber()
-	var player map[string]any
-	if err := decoder.Decode(&player); err != nil {
-		return model.SaveProgression{}, err
-	}
-	return buildSaveProgression(player, summary), nil
+	progression.BindingID = snapshot.BindingID
+	progression.SaveRevision = snapshot.Revision()
+	return progression, nil
 }
 
-func (s *Service) importSaveSingleflight(ctx context.Context, binding model.Binding) (model.InventorySummary, error) {
-	key := fmt.Sprintf("import:%d:%d", binding.ID, binding.Generation)
+func (s *Service) importSaveSingleflight(ctx context.Context, state authorizedSave) (model.SaveSnapshot, error) {
+	snapshot := state.snapshot
+	// Binding ID fixes the actor and region. Separate flights even if a new
+	// proof or another successful import arrived while a download was in flight.
+	key := fmt.Sprintf("import:%d:%d:%d:%q:%q:%q", snapshot.BindingID, snapshot.Generation, state.currentVersion,
+		snapshot.Grant.Subject.AppID, snapshot.Grant.DownloadAccountID, snapshot.Grant.ProofVersion)
+	check := func() error {
+		current, err := s.authorizeSave(ctx, snapshot.BindingID)
+		if err != nil {
+			return err
+		}
+		if current != state {
+			return ErrProofRequired
+		}
+		return nil
+	}
 	v, err, _ := s.importGroup.Do(key, func() (any, error) {
-		return s.importSave(ctx, binding)
+		if err := check(); err != nil {
+			return nil, err
+		}
+		blob, summary, downloadErr := s.downloadSave(ctx, snapshot)
+		// Recheck even on a failed download before returning information about it.
+		if err := check(); err != nil {
+			return nil, err
+		}
+		if downloadErr != nil {
+			return nil, downloadErr
+		}
+		version, err := s.store.UpsertSaveImport(ctx, snapshot, state.currentVersion, blob, summary)
+		return version, hideStalePrivate(err)
 	})
 	if err != nil {
-		return model.InventorySummary{}, err
+		return model.SaveSnapshot{}, err
 	}
-	return v.(model.InventorySummary), nil
+	snapshot.Version = v.(int64)
+	return snapshot, nil
 }
 
-// playerObject returns the decrypted _player JSON for the deck worker.
-func (s *Service) playerObject(ctx context.Context, binding model.Binding) (map[string]any, error) {
-	blob, _, err := s.store.GetSaveImport(ctx, binding)
+// readPlayer must only be called after authorizing the exact snapshot. SQLite
+// checks the binding and the expected metadata in the same BLOB lookup.
+func (s *Service) readPlayer(ctx context.Context, snapshot model.SaveSnapshot) (map[string]any, model.InventorySummary, error) {
+	blob, summary, err := s.store.GetSaveImport(ctx, snapshot)
 	if err != nil {
-		return nil, err
+		return nil, model.InventorySummary{}, hideStalePrivate(err)
 	}
 	plain, err := s.box.Decrypt(blob)
 	if err != nil {
-		return nil, err
+		return nil, model.InventorySummary{}, err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(plain))
 	decoder.UseNumber()
 	var player map[string]any
 	if err := decoder.Decode(&player); err != nil {
-		return nil, err
+		return nil, model.InventorySummary{}, err
 	}
-	return player, nil
+	if saveAccountID(player["_profileId"]) != snapshot.Grant.DownloadAccountID {
+		return nil, model.InventorySummary{}, ErrSaveFormat
+	}
+	return player, summary, nil
+}
+
+func saveAccountID(value any) string {
+	switch v := value.(type) {
+	case string:
+		return v
+	case json.Number:
+		return v.String()
+	default:
+		return ""
+	}
+}
+
+// Never expose provider error strings on private paths: they can contain
+// account identifiers, URLs, or diagnostic fragments of the downloaded save.
+func privateDependencyError(err error, kind string, defaultStatus int) error {
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	failure := &upstream.Error{Status: defaultStatus, Upstream: kind,
+		Code: kind + "_unavailable", Message: kind + " is currently unavailable"}
+	var up *upstream.Error
+	if errors.As(err, &up) {
+		switch up.Status {
+		case http.StatusTooManyRequests:
+			failure.Status, failure.Code, failure.Message = http.StatusTooManyRequests, kind+"_rate_limited", kind+" request was rate limited"
+			failure.RetryAfter = up.RetryAfter
+			return failure
+		case http.StatusServiceUnavailable:
+			failure.Status = http.StatusServiceUnavailable
+		case http.StatusNotFound:
+			if kind == "save" {
+				// A platform 404 is not definitive evidence of missing or revoked consent.
+				failure.Status = http.StatusNotFound
+			}
+		}
+	}
+	if isPrivateTimeout(err) {
+		failure.Status, failure.Code, failure.Message = http.StatusGatewayTimeout, kind+"_timeout", kind+" request timed out"
+	}
+	return failure
+}
+
+func isPrivateTimeout(err error) bool {
+	var netErr net.Error
+	var up *upstream.Error
+	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &netErr) && netErr.Timeout() ||
+		errors.As(err, &up) && (up.Status == http.StatusGatewayTimeout || up.Status == 0 && up.Code == "timeout")
 }
 
 func summarizePlayer(player map[string]any, region, profileID, saveServer, sha string, now time.Time) model.InventorySummary {

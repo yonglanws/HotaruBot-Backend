@@ -46,7 +46,7 @@ FROM bindings WHERE platform=? AND platform_user_id=? ORDER BY region`, platform
 		return nil, err
 	}
 	defer rows.Close()
-	var out []model.Binding
+	out := make([]model.Binding, 0)
 	for rows.Next() {
 		b, err := scanBinding(rows)
 		if err != nil {
@@ -63,16 +63,23 @@ func (s *Store) CountBindings(ctx context.Context) (int, error) {
 	return n, err
 }
 
-func (s *Store) DeleteBinding(ctx context.Context, id int64) error {
-	res, err := s.writeDB.ExecContext(ctx, `DELETE FROM bindings WHERE id=?`, id)
+func (s *Store) DeleteBinding(ctx context.Context, id int64, scope *model.RequestScope) error {
+	// The legacy namespace must not be able to touch a scoped row by ID.
+	query := `DELETE FROM bindings WHERE id=? AND lower(substr(platform,1,4))<>'bot:'`
+	args := []any{id}
+	if scope != nil {
+		query = `DELETE FROM bindings WHERE id=? AND platform=? AND platform_user_id=? AND region=?`
+		args = append(args, scope.Platform, scope.Sender, scope.Region)
+	}
+	res, err := s.writeDB.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return err
 }
 
 func scanBinding(row scanner) (model.Binding, error) {

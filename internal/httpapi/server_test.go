@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,14 +17,16 @@ import (
 
 	"hotarubot/ournotes-cloud/internal/cache"
 	"hotarubot/ournotes-cloud/internal/config"
+	"hotarubot/ournotes-cloud/internal/model"
 	"hotarubot/ournotes-cloud/internal/secret"
 	"hotarubot/ournotes-cloud/internal/service"
 	"hotarubot/ournotes-cloud/internal/store"
 )
 
 type stubProvider struct {
-	profile []byte
-	save    []byte
+	profile  []byte
+	save     []byte
+	saveHits atomic.Int32
 }
 
 func (s *stubProvider) Name() string { return "stub" }
@@ -52,6 +55,7 @@ func (s *stubProvider) ProfileCard(context.Context, string, string, int) ([]byte
 	return []byte("\x89PNG\r\n\x1a\n"), nil
 }
 func (s *stubProvider) Save(context.Context, string, string) ([]byte, error) {
+	s.saveHits.Add(1)
 	return s.save, nil
 }
 
@@ -73,6 +77,11 @@ func gzipJSON(t *testing.T, value any) []byte {
 }
 
 func newTestServer(t *testing.T, provider *stubProvider, mutate ...func(*config.Config)) (*httptest.Server, config.Config) {
+	t.Helper()
+	return newTestServerWithVerifier(t, provider, nil, mutate...)
+}
+
+func newTestServerWithVerifier(t *testing.T, provider *stubProvider, verifier service.SaveOwnerVerifier, mutate ...func(*config.Config)) (*httptest.Server, config.Config) {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := config.Config{
@@ -103,14 +112,14 @@ func newTestServer(t *testing.T, provider *stubProvider, mutate ...func(*config.
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := service.New(cfg, st, cache.New(st), box, provider)
+	svc := service.NewWithSaveOwnerVerifier(cfg, st, cache.New(st), box, provider, verifier)
 	t.Cleanup(svc.Close)
 	server := httptest.NewServer(New(cfg, svc).Handler())
 	t.Cleanup(server.Close)
 	return server, cfg
 }
 
-func request(t *testing.T, client *http.Client, method, url, token string, body any) (*http.Response, []byte) {
+func request(t *testing.T, client *http.Client, method, url, token string, body any, headers ...http.Header) (*http.Response, []byte) {
 	t.Helper()
 	var reader io.Reader
 	if body != nil {
@@ -126,6 +135,13 @@ func request(t *testing.T, client *http.Client, method, url, token string, body 
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for _, values := range headers {
+		for name, entries := range values {
+			for _, entry := range entries {
+				req.Header.Add(name, entry)
+			}
+		}
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -217,11 +233,280 @@ func TestOpenPlatformInvite(t *testing.T) {
 	}
 }
 
+func TestRawContextErrorsUseFixedResponses(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{context.DeadlineExceeded, 504, "request_timeout"},
+		{context.Canceled, 499, "request_canceled"},
+	} {
+		w := httptest.NewRecorder()
+		writeError(w, httptest.NewRequest("GET", "/v1/status", nil), tc.err)
+		var body errorBody
+		if err := json.NewDecoder(w.Body).Decode(&body); err != nil || w.Code != tc.status || body.Error.Code != tc.code {
+			t.Errorf("got HTTP %d %+v, want %d %s", w.Code, body.Error, tc.status, tc.code)
+		}
+	}
+}
+
 func TestAPIKeyRequired(t *testing.T) {
 	server, _ := newTestServer(t, &stubProvider{})
 	resp, _ := request(t, server.Client(), http.MethodGet, server.URL+"/v1/status", "", nil)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", resp.StatusCode)
+	}
+}
+
+const testBot = "bot:0123456789abcdef0123456789ab"
+const otherBot = "bot:0123456789abcdef0123456789ac"
+
+type testSaveVerifier func(context.Context, model.SaveOwnerSubject) (model.SaveOwnerGrant, error)
+
+func (f testSaveVerifier) VerifySaveOwner(ctx context.Context, subject model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+	return f(ctx, subject)
+}
+
+func fixedSaveGrant(subject model.SaveOwnerSubject, account string) service.SaveOwnerVerifier {
+	return testSaveVerifier(func(_ context.Context, got model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+		if got != subject {
+			return model.SaveOwnerGrant{}, service.ErrProofRequired
+		}
+		return model.SaveOwnerGrant{Subject: subject, DownloadAccountID: account, ProofVersion: "fixture-1"}, nil
+	})
+}
+
+func TestSaveAccessAndJobRequireTheCurrentProofAndSnapshot(t *testing.T) {
+	const profileID = "20000000001"
+	subject := model.SaveOwnerSubject{AppID: "app_test", Platform: testBot, Sender: "sender", Region: "tw", ProfileID: profileID}
+	var revision atomic.Pointer[string]
+	initial, next := "fixture-1", "fixture-2"
+	revision.Store(&initial)
+	verifier := testSaveVerifier(func(_ context.Context, got model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+		version := revision.Load()
+		if got != subject || version == nil {
+			return model.SaveOwnerGrant{}, service.ErrProofRequired
+		}
+		return model.SaveOwnerGrant{Subject: subject, DownloadAccountID: "55", ProofVersion: *version}, nil
+	})
+	provider := &stubProvider{
+		profile: []byte(`{"playerProfile":{"id":"public-player"}}`),
+		save:    gzipJSON(t, map[string]any{"_player": map[string]any{"_profileId": 55, "_characters": []any{}}}),
+	}
+	server, cfg := newTestServerWithVerifier(t, provider, verifier)
+	actor := actorHeaders(testBot, "sender", "tw", "private")
+	call := func(method, path string, body any, headers http.Header) (*http.Response, []byte) {
+		return request(t, server.Client(), method, server.URL+path, cfg.APIKey, body, headers)
+	}
+	resp, raw := call("POST", "/v1/bindings", map[string]string{
+		"platform": testBot, "platformUserId": "sender", "region": "tw", "profileId": profileID,
+	}, actor)
+	var binding struct{ ID int64 }
+	if err := json.Unmarshal(raw, &binding); err != nil || resp.StatusCode != 201 {
+		t.Fatalf("could not bind public metadata: HTTP %d", resp.StatusCode)
+	}
+	accessPath := fmt.Sprintf("/v1/bindings/%d/save-access", binding.ID)
+	inventoryPath := fmt.Sprintf("/v1/inventory/%d", binding.ID)
+	progressPath := fmt.Sprintf("/v1/saves/progression/%d", binding.ID)
+	checkAccess := func(version int64, proof string) {
+		t.Helper()
+		resp, raw := call("GET", accessPath, nil, actor)
+		var got model.SaveAccess
+		want := model.SaveAccess{BindingID: binding.ID, Region: "tw", ProfileID: profileID,
+			SaveRevision: model.SaveRevision{Generation: 1, SnapshotVersion: version, ProofVersion: proof}}
+		if err := json.Unmarshal(raw, &got); err != nil || resp.StatusCode != 200 || got != want || resp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("wrong access metadata: HTTP %d %s", resp.StatusCode, raw)
+		}
+	}
+	checkAccess(0, initial)
+	for _, deny := range []http.Header{
+		actorHeaders(otherBot, "sender", "tw", "private"), actorHeaders(testBot, "other", "tw", "private"),
+		actorHeaders(testBot, "sender", "jp", "private"), actorHeaders(testBot, "sender", "", "private"),
+		actorHeaders(testBot, "sender", "tw", "group"), nil,
+	} {
+		resp, raw = call("GET", accessPath, nil, deny)
+		assertProofRequired(t, resp, raw)
+	}
+	duplicate := actor.Clone()
+	duplicate.Add("X-BDON-Sender", "sender")
+	resp, raw = call("GET", accessPath, nil, duplicate)
+	assertProofRequired(t, resp, raw)
+
+	checkStamped := func(resp *http.Response, raw []byte, status int, version int64, proof string, deck bool) {
+		t.Helper()
+		var got model.SaveAccess
+		if err := json.Unmarshal(raw, &got); err != nil || resp.StatusCode != status || got.BindingID != binding.ID || got.Region != "tw" ||
+			got.Generation != 1 || got.SnapshotVersion != version || got.ProofVersion != proof || !deck && got.ProfileID != profileID {
+			t.Fatalf("missing payload stamps: HTTP %d %s", resp.StatusCode, raw)
+		}
+	}
+	post := map[string]any{"bindingId": binding.ID}
+	resp, raw = call("POST", "/v1/saves/import", post, actor)
+	checkStamped(resp, raw, 200, 1, initial, false)
+	for _, path := range []string{inventoryPath, progressPath} {
+		resp, raw = call("GET", path, nil, actor)
+		checkStamped(resp, raw, 200, 1, initial, false)
+	}
+	resp, raw = call("POST", "/v1/deck/jobs", post, actor)
+	checkStamped(resp, raw, 202, 1, initial, true)
+	var job model.DeckJob
+	if err := json.Unmarshal(raw, &job); err != nil || job.Status != "unavailable" || job.ID == "" {
+		t.Fatalf("unexpected deck job: HTTP %d %s", resp.StatusCode, raw)
+	}
+	jobPath := "/v1/deck/jobs/" + job.ID
+	noRegion := actorHeaders(testBot, "sender", "", "private")
+	resp, raw = call("GET", jobPath, nil, noRegion)
+	checkStamped(resp, raw, 200, 1, initial, true)
+	for _, deny := range []http.Header{
+		actorHeaders(testBot, "sender", "jp", "private"), actorHeaders(otherBot, "sender", "", "private"),
+		actorHeaders(testBot, "other", "", "private"), actorHeaders(testBot, "sender", "tw", "group"), nil,
+	} {
+		resp, raw = call("GET", jobPath, nil, deny)
+		assertProofRequired(t, resp, raw)
+	}
+	resp, raw = call("GET", progressPath+"?refresh=1", nil, actor)
+	checkStamped(resp, raw, 200, 2, initial, false)
+	resp, raw = call("GET", jobPath, nil, noRegion)
+	assertProofRequired(t, resp, raw)
+
+	revision.Store(nil)
+	resp, raw = call("GET", accessPath, nil, actor)
+	assertProofRequired(t, resp, raw)
+	revision.Store(&next)
+	checkAccess(0, next)
+	resp, raw = call("GET", inventoryPath, nil, actor)
+	if resp.StatusCode != 404 || !bytes.Contains(raw, []byte(`"not_found"`)) {
+		t.Fatalf("new proof reused the previous proof's snapshot: HTTP %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = call("POST", "/v1/saves/import", post, actor)
+	checkStamped(resp, raw, 200, 3, next, false)
+	checkAccess(3, next)
+}
+
+func actorHeaders(platform, sender, region, audience string) http.Header {
+	h := make(http.Header)
+	for name, value := range map[string]string{
+		"X-BDON-Platform": platform, "X-BDON-Sender": sender,
+		"X-BDON-Region": region, "X-BDON-Audience": audience,
+	} {
+		if value != "" {
+			h.Set(name, value)
+		}
+	}
+	return h
+}
+
+func assertProofRequired(t *testing.T, resp *http.Response, body []byte) {
+	t.Helper()
+	var envelope errorBody
+	if err := json.Unmarshal(body, &envelope); err != nil || resp.StatusCode != http.StatusForbidden || envelope.Error.Code != "proof_required" {
+		t.Fatalf("wanted uniform proof denial, got HTTP %d %s", resp.StatusCode, body)
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatal("proof response must not be cached")
+	}
+}
+
+func TestPrivateRoutesFailClosedWithoutVerifier(t *testing.T) {
+	provider := &stubProvider{
+		profile: []byte(`{"playerProfile":{"id":"public-player"}}`),
+		save:    gzipJSON(t, map[string]any{"_player": map[string]any{"_profileId": 55, "_memberCards": []any{}}}),
+	}
+	server, cfg := newTestServer(t, provider)
+	actor := actorHeaders(testBot, "sender", "tw", "private")
+	resp, raw := request(t, server.Client(), http.MethodPost, server.URL+"/v1/bindings", cfg.APIKey,
+		map[string]string{"platform": testBot, "platformUserId": "sender", "region": "tw", "profileId": "20000000001"}, actor)
+	var binding struct{ ID int64 }
+	if err := json.Unmarshal(raw, &binding); err != nil || resp.StatusCode != 201 || binding.ID <= 0 {
+		t.Fatalf("public metadata was blocked: HTTP %d %s", resp.StatusCode, raw)
+	}
+	var denied []byte
+	for _, id := range []int64{binding.ID, 999} {
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   any
+		}{
+			{"GET", fmt.Sprintf("/v1/bindings/%d/save-access", id), nil},
+			{"GET", fmt.Sprintf("/v1/inventory/%d", id), nil},
+			{"GET", fmt.Sprintf("/v1/saves/progression/%d?autoImport=1&refresh=1", id), nil},
+			{"POST", "/v1/saves/import", map[string]any{"bindingId": id}},
+			{"POST", "/v1/deck/jobs", map[string]any{"bindingId": id, "eventId": 42}},
+			{"GET", "/v1/deck/jobs/nonexistent", nil},
+		} {
+			for _, headers := range []http.Header{actor, nil, actorHeaders(testBot, "sender", "tw", "group")} {
+				resp, raw = request(t, server.Client(), tc.method, server.URL+tc.path, cfg.APIKey, tc.body, headers)
+				assertProofRequired(t, resp, raw)
+				if denied != nil && !bytes.Equal(raw, denied) {
+					t.Fatal("private denial depends on record or scope")
+				}
+				denied = raw
+			}
+		}
+	}
+	resp, _ = request(t, server.Client(), http.MethodGet, server.URL+"/v1/profile/tw/20000000001", cfg.APIKey, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("public profile was blocked: HTTP %d", resp.StatusCode)
+	}
+	if provider.saveHits.Load() != 0 {
+		t.Fatalf("unauthorized request downloaded a save")
+	}
+}
+
+func TestBindingMetadataRespectsActorAndExplicitRegion(t *testing.T) {
+	server, cfg := newTestServer(t, &stubProvider{profile: []byte(`{"playerProfile":{"id":"public-player"}}`)})
+	call := func(method, path string, body any, headers http.Header) (*http.Response, []byte) {
+		return request(t, server.Client(), method, server.URL+path, cfg.APIKey, body, headers)
+	}
+	body := func(platform, sender, region, profile string) map[string]string {
+		return map[string]string{"platform": platform, "platformUserId": sender, "region": region, "profileId": profile}
+	}
+	tw := actorHeaders(testBot, "sender", "tw", "group") // Group may see public binding metadata only.
+	jp := actorHeaders(testBot, "sender", "jp", "private")
+	for _, wrong := range []map[string]string{
+		body(otherBot, "sender", "tw", "20000000001"), body(testBot, "someone-else", "tw", "20000000001"),
+		body(testBot, "sender", "jp", "99"),
+	} {
+		resp, raw := call("POST", "/v1/bindings", wrong, tw)
+		assertProofRequired(t, resp, raw)
+	}
+	resp, raw := call("POST", "/v1/bindings", body(testBot, "sender", "tw", "20000000001"), nil)
+	assertProofRequired(t, resp, raw)
+	partial := actorHeaders("", "sender", "tw", "")
+	resp, raw = call("POST", "/v1/bindings", body("qq", "sender", "tw", "20000000001"), partial)
+	assertProofRequired(t, resp, raw)
+
+	resp, raw = call("POST", "/v1/bindings", body(testBot, "sender", "tw", "20000000001"), tw)
+	var binding struct{ ID int64 }
+	if err := json.Unmarshal(raw, &binding); err != nil || resp.StatusCode != 201 || binding.ID <= 0 {
+		t.Fatalf("scoped metadata rejected: HTTP %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = call("POST", "/v1/bindings", body(testBot, "sender", "jp", "99"), jp)
+	if resp.StatusCode != 201 {
+		t.Fatalf("independent region binding rejected: HTTP %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = call("GET", "/v1/bindings/"+testBot+"/sender", nil, tw)
+	var list struct{ Bindings []struct{ ID int64 } }
+	if err := json.Unmarshal(raw, &list); err != nil || resp.StatusCode != 200 || len(list.Bindings) != 1 || list.Bindings[0].ID != binding.ID {
+		t.Fatalf("unexpected scoped list: HTTP %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = call("GET", "/v1/bindings/"+testBot+"/sender", nil, nil)
+	assertProofRequired(t, resp, raw)
+	resp, raw = call("GET", "/v1/bindings/"+testBot+"/someone-else", nil, tw)
+	assertProofRequired(t, resp, raw)
+	path := fmt.Sprintf("/v1/bindings/%d", binding.ID)
+	for _, wrong := range []http.Header{jp, actorHeaders(otherBot, "sender", "tw", "private"), actorHeaders(testBot, "sender", "", "private")} {
+		resp, raw = call("DELETE", path, nil, wrong)
+		assertProofRequired(t, resp, raw)
+	}
+	resp, raw = call("DELETE", path, nil, nil)
+	if resp.StatusCode != 404 {
+		t.Fatalf("headerless delete must not touch scoped metadata: HTTP %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = call("DELETE", path, nil, tw)
+	if resp.StatusCode != 204 {
+		t.Fatalf("exact scoped delete rejected: HTTP %d %s", resp.StatusCode, raw)
 	}
 }
 
@@ -265,34 +550,14 @@ func TestProfileAndBindingFlow(t *testing.T) {
 	}
 
 	resp, body = request(t, client, http.MethodPost, server.URL+"/v1/saves/import", "test-key", map[string]any{"bindingId": binding.ID})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("import status=%d body=%s", resp.StatusCode, body)
+	assertProofRequired(t, resp, body)
+	resp, body = request(t, client, http.MethodGet, server.URL+"/v1/bindings/qq/user-1", "test-key", nil)
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"playerId":"player-1"`)) {
+		t.Fatalf("legacy public lookup status=%d body=%s", resp.StatusCode, body)
 	}
-	var summary map[string]any
-	if err := json.Unmarshal(body, &summary); err != nil {
-		t.Fatal(err)
-	}
-	if summary["accountId"] != "21111111111" {
-		t.Fatalf("unexpected summary: %s", body)
-	}
-
-	resp, body = request(t, client, http.MethodGet, server.URL+"/v1/inventory/1", "test-key", nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("inventory status=%d body=%s", resp.StatusCode, body)
-	}
-
-	resp, body = request(t, client, http.MethodPost, server.URL+"/v1/deck/jobs", "test-key", map[string]any{
-		"bindingId": binding.ID, "eventId": 42, "difficulty": "expert",
-	})
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("deck status=%d body=%s", resp.StatusCode, body)
-	}
-	var job map[string]any
-	if err := json.Unmarshal(body, &job); err != nil {
-		t.Fatal(err)
-	}
-	if job["status"] != "unavailable" {
-		t.Fatalf("expected unavailable job, got %s", body)
+	resp, _ = request(t, client, http.MethodDelete, server.URL+"/v1/bindings/"+strconv.FormatInt(binding.ID, 10), "test-key", nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("legacy public delete status=%d", resp.StatusCode)
 	}
 }
 
@@ -373,7 +638,9 @@ func TestProfilesFavoritesAndSaveProgressionEndpoints(t *testing.T) {
 			},
 		}),
 	}
-	server, _ := newTestServer(t, provider)
+	subject := model.SaveOwnerSubject{AppID: "app_test", Platform: testBot, Sender: "u1", Region: "tw", ProfileID: "21111111111"}
+	actor := actorHeaders(subject.Platform, subject.Sender, subject.Region, "private")
+	server, _ := newTestServerWithVerifier(t, provider, fixedSaveGrant(subject, "21111111111"))
 
 	resp, body := request(t, server.Client(), http.MethodGet, server.URL+"/v1/profiles/tw?accountIds=21111111111", "test-key", nil)
 	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte("players")) {
@@ -385,11 +652,11 @@ func TestProfilesFavoritesAndSaveProgressionEndpoints(t *testing.T) {
 	}
 
 	resp, body = request(t, server.Client(), http.MethodPost, server.URL+"/v1/bindings", "test-key", map[string]any{
-		"platform":       "qq",
-		"platformUserId": "u1",
-		"region":         "tw",
-		"profileId":      "21111111111",
-	})
+		"platform":       subject.Platform,
+		"platformUserId": subject.Sender,
+		"region":         subject.Region,
+		"profileId":      subject.ProfileID,
+	}, actor)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create binding status=%d body=%s", resp.StatusCode, body)
 	}
@@ -399,7 +666,7 @@ func TestProfilesFavoritesAndSaveProgressionEndpoints(t *testing.T) {
 	if err := json.Unmarshal(body, &binding); err != nil {
 		t.Fatal(err)
 	}
-	resp, body = request(t, server.Client(), http.MethodGet, server.URL+"/v1/saves/progression/"+strconv.FormatInt(binding.ID, 10)+"?autoImport=1", "test-key", nil)
+	resp, body = request(t, server.Client(), http.MethodGet, server.URL+"/v1/saves/progression/"+strconv.FormatInt(binding.ID, 10)+"?autoImport=1", "test-key", nil, actor)
 	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"10":800`)) {
 		t.Fatalf("progression status=%d body=%s", resp.StatusCode, body)
 	}

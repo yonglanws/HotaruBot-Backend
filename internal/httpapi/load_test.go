@@ -103,24 +103,28 @@ func TestLocalCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	binding, err := st.UpsertBinding(ctx, model.Binding{Region: "tw", ProfileID: "20000000000",
-		Platform: "local-test", PlatformUserID: "synthetic"})
+	const profileID, account = "20000000000", "synthetic"
+	subject := model.SaveOwnerSubject{AppID: "capacity-fixture", Platform: testBot, Sender: "synthetic", Region: "tw", ProfileID: profileID}
+	binding, err := st.UpsertBinding(ctx, model.Binding{Region: subject.Region, ProfileID: subject.ProfileID,
+		Platform: subject.Platform, PlatformUserID: subject.Sender})
 	if err != nil {
 		t.Fatal(err)
 	}
-	blob, err := box.Encrypt([]byte(`{}`))
+	blob, err := box.Encrypt([]byte(`{"_profileId":"synthetic"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpsertSaveImport(ctx, binding, blob, model.InventorySummary{AccountID: "synthetic", SHA256: "synthetic", ImportedAt: time.Now()}); err != nil {
+	snapshot := model.SaveSnapshot{BindingID: binding.ID, Generation: binding.Generation,
+		Grant: model.SaveOwnerGrant{Subject: subject, DownloadAccountID: account, ProofVersion: "fixture-1"}}
+	if _, err := st.UpsertSaveImport(ctx, snapshot, 0, blob, model.InventorySummary{AccountID: account, SHA256: "synthetic", ImportedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	cfg := config.Config{APIKey: newRequestID(), AdminKey: newRequestID(), UpstreamMode: "gateway",
+	cfg := config.Config{APIKey: newRequestID(), AdminKey: newRequestID(), UpstreamMode: "gateway", OpenPlatformClientID: subject.AppID,
 		CacheTTLProfile: 10 * time.Minute, RankingBase: rankAPI.URL, RankingAPIKey: rankingKey,
 		RankingCacheTTLLine: 10 * time.Second, RankingCacheTTLHistory: time.Minute,
 		HaneokaWorkerURL: worker.URL, DeckQueueSize: 4, DeckMaxConcurrent: 1}
 	router := upstream.NewRouter(cfg.UpstreamMode, upstream.NewGateway(gateway.URL, newRequestID(), 4, 8, 1), nil)
-	svc := service.New(cfg, st, cache.New(st), box, router)
+	svc := service.NewWithSaveOwnerVerifier(cfg, st, cache.New(st), box, router, fixedSaveGrant(subject, account))
 	t.Cleanup(svc.Close)
 	cloud := httptest.NewServer(New(cfg, svc).Handler())
 	t.Cleanup(cloud.Close)
@@ -136,6 +140,11 @@ func TestLocalCapacity(t *testing.T) {
 			return 0, "", err
 		}
 		req.Header.Set("Authorization", "Bearer "+bearer)
+		if path == "/v1/deck/jobs" {
+			for name, values := range actorHeaders(subject.Platform, subject.Sender, subject.Region, "private") {
+				req.Header[name] = values
+			}
+		}
 		if body != "" {
 			req.Header.Set("Content-Type", "application/json")
 		}

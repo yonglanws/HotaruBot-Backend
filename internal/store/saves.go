@@ -11,17 +11,61 @@ import (
 	"hotarubot/ournotes-cloud/internal/model"
 )
 
-// UpsertSaveImport commits the encrypted snapshot only for the binding used to
-// select its download target. The upstream request runs outside the writer.
-func (s *Store) UpsertSaveImport(ctx context.Context, binding model.Binding, playerBlob []byte, summary model.InventorySummary) error {
+const bindingMatches = `b.id=? AND b.generation=? AND b.platform=? AND b.platform_user_id=? AND b.region=? AND b.profile_id=?`
+const saveOwnerMatches = `s.binding_generation=b.generation AND s.download_profile_id=b.profile_id
+  AND s.save_server=? AND s.proof_app_id=? AND s.account_id=? AND s.proof_version=?
+  AND s.proof_app_id<>'' AND s.account_id<>'' AND s.proof_version<>'' AND s.snapshot_version>0`
+const snapshotMatches = bindingMatches + ` AND ` + saveOwnerMatches + ` AND s.snapshot_version=?`
+
+func bindingArgs(snapshot model.SaveSnapshot) []any {
+	subject := snapshot.Grant.Subject
+	return []any{snapshot.BindingID, snapshot.Generation, subject.Platform, subject.Sender, subject.Region, subject.ProfileID}
+}
+
+func ownerArgs(snapshot model.SaveSnapshot) []any {
+	grant := snapshot.Grant
+	return []any{model.SaveServer(grant.Subject.Region), grant.Subject.AppID, grant.DownloadAccountID, grant.ProofVersion}
+}
+
+func snapshotArgs(snapshot model.SaveSnapshot) []any {
+	return append(append(bindingArgs(snapshot), ownerArgs(snapshot)...), snapshot.Version)
+}
+
+// SaveVersions reads only version/eligibility metadata, not summary or ciphertext.
+// An old proof's version still participates in the write CAS, but is not eligible.
+func (s *Store) SaveVersions(ctx context.Context, snapshot model.SaveSnapshot) (current, eligible int64, err error) {
+	err = s.readDB.QueryRowContext(ctx, `
+SELECT COALESCE(s.snapshot_version,0), CASE WHEN `+saveOwnerMatches+` THEN s.snapshot_version ELSE 0 END
+FROM bindings b LEFT JOIN save_imports s ON s.binding_id=b.id
+WHERE `+bindingMatches, append(ownerArgs(snapshot), bindingArgs(snapshot)...)...).Scan(&current, &eligible)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrBindingChanged
+	}
+	return
+}
+
+// UpsertSaveImport is a compare-and-swap against the exact binding and the
+// snapshot version active when the import started. Download and proof checks
+// happen outside the SQLite writer; old requests cannot overwrite new imports.
+func (s *Store) UpsertSaveImport(ctx context.Context, snapshot model.SaveSnapshot, expectedVersion int64, playerBlob []byte, summary model.InventorySummary) (int64, error) {
+	grant := snapshot.Grant
+	if grant.Subject.AppID == "" || grant.ProofVersion == "" || grant.DownloadAccountID == "" || summary.AccountID != grant.DownloadAccountID {
+		return 0, ErrBindingChanged
+	}
 	summaryJSON, err := json.Marshal(summary)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	res, err := s.writeDB.ExecContext(ctx, `
-INSERT INTO save_imports(binding_id, save_server, account_id, sha256, player_blob, summary_json, imported_at, binding_generation, download_profile_id)
-SELECT id, ?, ?, ?, ?, ?, ?, generation, profile_id FROM bindings
-WHERE id=? AND generation=? AND region=? AND profile_id=?
+	args := []any{model.SaveServer(grant.Subject.Region), grant.DownloadAccountID, summary.SHA256, playerBlob,
+		string(summaryJSON), summary.ImportedAt.Unix(), grant.Subject.AppID, grant.ProofVersion}
+	args = append(append(args, bindingArgs(snapshot)...), expectedVersion)
+	var version int64
+	err = s.writeDB.QueryRowContext(ctx, `
+INSERT INTO save_imports(binding_id, save_server, account_id, sha256, player_blob, summary_json, imported_at,
+                         binding_generation, download_profile_id, proof_app_id, proof_version, snapshot_version)
+SELECT b.id, ?, ?, ?, ?, ?, ?, b.generation, b.profile_id, ?, ?, COALESCE(s.snapshot_version,0)+1
+FROM bindings b LEFT JOIN save_imports s ON s.binding_id=b.id
+WHERE `+bindingMatches+` AND COALESCE(s.snapshot_version,0)=?
 ON CONFLICT(binding_id) DO UPDATE SET
   save_server=excluded.save_server,
   account_id=excluded.account_id,
@@ -30,34 +74,46 @@ ON CONFLICT(binding_id) DO UPDATE SET
   summary_json=excluded.summary_json,
   imported_at=excluded.imported_at,
   binding_generation=excluded.binding_generation,
-  download_profile_id=excluded.download_profile_id`,
-		model.SaveServer(binding.Region), summary.AccountID, summary.SHA256, playerBlob, string(summaryJSON), summary.ImportedAt.Unix(),
-		binding.ID, binding.Generation, binding.Region, binding.ProfileID)
-	if err != nil {
-		return err
+  download_profile_id=excluded.download_profile_id,
+  proof_app_id=excluded.proof_app_id,
+  proof_version=excluded.proof_version,
+  snapshot_version=excluded.snapshot_version
+RETURNING snapshot_version`, args...).Scan(&version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrBindingChanged
 	}
-	n, err := res.RowsAffected()
-	if err == nil && n == 0 {
-		return ErrBindingChanged
-	}
-	return err
+	return version, err
 }
 
-func (s *Store) GetSaveImport(ctx context.Context, binding model.Binding) (playerBlob []byte, summary model.InventorySummary, err error) {
+func (s *Store) GetSaveSummary(ctx context.Context, snapshot model.SaveSnapshot) (model.InventorySummary, error) {
+	_, summary, err := s.getSave(ctx, snapshot, false)
+	return summary, err
+}
+
+func (s *Store) GetSaveImport(ctx context.Context, snapshot model.SaveSnapshot) ([]byte, model.InventorySummary, error) {
+	return s.getSave(ctx, snapshot, true)
+}
+
+func (s *Store) getSave(ctx context.Context, snapshot model.SaveSnapshot, withBlob bool) ([]byte, model.InventorySummary, error) {
 	var summaryJSON string
 	var imported int64
-	err = s.readDB.QueryRowContext(ctx, `
-SELECT s.player_blob, s.summary_json, s.imported_at FROM save_imports s
-JOIN bindings b ON b.id=s.binding_id AND b.generation=s.binding_generation AND b.profile_id=s.download_profile_id
-WHERE b.id=? AND b.generation=? AND b.region=? AND b.profile_id=? AND s.save_server=?`,
-		binding.ID, binding.Generation, binding.Region, binding.ProfileID, model.SaveServer(binding.Region)).
-		Scan(&playerBlob, &summaryJSON, &imported)
+	var playerBlob []byte
+	columns := `s.summary_json, s.imported_at`
+	fields := []any{&summaryJSON, &imported}
+	if withBlob {
+		columns += `, s.player_blob`
+		fields = append(fields, &playerBlob)
+	}
+	err := s.readDB.QueryRowContext(ctx, `SELECT `+columns+`
+FROM bindings b JOIN save_imports s ON s.binding_id=b.id
+WHERE `+snapshotMatches, snapshotArgs(snapshot)...).Scan(fields...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, model.InventorySummary{}, ErrNotFound
 	}
 	if err != nil {
 		return nil, model.InventorySummary{}, err
 	}
+	var summary model.InventorySummary
 	if err := json.Unmarshal([]byte(summaryJSON), &summary); err != nil {
 		return nil, model.InventorySummary{}, fmt.Errorf("decode inventory summary: %w", err)
 	}

@@ -58,16 +58,17 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /v1/ranking/events/{region}/{eventID}/history", s.auth(http.HandlerFunc(s.handleRankingHistory)))
 	s.mux.Handle("POST /v1/ranking/events/sync", s.auth(http.HandlerFunc(s.handleRankingSync)))
 
-	s.mux.Handle("POST /v1/bindings", s.auth(http.HandlerFunc(s.handleCreateBinding)))
-	s.mux.Handle("GET /v1/bindings/{platform}/{userID}", s.auth(http.HandlerFunc(s.handleListBindings)))
-	s.mux.Handle("DELETE /v1/bindings/{bindingID}", s.auth(http.HandlerFunc(s.handleDeleteBinding)))
+	s.mux.Handle("POST /v1/bindings", s.bdonScope(s.handleCreateBinding, metadataScope))
+	s.mux.Handle("GET /v1/bindings/{platform}/{userID}", s.bdonScope(s.handleListBindings, metadataScope))
+	s.mux.Handle("DELETE /v1/bindings/{bindingID}", s.bdonScope(s.handleDeleteBinding, metadataScope))
+	s.mux.Handle("GET /v1/bindings/{bindingID}/save-access", s.bdonScope(s.handleSaveAccess, privateScope))
 
-	s.mux.Handle("POST /v1/saves/import", s.auth(http.HandlerFunc(s.handleImportSave)))
-	s.mux.Handle("GET /v1/saves/progression/{bindingID}", s.auth(http.HandlerFunc(s.handleSaveProgression)))
-	s.mux.Handle("GET /v1/inventory/{bindingID}", s.auth(http.HandlerFunc(s.handleInventory)))
+	s.mux.Handle("POST /v1/saves/import", s.bdonScope(s.handleImportSave, privateScope))
+	s.mux.Handle("GET /v1/saves/progression/{bindingID}", s.bdonScope(s.handleSaveProgression, privateScope))
+	s.mux.Handle("GET /v1/inventory/{bindingID}", s.bdonScope(s.handleInventory, privateScope))
 
-	s.mux.Handle("POST /v1/deck/jobs", s.auth(http.HandlerFunc(s.handleCreateDeckJob)))
-	s.mux.Handle("GET /v1/deck/jobs/{jobID}", s.auth(http.HandlerFunc(s.handleDeckJob)))
+	s.mux.Handle("POST /v1/deck/jobs", s.bdonScope(s.handleCreateDeckJob, privateScope))
+	s.mux.Handle("GET /v1/deck/jobs/{jobID}", s.bdonScope(s.handleDeckJob, privateJobLookup))
 	s.mux.Handle("GET /v1/deck/catalog/{region}", s.auth(http.HandlerFunc(s.handleDeckCatalog)))
 
 	s.mux.Handle("GET /v1/admin/status", s.adminAuth(http.HandlerFunc(s.handleAdminStatus)))

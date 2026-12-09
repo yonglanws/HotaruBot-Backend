@@ -7,17 +7,52 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"hotarubot/ournotes-cloud/internal/cache"
 	"hotarubot/ournotes-cloud/internal/config"
+	"hotarubot/ournotes-cloud/internal/model"
 	"hotarubot/ournotes-cloud/internal/secret"
 	"hotarubot/ournotes-cloud/internal/store"
 	"hotarubot/ournotes-cloud/internal/upstream"
 )
 
-func newTestServiceWithConfig(t *testing.T, cfg config.Config, fake *fakeProvider) *Service {
+const fixtureApp = "fixture-app"
+const fixtureBot = "bot:0123456789abcdef0123456789ab"
+const fixtureSender = "sender"
+
+var fixtureScope = model.RequestScope{Platform: fixtureBot, Sender: fixtureSender, Region: "tw", Audience: "private"}
+
+func fixtureGrant(profile, account string) model.SaveOwnerGrant {
+	return model.SaveOwnerGrant{Subject: model.SaveOwnerSubject{AppID: fixtureApp, Platform: fixtureBot,
+		Sender: fixtureSender, Region: "tw", ProfileID: profile}, DownloadAccountID: account, ProofVersion: "fixture-1"}
+}
+
+type fixtureVerifierFunc func(context.Context, model.SaveOwnerSubject) (model.SaveOwnerGrant, error)
+
+func (f fixtureVerifierFunc) VerifySaveOwner(ctx context.Context, subject model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+	return f(ctx, subject)
+}
+
+func newTestServiceWithConfig(t *testing.T, cfg config.Config, fake *fakeProvider, grants ...model.SaveOwnerGrant) *Service {
+	t.Helper()
+	var verifier SaveOwnerVerifier
+	if len(grants) > 0 {
+		verifier = fixtureVerifierFunc(func(_ context.Context, subject model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+			for _, grant := range grants {
+				if grant.Subject == subject {
+					return grant, nil
+				}
+			}
+			return model.SaveOwnerGrant{}, ErrProofRequired
+		})
+	}
+	return newFixtureService(t, cfg, fake, verifier)
+}
+
+func newFixtureService(t *testing.T, cfg config.Config, fake *fakeProvider, verifier SaveOwnerVerifier) *Service {
 	t.Helper()
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
@@ -28,40 +63,133 @@ func newTestServiceWithConfig(t *testing.T, cfg config.Config, fake *fakeProvide
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := New(cfg, st, cache.New(st), box, fake)
+	svc := NewWithSaveOwnerVerifier(cfg, st, cache.New(st), box, fake, verifier)
 	t.Cleanup(svc.Close)
 	return svc
 }
 
-func TestDeckWorkerRejectsPreviousBindingGeneration(t *testing.T) {
-	fake := &fakeProvider{
-		profileJSON: []byte(`{"playerProfile":{"id":"public-player"}}`),
-		saveGzip:    gzipJSON(t, map[string]any{"_player": map[string]any{"_profileId": 51, "_memberCards": []any{}}}),
-	}
-	svc, _ := newTestService(t, fake)
-	ctx := t.Context()
-	first, err := svc.CreateBinding(ctx, "test", "sender", "tw", "21111111111")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := svc.ImportSave(ctx, first.ID); err != nil {
-		t.Fatal(err)
-	}
-	job, err := svc.CreateDeckJob(ctx, first.ID, 42, 7, "expert", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := svc.CreateBinding(ctx, "test", "sender", "tw", "22222222222")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := svc.ImportSave(ctx, second.ID); err != nil {
-		t.Fatal(err)
-	}
-	svc.runDeckJob(deckTask{jobID: job.ID, binding: first, eventID: 42, songID: 7, difficulty: "expert"})
-	stored, err := svc.DeckJob(ctx, job.ID)
-	if err != nil || stored.Status != "failed" || stored.Error != "cannot read inventory: not found" {
-		t.Fatalf("worker consumed a snapshot for the replacement binding: %v", err)
+type observedBlobStore struct {
+	Store
+	reads atomic.Int64
+}
+
+func (s *observedBlobStore) GetSaveImport(ctx context.Context, snapshot model.SaveSnapshot) ([]byte, model.InventorySummary, error) {
+	s.reads.Add(1)
+	return s.Store.GetSaveImport(ctx, snapshot)
+}
+
+func TestDeckWorkerRejectsOldAuthorization(t *testing.T) {
+	for _, change := range []string{"rebind", "refresh", "revoke", "unbind", "stale job metadata"} {
+		t.Run(change, func(t *testing.T) {
+			first, second := fixtureGrant("21111111111", "51"), fixtureGrant("22222222222", "51")
+			fake := &fakeProvider{profileJSON: []byte(`{"playerProfile":{"id":"public-player"}}`),
+				saveGzip: gzipJSON(t, map[string]any{"_player": map[string]any{"_profileId": 51, "_memberCards": []any{}}})}
+			var revoked atomic.Bool
+			verifier := fixtureVerifierFunc(func(_ context.Context, subject model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+				for _, grant := range []model.SaveOwnerGrant{first, second} {
+					if !revoked.Load() && subject == grant.Subject {
+						return grant, nil
+					}
+				}
+				return model.SaveOwnerGrant{}, ErrProofRequired
+			})
+			var workerCalls atomic.Int64
+			entered, release := make(chan struct{}), make(chan struct{})
+			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if workerCalls.Add(1) == 1 {
+					close(entered)
+				}
+				select {
+				case <-release:
+					_, _ = io.WriteString(w, `{"status":"ok","result":{"teams":[{"power":123}]}}`)
+				case <-r.Context().Done():
+				}
+			}))
+			defer worker.Close()
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+			cfg := testConfig(t)
+			cfg.HaneokaWorkerURL = worker.URL
+			svc := newFixtureService(t, cfg, fake, verifier)
+			st := svc.store.(*store.Store)
+			observed := &observedBlobStore{Store: st}
+			svc.store = observed
+			ctx, cancel := context.WithTimeout(WithRequestScope(t.Context(), fixtureScope), 5*time.Second)
+			defer cancel()
+			binding, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", first.Subject.ProfileID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := svc.ImportSave(ctx, binding.ID); err != nil {
+				t.Fatal(err)
+			}
+			running, err := svc.CreateDeckJob(ctx, binding.ID, 42, 7, "expert", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("worker did not receive the current snapshot")
+			}
+			queued, err := svc.CreateDeckJob(ctx, binding.ID, 42, 7, "expert", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := observed.reads.Load(); got != 1 {
+				t.Fatalf("queue entry read a save BLOB: got %d total reads, want one worker read", got)
+			}
+			switch change {
+			case "rebind":
+				if _, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", second.Subject.ProfileID); err != nil {
+					t.Fatal(err)
+				}
+				fallthrough
+			case "refresh":
+				if _, err := svc.ImportSave(ctx, binding.ID); err != nil {
+					t.Fatal(err)
+				}
+			case "revoke":
+				revoked.Store(true)
+			case "unbind":
+				if err := svc.DeleteBinding(ctx, binding.ID); err != nil {
+					t.Fatal(err)
+				}
+			case "stale job metadata":
+				// The save still authorizes the actor. A stale persisted job pin
+				// alone must prevent the queued task from consuming that save.
+				if _, err := st.DB().ExecContext(ctx, `UPDATE deck_jobs SET snapshot_version=0 WHERE id IN (?,?)`, running.ID, queued.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, job := range []model.DeckJob{running, queued} {
+				if _, err := svc.DeckJob(ctx, job.ID); !errors.Is(err, ErrProofRequired) {
+					t.Fatalf("stale job lookup did not fail closed: %v", err)
+				}
+			}
+			close(release)
+			for svc.deckRuns.Load() != 2 {
+				select {
+				case <-ctx.Done():
+					t.Fatal("worker did not finish both tasks")
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+			if observed.reads.Load() != 1 || workerCalls.Load() != 1 {
+				t.Fatalf("stale queued task loaded or sent private data")
+			}
+			for _, job := range []model.DeckJob{running, queued} {
+				var status, result string
+				if err := st.DB().QueryRowContext(ctx, `SELECT status,result_json FROM deck_jobs WHERE id=?`, job.ID).Scan(&status, &result); err != nil || status != "failed" || result != "" {
+					t.Fatalf("stale worker output was not discarded: status=%q err=%v", status, err)
+				}
+			}
+		})
 	}
 }
 
@@ -91,9 +219,9 @@ func TestDeckQueueFullReturns429(t *testing.T) {
 	defer close(release)
 	cfg.HaneokaWorkerURL = worker.URL
 
-	svc := newTestServiceWithConfig(t, cfg, fake)
-	ctx := context.Background()
-	binding, err := svc.CreateBinding(ctx, "qq", "user-1", "tw", "21111111111")
+	svc := newTestServiceWithConfig(t, cfg, fake, fixtureGrant("21111111111", "21111111111"))
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	binding, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", "21111111111")
 	if err != nil {
 		t.Fatal(err)
 	}

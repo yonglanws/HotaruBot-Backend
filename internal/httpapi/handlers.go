@@ -298,6 +298,24 @@ func (s *Server) handleDeleteBinding(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// Treat invalid IDs exactly like missing or inaccessible private records.
+func privateBindingID(r *http.Request) int64 {
+	id, err := strconv.ParseInt(r.PathValue("bindingID"), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
+}
+
+func (s *Server) handleSaveAccess(w http.ResponseWriter, r *http.Request) {
+	access, err := s.svc.SaveAccess(r.Context(), privateBindingID(r))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, access)
+}
+
 type importSaveRequest struct {
 	BindingID int64 `json:"bindingId"`
 }
@@ -317,12 +335,7 @@ func (s *Server) handleImportSave(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInventory(w http.ResponseWriter, r *http.Request) {
-	id, err := parsePositiveInt64(r.PathValue("bindingID"), "bindingId")
-	if err != nil {
-		writeError(w, r, err)
-		return
-	}
-	summary, err := s.svc.Inventory(r.Context(), id)
+	summary, err := s.svc.Inventory(r.Context(), privateBindingID(r))
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -340,15 +353,10 @@ func parseBoolParam(raw string) bool {
 }
 
 func (s *Server) handleSaveProgression(w http.ResponseWriter, r *http.Request) {
-	id, err := parsePositiveInt64(r.PathValue("bindingID"), "bindingId")
-	if err != nil {
-		writeError(w, r, err)
-		return
-	}
 	q := r.URL.Query()
 	progression, err := s.svc.SaveProgression(
 		r.Context(),
-		id,
+		privateBindingID(r),
 		parseBoolParam(q.Get("refresh")),
 		parseBoolParam(q.Get("autoImport")),
 	)

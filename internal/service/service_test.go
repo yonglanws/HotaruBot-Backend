@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"hotarubot/ournotes-cloud/internal/config"
+	"hotarubot/ournotes-cloud/internal/model"
 	"hotarubot/ournotes-cloud/internal/upstream"
 )
 
@@ -85,6 +86,7 @@ func testConfig(t *testing.T) config.Config {
 		DataDir:                dir,
 		DBPath:                 filepath.Join(dir, "test.db"),
 		APIKey:                 "test-key",
+		OpenPlatformClientID:   fixtureApp,
 		UpstreamMode:           "gateway",
 		UpstreamTimeout:        5 * time.Second,
 		UpstreamMaxConcurrency: 4,
@@ -96,10 +98,10 @@ func testConfig(t *testing.T) config.Config {
 	}
 }
 
-func newTestService(t *testing.T, fake *fakeProvider) (*Service, config.Config) {
+func newTestService(t *testing.T, fake *fakeProvider, grants ...model.SaveOwnerGrant) (*Service, config.Config) {
 	t.Helper()
 	cfg := testConfig(t)
-	return newTestServiceWithConfig(t, cfg, fake), cfg
+	return newTestServiceWithConfig(t, cfg, fake, grants...), cfg
 }
 
 func gzipJSON(t *testing.T, value any) []byte {
@@ -256,10 +258,10 @@ func TestImportSaveSummarizesInventory(t *testing.T) {
 			},
 		}),
 	}
-	svc, _ := newTestService(t, fake)
-	ctx := context.Background()
+	svc, _ := newTestService(t, fake, fixtureGrant("21111111111", "21111111111"))
+	ctx := WithRequestScope(t.Context(), fixtureScope)
 
-	binding, err := svc.CreateBinding(ctx, "qq", "user-1", "tw", "21111111111")
+	binding, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", "21111111111")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,9 +301,9 @@ func TestDeckJobWithoutWorker(t *testing.T) {
 			"_player": map[string]any{"_profileId": 21111111111, "_memberCards": []any{}},
 		}),
 	}
-	svc, _ := newTestService(t, fake)
-	ctx := context.Background()
-	binding, err := svc.CreateBinding(ctx, "qq", "user-1", "tw", "21111111111")
+	svc, _ := newTestService(t, fake, fixtureGrant("21111111111", "21111111111"))
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	binding, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", "21111111111")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,14 +326,14 @@ func TestDeckJobWithWorker(t *testing.T) {
 			"_player": map[string]any{"_profileId": 21111111111, "_memberCards": []any{map[string]any{"_masterId": 1}}},
 		}),
 	}
-	svc, cfg := newTestService(t, fake)
-	worker := newFakeWorker(t, `{"status":"ok","team":{"power":123}}`)
+	worker := newFakeWorker(t, `{"status":"ok","attribution":"Team-building algorithm from Haneoka — https://haneoka.org","result":{"teams":[{"power":123}]},"player":{"_private":"fixture-internal-only"}}`)
 	defer worker.Close()
+	cfg := testConfig(t)
 	cfg.HaneokaWorkerURL = worker.URL
-	svc.cfg = cfg
+	svc := newTestServiceWithConfig(t, cfg, fake, fixtureGrant("21111111111", "21111111111"))
 
-	ctx := context.Background()
-	binding, err := svc.CreateBinding(ctx, "qq", "user-1", "tw", "21111111111")
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	binding, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", "21111111111")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,8 +351,10 @@ func TestDeckJobWithWorker(t *testing.T) {
 			t.Fatal(err)
 		}
 		if current.Status == "done" {
-			if !bytes.Contains(current.Result, []byte(`"power":123`)) {
-				t.Fatalf("unexpected result: %s", current.Result)
+			if !bytes.Contains(current.Result, []byte(`"power":123`)) ||
+				!bytes.Contains(current.Result, []byte("Team-building algorithm from Haneoka")) ||
+				bytes.Contains(current.Result, []byte("fixture-internal-only")) {
+				t.Fatal("worker envelope lost its compact result/attribution or retained echoed inventory")
 			}
 			return
 		}
@@ -409,9 +413,9 @@ func TestSaveProgressionAutoImportAndExtract(t *testing.T) {
 			},
 		}),
 	}
-	svc, _ := newTestService(t, fake)
-	ctx := context.Background()
-	binding, err := svc.CreateBinding(ctx, "qq", "user-1", "tw", "21111111111")
+	svc, _ := newTestService(t, fake, fixtureGrant("21111111111", "21111111111"))
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	binding, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", "21111111111")
 	if err != nil {
 		t.Fatal(err)
 	}

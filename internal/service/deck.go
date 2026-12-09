@@ -25,9 +25,11 @@ const maxCatalogResponse = 4 << 20
 const deckCatalogTTL = time.Hour
 
 func (s *Service) CreateDeckJob(ctx context.Context, bindingID, eventID, songID int64, difficulty string, goal json.RawMessage) (model.DeckJob, error) {
-	if bindingID <= 0 {
-		return model.DeckJob{}, &ValidationError{Field: "bindingId", Message: "must be positive"}
+	state, err := s.authorizeSave(ctx, bindingID)
+	if err != nil {
+		return model.DeckJob{}, err
 	}
+	snapshot := state.snapshot
 	if eventID < 0 {
 		return model.DeckJob{}, &ValidationError{Field: "eventId", Message: "must not be negative"}
 	}
@@ -45,53 +47,48 @@ func (s *Service) CreateDeckJob(ctx context.Context, bindingID, eventID, songID 
 	if err := json.Unmarshal(goal, &probe); err != nil {
 		return model.DeckJob{}, &ValidationError{Field: "goal", Message: "must be valid JSON"}
 	}
-	binding, err := s.GetBinding(ctx, bindingID)
-	if err != nil {
-		return model.DeckJob{}, err
-	}
-	if _, _, err := s.store.GetSaveImport(ctx, binding); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return model.DeckJob{}, &ValidationError{Field: "bindingId", Message: "no imported save; bind the profile and import the save first"}
-		}
-		return model.DeckJob{}, err
+	if snapshot.Version == 0 {
+		return model.DeckJob{}, &ValidationError{Field: "bindingId", Message: "no imported save; import the save first"}
 	}
 
+	now := time.Now().UTC().Truncate(time.Second)
 	job := model.DeckJob{
-		ID:         randomID(),
-		BindingID:  binding.ID,
-		Region:     binding.Region,
-		EventID:    eventID,
-		SongID:     songID,
-		Difficulty: difficulty,
-		Goal:       goal,
-		Status:     "queued",
+		SaveRevision: snapshot.Revision(),
+		ID:           randomID(),
+		BindingID:    bindingID,
+		Region:       snapshot.Grant.Subject.Region,
+		EventID:      eventID,
+		SongID:       songID,
+		Difficulty:   difficulty,
+		Goal:         goal,
+		Status:       "queued",
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
 	if strings.TrimSpace(s.cfg.HaneokaWorkerURL) == "" {
 		job.Status = "unavailable"
 		job.Error = "Haneoka worker is not configured; set HANEOKA_WORKER_URL"
-		if err := s.store.CreateDeckJob(ctx, job); err != nil {
-			return model.DeckJob{}, err
-		}
-		return s.store.GetDeckJob(ctx, job.ID)
 	}
-	if err := s.store.CreateDeckJob(ctx, job); err != nil {
+	if err := s.store.CreateDeckJob(ctx, job, snapshot); err != nil {
+		return model.DeckJob{}, hideStalePrivate(err)
+	}
+	if err := s.checkCurrentSnapshot(ctx, snapshot); err != nil {
+		if job.Status == "queued" {
+			s.failDeckJob(job.ID, "deck authorization is no longer current")
+		}
 		return model.DeckJob{}, err
 	}
-	task := deckTask{
-		jobID:      job.ID,
-		binding:    binding,
-		eventID:    eventID,
-		songID:     songID,
-		difficulty: difficulty,
-		goal:       goal,
+	if job.Status == "unavailable" {
+		return job, nil
 	}
+	scope, _ := requestScope(ctx)
 	select {
-	case s.deckQueue <- task:
-		return s.store.GetDeckJob(ctx, job.ID)
+	case s.deckQueue <- deckTask{job: job, scope: scope, snapshot: snapshot}:
+		return job, nil
 	default:
 		// The request context may already be canceled by the time the client
 		// sees the 429; persist the terminal state with its own timeout.
-		s.updateDeckJob(job.ID, "failed", nil, "deck queue is full; try again shortly")
+		s.failDeckJob(job.ID, "deck queue is full; try again shortly")
 		return model.DeckJob{}, &upstream.Error{
 			Status:     http.StatusTooManyRequests,
 			Code:       "deck_queue_full",
@@ -103,11 +100,36 @@ func (s *Service) CreateDeckJob(ctx context.Context, bindingID, eventID, songID 
 }
 
 func (s *Service) DeckJob(ctx context.Context, id string) (model.DeckJob, error) {
+	scope, _ := requestScope(ctx)
 	id = strings.TrimSpace(id)
-	if id == "" {
-		return model.DeckJob{}, &ValidationError{Field: "jobId", Message: "is required"}
+	if !scope.Valid() || scope.Audience != "private" || id == "" ||
+		s.ownerVerifier == nil || strings.TrimSpace(s.cfg.OpenPlatformClientID) == "" {
+		return model.DeckJob{}, ErrProofRequired
 	}
-	return s.store.GetDeckJob(ctx, id)
+	ref, err := s.store.LookupDeckJob(ctx, id, scope)
+	if err != nil {
+		return model.DeckJob{}, hideStalePrivate(err)
+	}
+	// Only this operation can derive the region. An explicit region is
+	// constrained by the scoped metadata query above; no cross-region fallback.
+	scope.Region = ref.Region
+	ctx = WithRequestScope(ctx, scope)
+	state, err := s.authorizeSave(ctx, ref.BindingID)
+	if err != nil {
+		return model.DeckJob{}, err
+	}
+	snapshot := state.snapshot
+	if snapshot.Version == 0 || snapshot.Revision() != ref.SaveRevision {
+		return model.DeckJob{}, ErrProofRequired
+	}
+	job, err := s.store.GetDeckJob(ctx, id, snapshot)
+	if err != nil {
+		return model.DeckJob{}, hideStalePrivate(err)
+	}
+	if err := s.checkCurrentSnapshot(ctx, snapshot); err != nil {
+		return model.DeckJob{}, err
+	}
+	return job, nil
 }
 
 // FailStaleDeckJobs closes jobs orphaned by a process restart.
@@ -128,14 +150,16 @@ func (s *Service) PurgeDeckJobs(ctx context.Context) (int64, error) {
 	return s.store.PurgeDeckJobs(ctx, time.Now().Add(-ttl), s.cfg.DeckJobKeep)
 }
 
-func (s *Service) updateDeckJob(jobID, status string, result json.RawMessage, jobErr string) {
+func (s *Service) failDeckJob(jobID, message string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := s.store.UpdateDeckJob(ctx, jobID, status, result, jobErr); err != nil {
-		slog.Warn("update deck job failed", "job", jobID, "status", status, "error", err)
-	} else if status == "failed" {
-		s.deckFailed.Add(1)
+	if err := s.store.FailDeckJob(ctx, jobID, message); err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			slog.Warn("close failed deck job", "error_type", fmt.Sprintf("%T", err))
+		}
+		return
 	}
+	s.deckFailed.Add(1)
 }
 
 func (s *Service) deckWorker() {
@@ -151,12 +175,8 @@ func (s *Service) deckWorker() {
 }
 
 func (s *Service) runDeckJob(task deckTask) {
-	jobID := task.jobID
-	binding := task.binding
-	eventID := task.eventID
-	songID := task.songID
-	difficulty := task.difficulty
-	goal := task.goal
+	job, snapshot := task.job, task.snapshot
+	fail := func(message string) { s.failDeckJob(job.ID, message) }
 	started := time.Now()
 	s.deckActive.Add(1)
 	defer func() {
@@ -166,84 +186,126 @@ func (s *Service) runDeckJob(task deckTask) {
 	}()
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			slog.Error("deck job panicked", "job", jobID, "panic_type", fmt.Sprintf("%T", recovered))
-			s.updateDeckJob(jobID, "failed", nil, "deck worker panicked")
+			slog.Error("deck job panicked", "panic_type", fmt.Sprintf("%T", recovered))
+			fail("deck worker panicked")
 		}
 	}()
-	ctx, cancel := context.WithTimeout(s.deckCtx, 10*time.Minute)
+	ctx, cancel := context.WithTimeout(WithRequestScope(s.deckCtx, task.scope), 10*time.Minute)
 	defer cancel()
-	s.updateDeckJob(jobID, "running", nil, "")
-
-	player, err := s.playerObject(ctx, binding)
+	if err := s.store.StartDeckJob(ctx, job.ID, snapshot); err != nil {
+		fail("deck authorization is no longer current")
+		return
+	}
+	if err := s.checkCurrentSnapshot(ctx, snapshot); err != nil {
+		fail("deck authorization is no longer current")
+		return
+	}
+	player, _, err := s.readPlayer(ctx, snapshot)
 	if err != nil {
-		s.updateDeckJob(jobID, "failed", nil, "cannot read inventory: "+err.Error())
+		fail("cannot read current inventory")
 		return
 	}
 	payload, err := json.Marshal(map[string]any{
-		"region":     binding.Region,
-		"profileId":  binding.ProfileID,
-		"eventId":    eventID,
-		"songId":     songID,
-		"difficulty": difficulty,
-		"goal":       goal,
+		"region":     snapshot.Grant.Subject.Region,
+		"profileId":  snapshot.Grant.Subject.ProfileID,
+		"eventId":    job.EventID,
+		"songId":     job.SongID,
+		"difficulty": job.Difficulty,
+		"goal":       job.Goal,
 		"player":     player,
 	})
 	if err != nil {
-		s.updateDeckJob(jobID, "failed", nil, err.Error())
+		fail("cannot build deck request")
 		return
 	}
 	base := strings.TrimRight(strings.TrimSpace(s.cfg.HaneokaWorkerURL), "/")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/recommend", bytes.NewReader(payload))
 	if err != nil {
-		s.updateDeckJob(jobID, "failed", nil, err.Error())
+		fail("cannot build deck request")
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if s.cfg.HaneokaWorkerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+s.cfg.HaneokaWorkerToken)
 	}
+	if err := s.checkCurrentSnapshot(ctx, snapshot); err != nil {
+		fail("deck authorization is no longer current")
+		return
+	}
 	resp, err := s.worker.Do(req)
 	if err != nil {
-		s.updateDeckJob(jobID, "failed", nil, "Haneoka worker: "+err.Error())
+		if isPrivateTimeout(err) {
+			fail("Haneoka worker timed out")
+		} else {
+			fail("Haneoka worker is unavailable")
+		}
 		return
 	}
 	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusTooManyRequests:
+		fail("Haneoka worker is busy; try again shortly")
+		return
+	case http.StatusGatewayTimeout:
+		fail("Haneoka worker timed out")
+		return
+	case http.StatusBadRequest:
+		fail("Haneoka rejected the request")
+		return
+	default:
+		fail("Haneoka worker is unavailable")
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxWorkerResponse+1))
 	if err != nil {
-		s.updateDeckJob(jobID, "failed", nil, "read worker response: "+err.Error())
+		if isPrivateTimeout(err) {
+			fail("Haneoka worker timed out")
+		} else {
+			fail("cannot read Haneoka worker response")
+		}
 		return
 	}
 	if len(body) > maxWorkerResponse {
-		s.updateDeckJob(jobID, "failed", nil, "worker response exceeds 8 MiB")
+		fail("worker response exceeds 8 MiB")
 		return
 	}
-	if resp.StatusCode != http.StatusOK {
-		s.updateDeckJob(jobID, "failed", nil, fmt.Sprintf("worker HTTP %d: %s", resp.StatusCode, truncate(string(body), 400)))
-		return
-	}
+	// The trusted worker's adapter returns a compact result, not the player.
+	// Do not persist echoed request fields or raw error/diagnostic text.
 	var envelope struct {
-		Status  string                           `json:"status"`
-		Errors  []struct{ Code, Message string } `json:"errors"`
-		Missing []struct{ Path, Code string }    `json:"missing"`
+		Status      string          `json:"status"`
+		Engine      json.RawMessage `json:"engine,omitempty"`
+		Dataset     json.RawMessage `json:"dataset,omitempty"`
+		Attribution string          `json:"attribution,omitempty"`
+		Result      json.RawMessage `json:"result,omitempty"`
 	}
-	_ = json.Unmarshal(body, &envelope)
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		fail("invalid Haneoka worker response")
+		return
+	}
 	switch envelope.Status {
 	case "ok":
-		s.updateDeckJob(jobID, "done", json.RawMessage(body), "")
 	case "invalid":
-		message := "Haneoka rejected the request"
-		if len(envelope.Errors) > 0 && envelope.Errors[0].Message != "" {
-			message = envelope.Errors[0].Message
-		}
-		s.updateDeckJob(jobID, "failed", json.RawMessage(body), message)
+		fail("Haneoka rejected the request")
+		return
 	case "incomplete":
-		message := "the imported save is missing fields required by Haneoka"
-		if len(envelope.Missing) > 0 && envelope.Missing[0].Path != "" {
-			message = "the imported save is missing " + envelope.Missing[0].Path
-		}
-		s.updateDeckJob(jobID, "failed", json.RawMessage(body), message)
+		fail("the imported save is missing fields required by Haneoka")
+		return
 	default:
-		s.updateDeckJob(jobID, "failed", json.RawMessage(body), "unexpected Haneoka worker status")
+		fail("unexpected Haneoka worker status")
+		return
+	}
+	result, err := json.Marshal(envelope)
+	if err != nil {
+		fail("invalid Haneoka worker response")
+		return
+	}
+	if err := s.checkCurrentSnapshot(ctx, snapshot); err != nil {
+		fail("deck authorization is no longer current")
+		return
+	}
+	if err := s.store.SaveDeckResult(ctx, job.ID, snapshot, result); err != nil {
+		fail("could not store a current deck result")
 	}
 }
 

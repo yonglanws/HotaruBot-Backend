@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -21,13 +23,13 @@ type errorBody struct {
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, service.ErrProofRequired) {
+		writeJSONError(w, http.StatusForbidden, "proof_required", "save owner proof is required")
+		return
+	}
 	var validation *service.ValidationError
 	if errors.As(err, &validation) {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", validation.Error())
-		return
-	}
-	if errors.Is(err, store.ErrBindingChanged) {
-		writeJSONError(w, http.StatusConflict, "binding_changed", "binding changed; read the current binding and import again")
 		return
 	}
 	if errors.Is(err, store.ErrNotFound) {
@@ -68,7 +70,15 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		writeJSONError(w, status, code, upstreamErr.Message)
 		return
 	}
-	slog.Error("request failed", "request_id", requestIDFrom(r), "error", err)
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeJSONError(w, http.StatusGatewayTimeout, "request_timeout", "request deadline exceeded")
+		return
+	}
+	if errors.Is(err, context.Canceled) {
+		writeJSONError(w, 499, "request_canceled", "request canceled")
+		return
+	}
+	slog.Error("request failed", "request_id", requestIDFrom(r), "error_type", fmt.Sprintf("%T", err))
 	writeJSONError(w, http.StatusInternalServerError, "internal", "internal server error")
 }
 

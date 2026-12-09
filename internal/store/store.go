@@ -166,5 +166,20 @@ PRAGMA user_version=1;`
 			return fmt.Errorf("migrate binding generations: %w", err)
 		}
 	}
+	if version < 2 {
+		// O-01 pinned a profile and a binding generation, not a save owner.
+		// Do not backfill proof or stamp old ciphertext or jobs as eligible.
+		const ownerProofColumns = `
+ALTER TABLE save_imports ADD COLUMN proof_app_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE save_imports ADD COLUMN proof_version TEXT NOT NULL DEFAULT '';
+ALTER TABLE save_imports ADD COLUMN snapshot_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE deck_jobs ADD COLUMN binding_generation INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE deck_jobs ADD COLUMN snapshot_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE deck_jobs ADD COLUMN proof_version TEXT NOT NULL DEFAULT '';
+PRAGMA user_version=2;`
+		if _, err := tx.ExecContext(ctx, ownerProofColumns); err != nil {
+			return fmt.Errorf("migrate save ownership: %w", err)
+		}
+	}
 	return tx.Commit()
 }
