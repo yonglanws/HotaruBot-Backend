@@ -1,6 +1,6 @@
 # HotaruBot-Backend
 
-《BanG Dream! Our Notes》机器人后端服务群，配合前端 AstrBot 插件 `astrbot_plugin_bdon`（独立仓库）提供玩家资料、榜线与历史曲线、公告、卡组查询、存档管理与 Haneoka 智能组卡能力。
+《BanG Dream! Our Notes》机器人后端服务群，配合前端 AstrBot 插件 HotaruBot-Frontend（`astrbot_plugin_bdon`，独立仓库）提供玩家资料、榜线与历史曲线、公告、卡组查询、存档管理与 Haneoka 智能组卡能力。
 
 ## 整体架构与前后端协作
 
@@ -13,7 +13,7 @@
 QQ / OneBot 用户
       │
       ▼
-AstrBot + astrbot_plugin_bdon（前端插件，独立仓库）
+AstrBot + HotaruBot-Frontend（astrbot_plugin_bdon，独立仓库）
       │ 内网 HTTP + Bearer + X-BDON-* 作用域头
       ▼
 ournotes-cloud（Go 主服务 :8081）
@@ -37,7 +37,7 @@ ournotes-cloud（Go 主服务 :8081）
 ## 仓库目录
 
 ```text
-HotaruBot/
+HotaruBot-Backend/
 ├── cmd/
 │   ├── ournotes-cloud/      # 主服务入口
 │   └── moenotes-ranking/    # 榜线历史服务入口
