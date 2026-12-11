@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"hotarubot/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/model"
 )
 
 var (

@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/model"
-	"hotarubot/ournotes-cloud/internal/store"
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/store"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 func TestRebindingRequiresFreshSave(t *testing.T) {
@@ -55,12 +55,25 @@ func TestRebindingRequiresFreshSave(t *testing.T) {
 		}
 	}
 	current := bind(second)
-	if current.ID != before.ID {
-		t.Fatal("same-region binding ID changed")
+	if current.ID == before.ID || current.SlotOrder != 2 || current.IsPrimary {
+		t.Fatalf("expected second account in new slot, got %+v (first=%+v)", current, before)
+	}
+	// First account save remains intact while second account requires its own import.
+	if _, err := svc.Inventory(ctx, before.ID); err != nil {
+		t.Fatalf("adding secondary account invalidated primary save: %v", err)
 	}
 	requireFresh(current)
-	requireFresh(bind(first))
-	current = bind(second)
+
+	// Unbinding first and rebinding it creates a new binding row that requires a fresh import.
+	if err := svc.DeleteBinding(ctx, before.ID); err != nil {
+		t.Fatal(err)
+	}
+	reboundFirst := bind(first)
+	if reboundFirst.ID == before.ID {
+		t.Fatal("rebinding after unbind reused deleted binding ID")
+	}
+	requireFresh(reboundFirst)
+
 	fake.saveGzip = gzipJSON(t, map[string]any{"_player": map[string]any{"_profileId": 52, "_memberCards": []any{}}})
 	if _, err := svc.ImportSave(ctx, current.ID); err != nil {
 		t.Fatal(err)
@@ -207,8 +220,11 @@ func TestInFlightImportRequiresCurrentBinding(t *testing.T) {
 			case "unbind":
 				err = svc.DeleteBinding(ctx, b.ID)
 			case "rebind":
+				// Simulate deleting the in-flight binding and binding a new profile.
 				wantProfile = second.Subject.ProfileID
-				_, err = svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", wantProfile)
+				if err = svc.DeleteBinding(ctx, b.ID); err == nil {
+					_, err = svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", wantProfile)
+				}
 			case "revoke":
 				wantProfile = first.Subject.ProfileID
 				revoked.Store(true)
@@ -228,6 +244,10 @@ func TestInFlightImportRequiresCurrentBinding(t *testing.T) {
 			if wantProfile == "" {
 				if _, err := svc.GetBinding(ctx, b.ID); !errors.Is(err, store.ErrNotFound) {
 					t.Errorf("unbind did not persist: %v", err)
+				}
+			} else if change == "rebind" {
+				if _, err := svc.GetBinding(ctx, b.ID); !errors.Is(err, store.ErrNotFound) {
+					t.Errorf("old binding %d still exists after rebind replacement: %v", b.ID, err)
 				}
 			} else if current, err := svc.GetBinding(ctx, b.ID); err != nil || current.ProfileID != wantProfile {
 				t.Errorf("rebind did not persist: %v", err)

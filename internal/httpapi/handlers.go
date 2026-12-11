@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/service"
+	"hotarubot-backend/ournotes-cloud/internal/service"
 )
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -260,6 +260,7 @@ type createBindingRequest struct {
 	PlatformUserID string `json:"platformUserId"`
 	Region         string `json:"region"`
 	ProfileID      string `json:"profileId"`
+	SetPrimary     bool   `json:"setPrimary"`
 }
 
 func (s *Server) handleCreateBinding(w http.ResponseWriter, r *http.Request) {
@@ -268,21 +269,56 @@ func (s *Server) handleCreateBinding(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid_body", err.Error())
 		return
 	}
-	binding, err := s.svc.CreateBinding(r.Context(), req.Platform, req.PlatformUserID, req.Region, req.ProfileID)
+	binding, created, err := s.svc.UpsertBinding(r.Context(), req.Platform, req.PlatformUserID, req.Region, req.ProfileID, req.SetPrimary)
 	if err != nil {
 		writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, binding)
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, binding)
 }
 
 func (s *Server) handleListBindings(w http.ResponseWriter, r *http.Request) {
-	bindings, err := s.svc.ListBindings(r.Context(), r.PathValue("platform"), r.PathValue("userID"))
+	platform := r.PathValue("platform")
+	userID := r.PathValue("userID")
+	bindings, err := s.svc.ListBindingsForRegion(r.Context(), platform, userID, r.URL.Query().Get("region"))
 	if err != nil {
 		writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"bindings": bindings})
+	pref, err := s.svc.GetUserPreference(r.Context(), platform, userID)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bindings":      bindings,
+		"defaultRegion": pref.DefaultRegion,
+	})
+}
+
+func (s *Server) handleSetPrimaryBinding(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePositiveInt64(r.PathValue("bindingID"), "bindingId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		var body struct{}
+		if err := decodeJSON(w, r, &body); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, "invalid_body", err.Error())
+			return
+		}
+	}
+	binding, err := s.svc.SetPrimaryBinding(r.Context(), id)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, binding)
 }
 
 func (s *Server) handleDeleteBinding(w http.ResponseWriter, r *http.Request) {
@@ -291,11 +327,39 @@ func (s *Server) handleDeleteBinding(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	if err := s.svc.DeleteBinding(r.Context(), id); err != nil {
+	res, err := s.svc.DeleteBindingWithPromotion(r.Context(), id)
+	if err != nil {
 		writeError(w, r, err)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGetUserPreference(w http.ResponseWriter, r *http.Request) {
+	pref, err := s.svc.GetUserPreference(r.Context(), r.PathValue("platform"), r.PathValue("userID"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"defaultRegion": pref.DefaultRegion})
+}
+
+type setUserPreferenceRequest struct {
+	DefaultRegion string `json:"defaultRegion"`
+}
+
+func (s *Server) handleSetUserPreference(w http.ResponseWriter, r *http.Request) {
+	var req setUserPreferenceRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	pref, err := s.svc.SetUserPreference(r.Context(), r.PathValue("platform"), r.PathValue("userID"), req.DefaultRegion)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"defaultRegion": pref.DefaultRegion})
 }
 
 // Treat invalid IDs exactly like missing or inaccessible private records.

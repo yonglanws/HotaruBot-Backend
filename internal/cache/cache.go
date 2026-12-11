@@ -14,6 +14,9 @@ const (
 	defaultMaxMemoryEntries = 512
 	defaultMaxMemoryItem    = 2 << 20  // 2 MiB
 	defaultMaxMemoryBytes   = 64 << 20 // 64 MiB total
+	// Definitive misses live in their own map so they can never evict a
+	// positive payload from the LRU.
+	defaultMaxNegativeEntries = 1024
 	// Backstop for the whole fill, including local waits and L2. The worker
 	// catalog's own 3m HTTP timeout (and shorter upstream defaults) still applies.
 	maxSharedLoadTime = 4 * time.Minute
@@ -56,6 +59,9 @@ type Cache struct {
 	memHits   atomic.Uint64
 	storeHits atomic.Uint64
 	misses    atomic.Uint64
+
+	negMu    sync.Mutex
+	negative map[string]negativeEntry
 }
 
 type memEntry struct {
@@ -64,6 +70,13 @@ type memEntry struct {
 	contentType string
 	expiresAt   time.Time
 	size        int
+}
+
+// negativeEntry is a definitive, non-positive answer kept in memory only. It
+// is never written to L2 and never counted in Stats.
+type negativeEntry struct {
+	err       error
+	expiresAt time.Time
 }
 
 type cacheResult struct {
@@ -99,6 +112,7 @@ func New(backend Backend) *Cache {
 		maxEntries: defaultMaxMemoryEntries,
 		maxItem:    defaultMaxMemoryItem,
 		maxBytes:   defaultMaxMemoryBytes,
+		negative:   make(map[string]negativeEntry),
 	}
 }
 
@@ -116,6 +130,78 @@ func (c *Cache) FetchJSON(ctx context.Context, key string, ttl time.Duration, lo
 // FetchBytes is FetchJSON for images and other non-JSON payloads.
 func (c *Cache) FetchBytes(ctx context.Context, key string, ttl time.Duration, contentType string, loader func(context.Context) ([]byte, error)) ([]byte, string, error) {
 	return c.fetch(ctx, key, ttl, contentType, loader)
+}
+
+// FetchJSONWithNegative is FetchJSON plus a short-lived memory of definitive
+// misses. When loader fails with an error accepted by isNegative, the error is
+// remembered for negativeTTL and replayed to later callers without touching
+// L2 or upstream. A success clears any remembered miss. Transient failures are
+// not remembered; isNegative decides, so callers keep control over which
+// errors are definitive. Negative hits are not counted as misses because no
+// load was attempted.
+func (c *Cache) FetchJSONWithNegative(ctx context.Context, key string, ttl, negativeTTL time.Duration, loader func(context.Context) ([]byte, error), isNegative func(error) bool) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err, ok := c.negativeResult(key); ok {
+		return nil, err
+	}
+	payload, err := c.FetchJSON(ctx, key, ttl, loader)
+	if err == nil {
+		c.dropNegative(key)
+		return payload, nil
+	}
+	if isNegative != nil && negativeTTL > 0 && isNegative(err) {
+		c.rememberNegative(key, err, negativeTTL)
+	}
+	return nil, err
+}
+
+// negativeResult returns a live remembered miss and lazily drops expired ones.
+func (c *Cache) negativeResult(key string) (error, bool) {
+	now := time.Now()
+	c.negMu.Lock()
+	defer c.negMu.Unlock()
+	entry, ok := c.negative[key]
+	if !ok {
+		return nil, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(c.negative, key)
+		return nil, false
+	}
+	return entry.err, true
+}
+
+// rememberNegative stores a definitive miss without growing past the fixed
+// bound. When the map is full it first drops expired entries; if it is still
+// full the miss is simply not remembered (fail open) so lookups keep reaching
+// upstream instead of pinning arbitrary errors.
+func (c *Cache) rememberNegative(key string, err error, ttl time.Duration) {
+	expiresAt := time.Now().Add(ttl)
+	if !time.Now().Before(expiresAt) {
+		return
+	}
+	c.negMu.Lock()
+	defer c.negMu.Unlock()
+	if _, exists := c.negative[key]; !exists && len(c.negative) >= defaultMaxNegativeEntries {
+		now := time.Now()
+		for k, entry := range c.negative {
+			if !now.Before(entry.expiresAt) {
+				delete(c.negative, k)
+			}
+		}
+		if len(c.negative) >= defaultMaxNegativeEntries {
+			return
+		}
+	}
+	c.negative[key] = negativeEntry{err: err, expiresAt: expiresAt}
+}
+
+func (c *Cache) dropNegative(key string) {
+	c.negMu.Lock()
+	delete(c.negative, key)
+	c.negMu.Unlock()
 }
 
 func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaultContentType string, loader func(context.Context) ([]byte, error)) ([]byte, string, error) {
@@ -358,6 +444,13 @@ func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
 		}
 	}
 	c.mu.Unlock()
+	c.negMu.Lock()
+	for k := range c.negative {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.negative, k)
+		}
+	}
+	c.negMu.Unlock()
 	return c.store.CacheDeletePrefix(ctx, prefix)
 }
 

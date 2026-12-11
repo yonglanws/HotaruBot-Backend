@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/config"
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/config"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 func rankingTestConfig(t *testing.T, base string) config.Config {

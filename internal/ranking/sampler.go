@@ -12,11 +12,11 @@ import (
 
 	"golang.org/x/time/rate"
 
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
-// RankingProvider is the single upstream call the sampler needs. Gateway
-// satisfies it; the sampler never talks to the Open Platform.
+// RankingProvider is the single upstream call the sampler needs. Gateway,
+// OpenPlatform, and upstream.Router satisfy it.
 type RankingProvider interface {
 	EventRanking(ctx context.Context, region string, eventID int64, ranks []int) (json.RawMessage, error)
 }

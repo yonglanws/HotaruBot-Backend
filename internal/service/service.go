@@ -12,12 +12,12 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
-	"hotarubot/ournotes-cloud/internal/cache"
-	"hotarubot/ournotes-cloud/internal/config"
-	"hotarubot/ournotes-cloud/internal/model"
-	"hotarubot/ournotes-cloud/internal/rankingclient"
-	"hotarubot/ournotes-cloud/internal/secret"
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/cache"
+	"hotarubot-backend/ournotes-cloud/internal/config"
+	"hotarubot-backend/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/rankingclient"
+	"hotarubot-backend/ournotes-cloud/internal/secret"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 // Store defines the persistence contract needed by Service.
@@ -25,11 +25,17 @@ type Store interface {
 	cache.Backend
 	Ping(ctx context.Context) error
 	UpsertBinding(ctx context.Context, b model.Binding) (model.Binding, error)
+	UpsertBindingWithOptions(ctx context.Context, b model.Binding, setPrimary bool, maxPerRegion int) (model.Binding, bool, error)
 	GetBinding(ctx context.Context, id int64) (model.Binding, error)
 	GetBindingByUser(ctx context.Context, platform, userID, region string) (model.Binding, error)
 	ListBindings(ctx context.Context, platform, userID string) ([]model.Binding, error)
+	ListBindingsByRegion(ctx context.Context, platform, userID, region string) ([]model.Binding, error)
+	SetPrimaryBinding(ctx context.Context, id int64, scope *model.RequestScope) (model.Binding, error)
 	CountBindings(ctx context.Context) (int, error)
 	DeleteBinding(ctx context.Context, id int64, scope *model.RequestScope) error
+	DeleteBindingWithPromotion(ctx context.Context, id int64, scope *model.RequestScope) (int64, error)
+	GetUserPreference(ctx context.Context, platform, userID string) (model.UserPreference, error)
+	UpsertUserPreference(ctx context.Context, pref model.UserPreference) (model.UserPreference, error)
 	SaveVersions(ctx context.Context, snapshot model.SaveSnapshot) (current, eligible int64, err error)
 	UpsertSaveImport(ctx context.Context, snapshot model.SaveSnapshot, expectedVersion int64, playerBlob []byte, summary model.InventorySummary) (int64, error)
 	GetSaveSummary(ctx context.Context, snapshot model.SaveSnapshot) (model.InventorySummary, error)
@@ -137,6 +143,7 @@ type Status struct {
 	OpenPlatformConfigured bool                 `json:"openPlatformConfigured"`
 	HaneokaConfigured      bool                 `json:"haneokaConfigured"`
 	RankingConfigured      bool                 `json:"rankingConfigured"`
+	OwnerVerifierMode      string               `json:"ownerVerifierMode,omitempty"`
 	CacheEntries           int                  `json:"cacheEntries"`
 	Bindings               int                  `json:"bindings"`
 	SaveImports            int                  `json:"saveImports"`
@@ -189,6 +196,7 @@ func (s *Service) RuntimeStatus() Status {
 		UpstreamMode:      s.cfg.UpstreamMode,
 		HaneokaConfigured: s.cfg.HaneokaWorkerURL != "",
 		RankingConfigured: s.ranking != nil,
+		OwnerVerifierMode: s.cfg.OwnerVerifierMode,
 		DeckQueueDepth:    len(s.deckQueue),
 		DeckQueueCap:      cap(s.deckQueue),
 		DeckActive:        s.deckActive.Load(),

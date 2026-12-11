@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 type fixedClock struct {

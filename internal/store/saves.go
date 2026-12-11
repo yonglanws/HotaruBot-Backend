@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/model"
 )
 
 const bindingMatches = `b.id=? AND b.generation=? AND b.platform=? AND b.platform_user_id=? AND b.region=? AND b.profile_id=?`

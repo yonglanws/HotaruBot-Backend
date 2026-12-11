@@ -2,7 +2,6 @@
 .gitignore
 .venv
 .toolchain
-.zcode
 .pytest_cache
 .ruff_cache
 __pycache__

@@ -13,8 +13,9 @@ import (
 )
 
 var (
-	ErrNotFound       = errors.New("not found")
-	ErrBindingChanged = errors.New("binding changed; read the current binding and import again")
+	ErrNotFound             = errors.New("not found")
+	ErrBindingChanged       = errors.New("binding changed; read the current binding and import again")
+	ErrBindingLimitExceeded = errors.New("binding limit exceeded for region")
 )
 
 // Store wraps SQLite with a serialized single-connection writer pool and a
@@ -139,6 +140,26 @@ CREATE TABLE IF NOT EXISTS deck_jobs (
 CREATE INDEX IF NOT EXISTS deck_jobs_binding ON deck_jobs(binding_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS deck_jobs_created_at ON deck_jobs(created_at);
 `
+	var preVersion int
+	if err := s.writeDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&preVersion); err != nil {
+		return err
+	}
+	fkDisabled := false
+	if preVersion < 3 {
+		// Rebuilding bindings while save_imports holds a foreign key requires
+		// disabling foreign_keys outside the transaction so save_imports keeps
+		// its reference to bindings(id) ON DELETE CASCADE.
+		if _, err := s.writeDB.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
+			return fmt.Errorf("disable foreign keys for migration: %w", err)
+		}
+		fkDisabled = true
+		defer func() {
+			if fkDisabled {
+				_, _ = s.writeDB.ExecContext(context.Background(), "PRAGMA foreign_keys = ON")
+			}
+		}()
+	}
+
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -181,5 +202,52 @@ PRAGMA user_version=2;`
 			return fmt.Errorf("migrate save ownership: %w", err)
 		}
 	}
-	return tx.Commit()
+	if version < 3 {
+		const multiAccountBindings = `
+CREATE TABLE bindings_v3 (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  platform TEXT NOT NULL,
+  platform_user_id TEXT NOT NULL,
+  region TEXT NOT NULL,
+  profile_id TEXT NOT NULL,
+  player_id TEXT NOT NULL DEFAULT '',
+  display_name TEXT NOT NULL DEFAULT '',
+  slot_order INTEGER NOT NULL DEFAULT 1,
+  is_primary INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  generation INTEGER NOT NULL DEFAULT 1,
+  UNIQUE(platform, platform_user_id, region, profile_id)
+);
+INSERT INTO bindings_v3(id, platform, platform_user_id, region, profile_id, player_id, display_name, slot_order, is_primary, created_at, generation)
+SELECT id, platform, platform_user_id, region, profile_id, player_id, display_name, 1, 1, created_at, generation
+FROM bindings;
+DROP TABLE bindings;
+ALTER TABLE bindings_v3 RENAME TO bindings;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bindings_primary_per_region
+  ON bindings(platform, platform_user_id, region)
+  WHERE is_primary = 1;
+CREATE INDEX IF NOT EXISTS idx_bindings_user_region_slot
+  ON bindings(platform, platform_user_id, region, slot_order, id);
+CREATE TABLE IF NOT EXISTS user_preferences (
+  platform TEXT NOT NULL,
+  platform_user_id TEXT NOT NULL,
+  default_region TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(platform, platform_user_id)
+);
+PRAGMA user_version=3;`
+		if _, err := tx.ExecContext(ctx, multiAccountBindings); err != nil {
+			return fmt.Errorf("migrate multi-account bindings: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if fkDisabled {
+		fkDisabled = false
+		if _, err := s.writeDB.ExecContext(ctx, "PRAGMA foreign_keys = ON"); err != nil {
+			return fmt.Errorf("re-enable foreign keys after migration: %w", err)
+		}
+	}
+	return nil
 }

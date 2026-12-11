@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/cache"
-	"hotarubot/ournotes-cloud/internal/model"
-	"hotarubot/ournotes-cloud/internal/store"
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/cache"
+	"hotarubot-backend/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/store"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 const maxWorkerResponse = 8 << 20
@@ -102,9 +102,14 @@ func (s *Service) CreateDeckJob(ctx context.Context, bindingID, eventID, songID 
 func (s *Service) DeckJob(ctx context.Context, id string) (model.DeckJob, error) {
 	scope, _ := requestScope(ctx)
 	id = strings.TrimSpace(id)
-	if !scope.Valid() || scope.Audience != "private" || id == "" ||
-		s.ownerVerifier == nil || strings.TrimSpace(s.cfg.OpenPlatformClientID) == "" {
+	if !scope.Valid() || scope.Audience != "private" || id == "" || s.ownerVerifier == nil {
 		return model.DeckJob{}, ErrProofRequired
+	}
+	if dv, ok := s.ownerVerifier.(interface{ Disabled() bool }); ok && dv.Disabled() {
+		return model.DeckJob{}, ErrOwnerVerifierUnavailable
+	}
+	if strings.TrimSpace(s.cfg.OpenPlatformClientID) == "" {
+		return model.DeckJob{}, ErrOwnerVerifierUnavailable
 	}
 	ref, err := s.store.LookupDeckJob(ctx, id, scope)
 	if err != nil {

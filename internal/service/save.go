@@ -17,9 +17,9 @@ import (
 	"strings"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/model"
-	"hotarubot/ournotes-cloud/internal/store"
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/store"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 const (

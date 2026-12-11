@@ -10,13 +10,13 @@ import (
 	"sync"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/cache"
-	"hotarubot/ournotes-cloud/internal/config"
-	"hotarubot/ournotes-cloud/internal/httpapi"
-	"hotarubot/ournotes-cloud/internal/secret"
-	"hotarubot/ournotes-cloud/internal/service"
-	"hotarubot/ournotes-cloud/internal/store"
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/cache"
+	"hotarubot-backend/ournotes-cloud/internal/config"
+	"hotarubot-backend/ournotes-cloud/internal/httpapi"
+	"hotarubot-backend/ournotes-cloud/internal/secret"
+	"hotarubot-backend/ournotes-cloud/internal/service"
+	"hotarubot-backend/ournotes-cloud/internal/store"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 // App owns the initialized dependencies and HTTP server lifecycle.
@@ -46,7 +46,13 @@ func New(cfg config.Config, version string) (*App, error) {
 	open := upstream.NewOpenPlatform(cfg.OpenPlatformBase, cfg.OpenPlatformAppKey, int(cfg.UpstreamTimeout.Seconds()), cfg.UpstreamMaxConcurrency, cfg.OpenPlatformRPS)
 	router := upstream.NewRouter(cfg.UpstreamMode, gateway, open)
 
-	svc := service.New(cfg, st, cache.New(st), box, router)
+	verifier, err := service.NewSaveOwnerVerifier(cfg)
+	if err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("save owner verifier: %w", err)
+	}
+
+	svc := service.NewWithSaveOwnerVerifier(cfg, st, cache.New(st), box, router, verifier)
 	if stale, err := svc.FailStaleDeckJobs(context.Background()); err != nil {
 		slog.Warn("failed to close stale deck jobs", "error", err)
 	} else if stale > 0 {
@@ -97,6 +103,7 @@ func (a *App) Run(ctx context.Context) error {
 			"gateway_configured", a.router.GatewayConfigured(),
 			"open_platform_configured", a.router.OpenConfigured(),
 			"haneoka_configured", a.cfg.HaneokaWorkerURL != "",
+			"owner_verifier_mode", a.cfg.OwnerVerifierMode,
 		)
 		if err := a.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err

@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/cache"
-	"hotarubot/ournotes-cloud/internal/config"
-	"hotarubot/ournotes-cloud/internal/service"
-	"hotarubot/ournotes-cloud/internal/store"
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/cache"
+	"hotarubot-backend/ournotes-cloud/internal/config"
+	"hotarubot-backend/ournotes-cloud/internal/service"
+	"hotarubot-backend/ournotes-cloud/internal/store"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 func TestMetricsReportsActualUpstream429AndCacheHits(t *testing.T) {

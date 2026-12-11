@@ -104,6 +104,8 @@ func (s RequestScope) Private() bool {
 }
 
 // Binding maps one chat-platform user to one game profile in one region.
+// Multiple bindings may exist per (platform, platformUserId, region); at most
+// one per region has IsPrimary=true.
 type Binding struct {
 	ID             int64     `json:"id"`
 	Platform       string    `json:"platform"`
@@ -112,8 +114,25 @@ type Binding struct {
 	ProfileID      string    `json:"profileId"`
 	PlayerID       string    `json:"playerId,omitempty"`
 	DisplayName    string    `json:"displayName,omitempty"`
+	SlotOrder      int       `json:"slotOrder"`
+	IsPrimary      bool      `json:"isPrimary"`
 	CreatedAt      time.Time `json:"createdAt"`
-	Generation     int64     `json:"-"`
+	Generation     int64     `json:"generation"`
+}
+
+// DeleteBindingResult reports the outcome of unbinding and any automatic
+// primary-slot promotion within the same region.
+type DeleteBindingResult struct {
+	Deleted           bool  `json:"deleted"`
+	PromotedBindingID int64 `json:"promotedBindingId,omitempty"`
+}
+
+// UserPreference stores per-user cross-region settings such as default region.
+type UserPreference struct {
+	Platform       string    `json:"platform"`
+	PlatformUserID string    `json:"platformUserId"`
+	DefaultRegion  string    `json:"defaultRegion"`
+	UpdatedAt      time.Time `json:"updatedAt"`
 }
 
 // SaveOwnerSubject is the exact private target for which the verifier must

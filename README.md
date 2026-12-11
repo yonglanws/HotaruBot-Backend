@@ -1,161 +1,118 @@
-# OurNotes Bot（Haruki 式）
+# HotaruBot-Backend
 
-《BanG Dream! Our Notes》的 Haruki 式机器人后端 + AstrBot 插件。
+《BanG Dream! Our Notes》机器人后端服务群，配合前端 AstrBot 插件 `astrbot_plugin_bdon`（独立仓库）提供玩家资料、榜线与历史曲线、公告、卡组查询、存档管理与 Haneoka 智能组卡能力。
 
-- **数据**：自建 `moenotes-api` 网关（实时玩家资料、榜线、卡池概率、公告）
-- **存档/卡池**：官方 StarMoe Box 上传 + StarMoe Open Platform `saves:read`
-- **组卡**：预留 Haneoka worker（WASM），当前返回 `unavailable` 直到配置
-- **Bot**：AstrBot 薄插件，只做指令解析与展示
-- **缓存**：L1 内存 LRU + L2 SQLite TTL，single-flight 合并同 key 请求；共享数据不按用户打上游
+## 整体架构与前后端协作
 
-## 架构
+前后端严格分离，通过内网 HTTP + JSON 契约通信：
+
+- **前端（`astrbot_plugin_bdon`）**：负责聊天平台接入（QQ / OneBot）、指令解析、本地 MasterData 同步与检索、HTML/图片渲染（依赖 AstrBot `html_render` / `t2i`）。
+- **后端（本仓库）**：负责上游网关保护（两级缓存 + `singleflight` + 熔断限流）、公开绑定与加密存档管理、榜线历史采样与 Haneoka 组卡计算。**后端不产出页面像素，除透传玩家名片 PNG 外只输出 JSON。**
 
 ```text
-QQ / OneBot
+QQ / OneBot 用户
       │
       ▼
-AstrBot（单实例）
-  └─ astrbot_plugin_bdon（原 ournotes_query 已合并）
-          │ 内网 HTTP + Bearer
-          ▼
-   ournotes-cloud（Go）
-     ├─ /v1/profile /event /gacha /announcements
-     ├─ /v1/bindings /saves /inventory /deck
-     ├─ SQLite：绑定、加密存档、缓存、组卡任务
-     ├─ 上游 Router
-     │    ├─ moenotes-api（自建，游戏协议网关）
-     │    └─ StarMoe Open Platform（存档 + 查询兜底）
-     └─ Haneoka worker（Node + WASM）
-          └─ deck-data intl/jp + team-engine.wasm
+AstrBot + astrbot_plugin_bdon（前端插件，独立仓库）
+      │ 内网 HTTP + Bearer + X-BDON-* 作用域头
+      ▼
+ournotes-cloud（Go 主服务 :8081）
+  ├─ L1 内存 LRU + L2 SQLite（缓存 / 绑定 / 加密存档 / 组卡任务）
+  ├─ /v1/ranking/* ──▶ moenotes-ranking（Go 榜线历史服务 :8083 + ranking.db）
+  ├─ /v1/deck/*    ──▶ haneoka-worker（Node.js + WASM 组卡引擎 :8082）
+  └─ 上游 Router（gateway / openplatform / hybrid + 熔断）
+       ├─ moenotes-api（自建游戏协议网关 :8080）
+       └─ StarMoe Open Platform（bdon.moe，存档下载 + 查询兜底）
 ```
 
-## 目录
+## 组件一览
+
+| 组件 | 路径 / 形态 | 职责 |
+|---|---|---|
+| `ournotes-cloud` | `cmd/ournotes-cloud`（Go） | 统一对外 HTTP API、两级缓存、绑定/存档加密、有界组卡队列、上游路由 |
+| `moenotes-ranking` | `cmd/moenotes-ranking`（Go，可选） | 独立榜线采样器与历史曲线只读 API（`events` / `line` / `history`） |
+| `haneoka-worker` | `worker/`（Node.js >= 22，可选） | 加载 Haneoka WASM 引擎与数据集，执行组卡搜索 |
+| `moenotes-api` | `deploy/moenotes-api/`（外部镜像） | 自建游戏协议网关；单游戏账号约 1 req/s |
+
+## 仓库目录
 
 ```text
-cmd/ournotes-cloud/        Go 入口（仅装配）
-internal/                  bootstrap / config / store / cache / secret / upstream / service / httpapi
-worker/                    Haneoka 组卡 worker（Node，无 npm 依赖）
-deploy/                    docker-compose、moenotes-api 配置模板
-docs/                      架构、部署、API
+HotaruBot/
+├── cmd/
+│   ├── ournotes-cloud/      # 主服务入口
+│   └── moenotes-ranking/    # 榜线历史服务入口
+├── internal/
+│   ├── bootstrap/           # 依赖装配、HTTP Server 与定时清理循环
+│   ├── config/              # 环境变量配置加载与校验
+│   ├── httpapi/             # 路由表、Bearer / Admin / X-BDON-* 中间件与错误映射
+│   ├── service/             # 查询、绑定、存档加解密、榜线代理、组卡任务队列
+│   ├── store/               # SQLite WAL 存储（bindings / save_imports / cache / deck_jobs）
+│   ├── cache/               # L1 LRU + L2 SQLite + singleflight
+│   ├── secret/              # 存档 AES-256-GCM 加解密
+│   ├── upstream/            # moenotes-api / Open Platform 客户端、限速、熔断与路由
+│   ├── ranking/             # 榜线采样器、SQLite 存储与 HTTP API
+│   └── rankingclient/       # cloud → ranking 代理客户端与轻量熔断
+├── worker/                  # Haneoka 组卡执行器（无第三方 npm 依赖）
+├── deploy/                  # Docker Compose、环境变量示例、moenotes-api 与 Prometheus 配置
+├── scripts/                 # check.sh / build.sh / dev.sh / loadtest.sh / check-plugin-contract.sh
+└── docs/                    # 架构、API 契约、部署与专题参考文档
 ```
 
 ## 快速开始
 
-### 1. 自建 moenotes-api
+### 1. 准备上游凭据
 
-见 [deploy/moenotes-api/README.md](deploy/moenotes-api/README.md)。核心是：
+1. **自建 `moenotes-api`**：参考 [deploy/moenotes-api/README.md](deploy/moenotes-api/README.md) 配置 `config.toml` 与专用游戏账号。
+2. **创建开放平台应用**：在 <https://bdon.moe/open-platform> 创建应用（勾选 `moenotes:*` 与 `saves:read` 权限），获取 `Client ID` 与 `sm_live_...` Secret。
 
-- `config.toml` 填 `api_key`、区服、游戏 origin、设备/SDK 字段
-- `accounts/international/*.json` 放一个专用游戏账号
-- 只绑 `127.0.0.1:8080`，不要公网暴露
-
-### 2. 注册 StarMoe 开放平台应用
-
-在 <https://bdon.moe/open-platform> 创建应用：
-
-- scopes：`moenotes:profiles`、`moenotes:profile-images`、`moenotes:rankings`、
-  `moenotes:decks`、`moenotes:gacha`、`moenotes:announcements`、`saves:read`
-- 拿到 `sm_live_...` Secret 和 Client ID
-- 用户通过 `https://bdon.moe/open-platform?invite=<ClientID>` 上传/授权存档
-
-### 3. 启动 cloud
+### 2. 启动后端服务
 
 ```bash
 cd deploy
 cp .env.example .env
-# 填 CLOUD_API_KEY、MOENOTES_API_KEY、OPEN_PLATFORM_APP_KEY、OPEN_PLATFORM_CLIENT_ID
+# 编辑 .env，填写 CLOUD_API_KEY、CLOUD_ADMIN_KEY、MOENOTES_API_KEY、
+# OPEN_PLATFORM_APP_KEY、OPEN_PLATFORM_CLIENT_ID、HANEOKA_WORKER_TOKEN 等
+# 建议设置 OPEN_PLATFORM_INVITE=https://bdon.moe/account
+
 docker compose up -d --build
 curl -s http://127.0.0.1:8081/healthz
+curl -s http://127.0.0.1:8081/readyz
 ```
 
-本机开发（无 Docker）：
+> 若需启用榜线历史曲线，请另行参照 [docs/deployment.md](docs/deployment.md#3-部署-moenotes-ranking可选) 配置 `deploy/ranking.env` 并启动 `moenotes-ranking`。
+
+### 3. 连接前端插件
+
+在 AstrBot WebUI 的 `astrbot_plugin_bdon` 配置中填写：
+
+- `cloud_base`：`http://127.0.0.1:8081`（跨机填写内网 IP）
+- `cloud_api_key`：与后端 `.env` 中的 `CLOUD_API_KEY` 一致
+- `moenotes_client_id`：可选（后端已配置 `OPEN_PLATFORM_CLIENT_ID` 时前端可自动获取邀请链接）
+
+## 关键约束与安全边界
+
+- **保护上游配额**：`moenotes-api` 单游戏账号仅支持约 `1 req/s`。共享数据（榜线、卡池、公告、组卡目录）全部经由 L1/L2 缓存与 `singleflight` 合并回源，可按需开启 `UPSTREAM_RPS` / `GATEWAY_RPS` 限流。
+- **敏感存档保护**：原始 `_player` 仅在内存中解析与校验，以 AES-256-GCM 密文落入 SQLite，绝不落盘明文或打入日志。请务必同时备份 `ournotes.db` 与 `save.key`。
+- **属主核验分离**：聊天公开绑定（`bindings`）与开放平台授权（`saves:read`）均不直接证明聊天发送者拥有该游戏存档。私有接口（存档导入、库存、进度、组卡）要求独立服务端核验器 `SaveOwnerVerifier`；当前生产未接入独立核验源时，私有接口默认返回 `403 proof_required`，仅开放公开查询功能。
+- **Haneoka 许可与署名**：`worker/` 封装代码使用 MIT 许可；运行时下载校验的 WASM 引擎采用 **AGPL-3.0-only + 第 7(b) 条署名条款**，任何展示组卡结果的界面必须保留：
+  `Team-building algorithm from Haneoka — https://haneoka.org`
+
+## 开发与校验
 
 ```bash
-export GOTOOLCHAIN=local
-./.toolchain/go/bin/go.exe run ./cmd/ournotes-cloud
+# 运行 Go 格式化检查、vet、单元测试与 worker 测试
+bash scripts/check.sh
+
+# 跨仓库联合验证（使用真实前端 CloudClient 联调本地临时 cloud + ranking）
+BDON_CONTRACT_PLUGIN_DIR=/path/to/astrbot_plugin_bdon bash scripts/check-plugin-contract.sh
 ```
 
-需要设置 `MOENOTES_API_BASE=http://127.0.0.1:8080` 和 `MOENOTES_API_KEY`。
-`UPSTREAM_MODE=hybrid` 时，如果网关不可用会自动回退到开放平台；`saves` 永远走开放平台。
+## 文档导航
 
-### 4. 安装插件
-
-插件维护在独立仓库 `astrbot_plugin_bdon`，不在本仓库。
-本仓库只对外提供 HTTP 契约（见 [docs/api.md](docs/api.md)）。
-
-在 AstrBot WebUI 配置：
-
-- `cloud_base`：`http://127.0.0.1:8081`（跨机填内网 IP）
-- `cloud_api_key`：与 `CLOUD_API_KEY` 一致
-- `region`：默认区服
-- `moenotes_client_id`：可选；云端已配置 `OPEN_PLATFORM_CLIENT_ID` 时不需要
-
-## 指令
-
-| 指令 | 说明 |
+| 文档 | 内容 |
 |---|---|
-| `查档 [资料ID]` | 玩家公开资料；不带 ID 时使用已绑定资料 |
-| `查榜 <活动ID> [名次]` | 图优先（最多 40 档），失败转文本（最多 100 档）；含点数、1h 增量/时速、相邻档差，默认不显示玩家名。活动可写 `当期/上期/下期`，名次默认 34 个常用档位 |
-| `榜线历史 <活动ID> [名次] [5m\|1h\|1d]` | 榜线曲线摘要：覆盖率、断档、首末点数与变化；活动可写 `当期/上期/下期` |
-| `名片 [资料ID] [页]` | 玩家资料卡 PNG |
-| `公告 [ALL\|OPENING_EVENTS\|BUG]` | 游戏公告 |
-| `绑定 <资料ID>` | 绑定当前平台用户与游戏资料 |
-| `绑定存档` | 返回 StarMoe Box 授权邀请链接 |
-| `导入存档` | 下载并解析已授权存档，生成卡池摘要 |
-| `组卡 [活动] [歌曲] [难度] [类型] [条件]` | 提交 Haneoka 组卡任务；默认等待并直接返回结果图。类型：`pt` / `徽章` / `得分` / `跳过` / `跳过pt` / `综合力` / `撃奏` / `单人` / `挑战` / `cp` / `挑战跳过` |
-| `组卡歌曲 [关键词]` | 按标题/假名/罗马字搜索歌曲 ID 与可用难度 |
-| `组卡活动` | 列出当前数据集的活动 ID、挑战曲与时间 |
-| `组卡结果 <任务ID>` | 查询组卡任务；返回组卡结果图（曲绘与计算设置、最佳卡组、候选表、成员/支援卡面），失败降级为文字 |
-| `查卡组 <活动ID> <玩家ID>` | 查玩家该活动使用的卡组；活动可写 `当期/上期/下期`（或 `-1/+1`） |
-| `[区服前缀]同步榜线活动` | 管理员把活动日历导入榜线服务（起止时间 + `rankingEnabled`）；不带区服前缀同步全部区服 |
-
-## 组卡结果页
-
-`组卡` 提交后默认等待 20 秒，任务完成就直接发送结果图；也可以稍后发
-`组卡结果 <任务ID>`。图片为 1200px 浅色结果页，沿用 bdon.moe 的 Material 3
-设计语言（冷灰底、白卡片、`#0072c2` 主色、4px 段落条、14.5px chips）：
-顶部展示曲绘、活动/乐队、目标与「已证明最优」状态；「推荐卡组」用左侧大号目标值、
-目标，5 张成员卡（Lv/卡阶/技能）及对应支援卡（卡阶），右侧加成/综合力/得分；
-「其他候选」按目标值排序，每行给出 5 张成员头像、5 张支援卡面、落后差值，并对齐
-加成、综合力、得分列。乐队色只用于小面积强调（段落条 / 乐队 chip），渲染失败会自动
-降级为文字。
-
-## API
-
-见 [docs/api.md](docs/api.md)。所有 `/v1` 需要 `Authorization: Bearer <CLOUD_API_KEY>`；
-`/v1/admin` 需要 `CLOUD_ADMIN_KEY`。
-
-## 关键约束
-
-- `moenotes-api` 单账号约 **1 req/s**（1000ms 间隔、32 排队、10s deadline）。
-  万级用户必须靠缓存、single-flight 和账号池，不能按请求打上游。
-- **存档上传属于 `starmoe-api`，不属于 `moenotes-api`**。官方 Box 上传到
-  bdon.moe；本后端通过开放平台 `saves:read` 下载。
-- 存档是敏感数据：后端用 AES-256-GCM 加密落库，只返回摘要；`SAVE_ENCRYPTION_KEY`
-  或 `data/save.key` 必须备份。
-- Haneoka 引擎是 **AGPL-3.0-only + 署名**。`worker/` 在运行时下载并校验引擎，
-  本仓库不重新分发 WASM；任何展示组卡结果的界面都必须保留
-  “Team-building algorithm from Haneoka — https://haneoka.org”。插件与 worker
-  返回里已经包含该署名。
-- 组卡是 CPU 密集型：每线程约 200–300 MB，默认 2 线程；按机器内存调整
-  `HANEOKA_WORKER_CONCURRENCY`。
-- 本项目不包含游戏素材/账号/密钥；请遵守游戏 ToS 与素材版权。
-
-## 状态
-
-- ✅ 自建网关 / 开放平台双上游、缓存、绑定、存档导入、卡池摘要
-- ✅ AstrBot 插件：查档 / 查榜 / 名片 / 公告 / 绑定 / 导入存档
-- ✅ Haneoka worker：引擎/数据集校验、`_player` 适配、线程池、组卡任务
-- ✅ 组卡目标：自由 / 撃奏 / 单人 Mission / 挑战 / CP / Skip / 活动奖励
-- ✅ 组卡参数：平均/最高、时间上限、准确率、固定/排除卡、多曲、房间、激奏名次
-- ✅ 组卡结果页（曲绘/乐队配色、最佳卡组、候选表、成员+支援卡面）与一键出图
-- ✅ cloud 侧组卡并发上限、重启恢复、旧任务回收
-- ✅ 榜线历史核心服务 `moenotes-ranking`：独立进程、采样器、`events`/`line`/`history`/`health`
-- ✅ cloud `/v1/ranking/*` 代理：缓存、错误映射、轻量熔断；插件 `查线` / `榜线历史` 已接线
-- ✅ Cloud / 榜线服务 / 插件指标与 9 条告警
-- ⏳ Staging 联调与实负载确认；榜线预测/订阅、管理后台（Later）
-
-## 许可证
-
-本仓库代码为 MIT（插件部分沿用 AstrBot 插件惯例）。接入的 Haneoka 引擎为
-AGPL-3.0-only，需单独遵守其许可证与署名条款。
+| [docs/architecture.md](docs/architecture.md) | 系统组件、前后端分工、缓存/熔断/队列机制与安全模型 |
+| [docs/api.md](docs/api.md) | `/v1/*` 完整 HTTP 契约、作用域请求头、错误码与指标说明 |
+| [docs/deployment.md](docs/deployment.md) | 生产部署、环境变量、榜线服务接入、备份升级、监控与排障 |
+| [worker/README.md](worker/README.md) | Haneoka 组卡 worker 接口、环境变量与本地调试 |
+| [deploy/moenotes-api/README.md](deploy/moenotes-api/README.md) | 自建 `moenotes-api` 游戏协议网关配置指南 |

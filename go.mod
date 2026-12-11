@@ -1,4 +1,4 @@
-module hotarubot/ournotes-cloud
+module hotarubot-backend/ournotes-cloud
 
 go 1.27
 

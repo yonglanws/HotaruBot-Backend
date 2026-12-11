@@ -15,12 +15,12 @@ import (
 	"testing"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/cache"
-	"hotarubot/ournotes-cloud/internal/config"
-	"hotarubot/ournotes-cloud/internal/model"
-	"hotarubot/ournotes-cloud/internal/secret"
-	"hotarubot/ournotes-cloud/internal/service"
-	"hotarubot/ournotes-cloud/internal/store"
+	"hotarubot-backend/ournotes-cloud/internal/cache"
+	"hotarubot-backend/ournotes-cloud/internal/config"
+	"hotarubot-backend/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/secret"
+	"hotarubot-backend/ournotes-cloud/internal/service"
+	"hotarubot-backend/ournotes-cloud/internal/store"
 )
 
 type stubProvider struct {
@@ -505,7 +505,7 @@ func TestBindingMetadataRespectsActorAndExplicitRegion(t *testing.T) {
 		t.Fatalf("headerless delete must not touch scoped metadata: HTTP %d %s", resp.StatusCode, raw)
 	}
 	resp, raw = call("DELETE", path, nil, tw)
-	if resp.StatusCode != 204 {
+	if resp.StatusCode != 200 || !bytes.Contains(raw, []byte(`"deleted":true`)) {
 		t.Fatalf("exact scoped delete rejected: HTTP %d %s", resp.StatusCode, raw)
 	}
 }
@@ -555,9 +555,9 @@ func TestProfileAndBindingFlow(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"playerId":"player-1"`)) {
 		t.Fatalf("legacy public lookup status=%d body=%s", resp.StatusCode, body)
 	}
-	resp, _ = request(t, client, http.MethodDelete, server.URL+"/v1/bindings/"+strconv.FormatInt(binding.ID, 10), "test-key", nil)
-	if resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("legacy public delete status=%d", resp.StatusCode)
+	resp, body = request(t, client, http.MethodDelete, server.URL+"/v1/bindings/"+strconv.FormatInt(binding.ID, 10), "test-key", nil)
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"deleted":true`)) {
+		t.Fatalf("legacy public delete status=%d body=%s", resp.StatusCode, body)
 	}
 }
 
@@ -781,5 +781,155 @@ func TestRankingSyncUsesTheRankingAdminKey(t *testing.T) {
 	}
 	if !bytes.Contains(body, []byte(`"region":"tw"`)) {
 		t.Fatalf("ranking body=%s", body)
+	}
+}
+
+func TestMultiAccountBindingsPrimarySwitchPromotionAndPreferences(t *testing.T) {
+	server, cfg := newTestServer(t, &stubProvider{profile: []byte(`{"playerProfile":{"id":"public-player","name":"Tester"}}`)}, func(c *config.Config) {
+		c.MaxBindingsPerRegion = 2
+	})
+	call := func(method, path string, body any, headers http.Header) (*http.Response, []byte) {
+		return request(t, server.Client(), method, server.URL+path, cfg.APIKey, body, headers)
+	}
+	tw := actorHeaders(testBot, "multi-u1", "tw", "group")
+	noRegion := actorHeaders(testBot, "multi-u1", "", "group")
+
+	// 1. Bind first account -> 201, slotOrder=1, isPrimary=true, generation=1.
+	resp, raw := call("POST", "/v1/bindings", map[string]any{
+		"platform": testBot, "platformUserId": "multi-u1", "region": "tw", "profileId": "20000000001",
+	}, tw)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("first bind status=%d body=%s", resp.StatusCode, raw)
+	}
+	var b1 model.Binding
+	if err := json.Unmarshal(raw, &b1); err != nil || b1.SlotOrder != 1 || !b1.IsPrimary || b1.Generation != 1 {
+		t.Fatalf("unexpected first binding: %+v err=%v", b1, err)
+	}
+
+	// 2. Idempotent rebind -> 200, keeps generation=1 and slotOrder=1.
+	resp, raw = call("POST", "/v1/bindings", map[string]any{
+		"platform": testBot, "platformUserId": "multi-u1", "region": "tw", "profileId": "20000000001",
+	}, tw)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("idempotent rebind status=%d body=%s", resp.StatusCode, raw)
+	}
+	var b1Again model.Binding
+	if err := json.Unmarshal(raw, &b1Again); err != nil || b1Again.ID != b1.ID || b1Again.Generation != 1 || !b1Again.IsPrimary {
+		t.Fatalf("unexpected idempotent binding: %+v err=%v", b1Again, err)
+	}
+
+	// 3. Bind second account -> 201, slotOrder=2, isPrimary=false.
+	resp, raw = call("POST", "/v1/bindings", map[string]any{
+		"platform": testBot, "platformUserId": "multi-u1", "region": "tw", "profileId": "20000000002",
+	}, tw)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("second bind status=%d body=%s", resp.StatusCode, raw)
+	}
+	var b2 model.Binding
+	if err := json.Unmarshal(raw, &b2); err != nil || b2.SlotOrder != 2 || b2.IsPrimary {
+		t.Fatalf("unexpected second binding: %+v err=%v", b2, err)
+	}
+
+	// 4. Third account exceeds MaxBindingsPerRegion=2 -> 400 binding_limit_exceeded.
+	resp, raw = call("POST", "/v1/bindings", map[string]any{
+		"platform": testBot, "platformUserId": "multi-u1", "region": "tw", "profileId": "20000000003",
+	}, tw)
+	if resp.StatusCode != http.StatusBadRequest || !bytes.Contains(raw, []byte("binding_limit_exceeded")) {
+		t.Fatalf("expected 400 binding_limit_exceeded, got %d %s", resp.StatusCode, raw)
+	}
+
+	// 5. Switch primary via PATCH /v1/bindings/{id}/primary.
+	resp, raw = call("PATCH", fmt.Sprintf("/v1/bindings/%d/primary", b2.ID), map[string]any{}, tw)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch primary status=%d body=%s", resp.StatusCode, raw)
+	}
+	var b2Prim model.Binding
+	if err := json.Unmarshal(raw, &b2Prim); err != nil || !b2Prim.IsPrimary || b2Prim.ID != b2.ID {
+		t.Fatalf("unexpected primary binding: %+v err=%v", b2Prim, err)
+	}
+
+	// 6. Set and read defaultRegion preference + GET /v1/bindings returns both slots and defaultRegion.
+	resp, raw = call("PUT", "/v1/preferences/"+testBot+"/multi-u1", map[string]string{"defaultRegion": "jp"}, noRegion)
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(raw, []byte(`"defaultRegion":"jp"`)) {
+		t.Fatalf("put preferences status=%d body=%s", resp.StatusCode, raw)
+	}
+	resp, raw = call("GET", "/v1/bindings/"+testBot+"/multi-u1?region=tw", nil, noRegion)
+	var listResp struct {
+		Bindings      []model.Binding `json:"bindings"`
+		DefaultRegion string          `json:"defaultRegion"`
+	}
+	if err := json.Unmarshal(raw, &listResp); err != nil || resp.StatusCode != http.StatusOK ||
+		len(listResp.Bindings) != 2 || listResp.DefaultRegion != "jp" || !listResp.Bindings[1].IsPrimary {
+		t.Fatalf("unexpected list response: HTTP %d %s", resp.StatusCode, raw)
+	}
+
+	// 7. Delete primary (b2) -> promotes b1 and returns promotedBindingId.
+	resp, raw = call("DELETE", fmt.Sprintf("/v1/bindings/%d", b2.ID), nil, tw)
+	var delResp model.DeleteBindingResult
+	if err := json.Unmarshal(raw, &delResp); err != nil || resp.StatusCode != http.StatusOK || !delResp.Deleted || delResp.PromotedBindingID != b1.ID {
+		t.Fatalf("delete primary response: HTTP %d %s (want promoted=%d)", resp.StatusCode, raw, b1.ID)
+	}
+}
+
+func TestHTTPDistinguishes403ProofRequiredAnd503VerifierUnavailable(t *testing.T) {
+	provider := &stubProvider{
+		profile: []byte(`{"playerProfile":{"id":"public-player"}}`),
+		save:    gzipJSON(t, map[string]any{"_player": map[string]any{"_profileId": 55, "_memberCards": []any{}}}),
+	}
+	actor := actorHeaders(testBot, "sender", "tw", "private")
+
+	// Case A: disabled verifier (production default when OWNER_VERIFIER_MODE=disabled) -> 503 owner_verifier_unavailable.
+	disabledVerifier, err := service.NewSaveOwnerVerifier(config.Config{OwnerVerifierMode: "disabled"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvDisabled, cfgDisabled := newTestServerWithVerifier(t, provider, disabledVerifier)
+	resp, raw := request(t, srvDisabled.Client(), http.MethodPost, srvDisabled.URL+"/v1/bindings", cfgDisabled.APIKey, map[string]string{
+		"platform": testBot, "platformUserId": "sender", "region": "tw", "profileId": "20000000001",
+	}, actor)
+	var binding struct{ ID int64 }
+	if err := json.Unmarshal(raw, &binding); err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("bind failed: %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = request(t, srvDisabled.Client(), http.MethodGet, fmt.Sprintf("%s/v1/bindings/%d/save-access", srvDisabled.URL, binding.ID), cfgDisabled.APIKey, nil, actor)
+	if resp.StatusCode != http.StatusServiceUnavailable || !bytes.Contains(raw, []byte("owner_verifier_unavailable")) {
+		t.Fatalf("disabled verifier: want 503 owner_verifier_unavailable, got %d %s", resp.StatusCode, raw)
+	}
+	// Group scope still gets 403 proof_required at middleware.
+	resp, raw = request(t, srvDisabled.Client(), http.MethodGet, fmt.Sprintf("%s/v1/bindings/%d/save-access", srvDisabled.URL, binding.ID), cfgDisabled.APIKey, nil, actorHeaders(testBot, "sender", "tw", "group"))
+	assertProofRequired(t, resp, raw)
+
+	// Case B: HTTP verifier returning 403 -> 403 proof_required; returning 500 -> 503 owner_verifier_unavailable.
+	var upstreamStatus atomic.Int32
+	upstreamStatus.Store(http.StatusForbidden)
+	upstreamVerifier := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(upstreamStatus.Load()))
+	}))
+	defer upstreamVerifier.Close()
+
+	httpVerifier, err := service.NewSaveOwnerVerifier(config.Config{
+		OwnerVerifierMode:    "http",
+		OwnerVerifierBase:    upstreamVerifier.URL,
+		OwnerVerifierToken:   "tok",
+		OwnerVerifierTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvHTTP, cfgHTTP := newTestServerWithVerifier(t, provider, httpVerifier)
+	resp, raw = request(t, srvHTTP.Client(), http.MethodPost, srvHTTP.URL+"/v1/bindings", cfgHTTP.APIKey, map[string]string{
+		"platform": testBot, "platformUserId": "sender", "region": "tw", "profileId": "20000000001",
+	}, actor)
+	if err := json.Unmarshal(raw, &binding); err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("bind failed: %d %s", resp.StatusCode, raw)
+	}
+
+	resp, raw = request(t, srvHTTP.Client(), http.MethodGet, fmt.Sprintf("%s/v1/bindings/%d/save-access", srvHTTP.URL, binding.ID), cfgHTTP.APIKey, nil, actor)
+	assertProofRequired(t, resp, raw)
+
+	upstreamStatus.Store(http.StatusInternalServerError)
+	resp, raw = request(t, srvHTTP.Client(), http.MethodGet, fmt.Sprintf("%s/v1/bindings/%d/save-access", srvHTTP.URL, binding.ID), cfgHTTP.APIKey, nil, actor)
+	if resp.StatusCode != http.StatusServiceUnavailable || !bytes.Contains(raw, []byte("owner_verifier_unavailable")) {
+		t.Fatalf("upstream 500: want 503 owner_verifier_unavailable, got %d %s", resp.StatusCode, raw)
 	}
 }

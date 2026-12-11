@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/model"
 )
 
 // Version is reported by GET /v1/health.

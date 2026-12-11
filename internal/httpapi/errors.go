@@ -10,9 +10,9 @@ import (
 	"strconv"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/service"
-	"hotarubot/ournotes-cloud/internal/store"
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/service"
+	"hotarubot-backend/ournotes-cloud/internal/store"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 type errorBody struct {
@@ -25,6 +25,15 @@ type errorBody struct {
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, service.ErrProofRequired) {
 		writeJSONError(w, http.StatusForbidden, "proof_required", "save owner proof is required")
+		return
+	}
+	if errors.Is(err, service.ErrOwnerVerifierUnavailable) {
+		slog.Warn("save owner verifier unavailable", "request_id", requestIDFrom(r))
+		writeJSONError(w, http.StatusServiceUnavailable, "owner_verifier_unavailable", "save owner verifier is unavailable")
+		return
+	}
+	if errors.Is(err, store.ErrBindingLimitExceeded) {
+		writeJSONError(w, http.StatusBadRequest, "binding_limit_exceeded", err.Error())
 		return
 	}
 	var validation *service.ValidationError
