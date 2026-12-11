@@ -1,5 +1,10 @@
 # Haruki 式体验对标：HotaruBot 架构与指令兼容性评估
 
+> 内部归档，非架构契约；与代码冲突时以代码为准。
+>
+> 文中实测数字为 2026-12-09 快照；字体文件当前为 1,553,736 B，与文中的 1,553,080 B 不同，
+> 相关百分比未按新文件重算。
+>
 > 阅读基线：HotaruBot `main`（`a74c7ed`）加 2026-12-09 工作树中的 11 个未提交文件；插件 `astrbot_plugin_bdon` v1.10.0 加未提交改动（未 commit）；参考仓库 Haruki-Cloud HEAD `a08e0b2`、lunabot HEAD `838aa44`、moebot-sekai HEAD `8cb3d7e`。本文引用的是**工作树当前内容**，不是已发布版本。
 >
 > 标注约定：**【事实】** = 本次读到代码/文档；**【推断】** = 由代码与运行形态推断，未实测；**【建议】** = 面向维护者的落地建议。未标来源的数字一律不写。
@@ -38,7 +43,7 @@ HotaruBot 是《BanG Dream! Our Notes》（下称邦多利）的“Go 云端 + A
    Haruki 的 `-help` 在通用解析层拦截，读 `help/<path>.md` 自动补区服/别名两节，Drawing 出图失败降级纯文本（`Haruki-Cloud/internal/pjsk/handler/command_help.go:23-56`、`Haruki-Cloud/internal/i18n/help.go:10-24`）。lunabot 的 `lunabot/helps/*.md` 用 `###` 标题 + 第二行反引号自动生成“指令→帮助段落”映射，任意指令加 `help` 即渲染并缓存（`lunabot/src/plugins/utils/handler.py:2150-2233`）。我们已有全局帮助图（`main.py:3264-3283`、`bdon/templates/help.html`），但**没有每指令帮助**；这是低成本、高感知的兼容层。
 
 3. **渲染缓存键 + 版本化 + 明确 TTL**  
-   Haruki 的渲染键 = 规范化 payload 的哈希 + 显式 `Cache-Key-Version`，TTL 按端点规则（卡面/卡列表永久、profile 24h、SK 全线 12h、谱面 7 天、winrate 时间桶、event/detail 禁缓存）（`Haruki-Cloud/internal/pjsk/drawing/cache_helpers.go:54-73`、`Haruki-Cloud/internal/pjsk/drawing/cache_rules.go:36-230`、`Haruki-Cloud/internal/pjsk/drawing/directive.go:17-38`）。moebot 有渲染结果缓存（模板分层 TTL、256 MB/1024 条、LRU）与超像素自动降精度（`moebot-sekai/cmd/moebot-sekai/render_host.go:225-331,562-581`）。我们插件目前**每次渲染都重新走 t2i**，没有跨请求的结果缓存，字体还每页背 1.55 MB（`bdon/render.py:486-488`，实测 `D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/res/noto-subset.b64.txt` 1,553,080 B）。
+   Haruki 的渲染键 = 规范化 payload 的哈希 + 显式 `Cache-Key-Version`，TTL 按端点规则（卡面/卡列表永久、profile 24h、SK 全线 12h、谱面 7 天、winrate 时间桶、event/detail 禁缓存）（`Haruki-Cloud/internal/pjsk/drawing/cache_helpers.go:54-73`、`Haruki-Cloud/internal/pjsk/drawing/cache_rules.go:36-230`、`Haruki-Cloud/internal/pjsk/drawing/directive.go:17-38`）。moebot 有渲染结果缓存（模板分层 TTL、256 MB/1024 条、LRU）与超像素自动降精度（`moebot-sekai/cmd/moebot-sekai/render_host.go:225-331,562-581`）。我们插件目前**每次渲染都重新走 t2i**，没有跨请求的结果缓存，字体还每页背 1.55 MB（`bdon/render.py:486-488`，实测插件仓库 `res/noto-subset.b64.txt` 1,553,080 B）。
 
 4. **榜线语义分层 + 多源预测的诚实产品行为**  
    Haruki 在契约层写死“同名 `speed` 在不同端点含义不同”，周回指标必须来自当前 rank 对应用户的 user trace，不能用 rank trace；预测多源分列、标注“仅供参考”、结束前 1 小时直接拒绝（`Haruki-Cloud/docs/sk-tracker-cloud-contract.cn.md:379-393`、`Haruki-Cloud/internal/pjsk/render/sk/controller_line_requests.go:54-110,254-267`）。lunabot 的预测每源独立 lock/缓存/重试，UI 展示预测时间、过期⚠️、冻结❄️，并保留 `history_final_score`（`lunabot/src/plugins/sekai/modules/sk_forecast.py:45-159,276-344`、`lunabot/src/plugins/sekai/modules/sk.py:407-425`）。**我们目前只有 30 秒快照，连“历史”都没有；要抄的是语义与诚实，不是直接抄预测源。**
@@ -112,7 +117,7 @@ flowchart LR
     AB["AstrBot >=4.5.0<br/>astrbot_plugin_bdon v1.10.0"]
   end
   subgraph Render["渲染与素材"]
-    T2I["astrbot-t2i<br/>现有 .54 机器"]
+    T2I["astrbot-t2i<br/>现有内网部署主机"]
     ASSET["assets.bdon.moe<br/>卡面 / 曲绘 / 贴纸"]
   end
   subgraph Cloud["内网 cloud（单实例）"]
@@ -144,9 +149,9 @@ flowchart LR
   API -->|"saves:read"| OP
 ```
 
-> 图中的端口/服务来自 `deploy/docker-compose.yml:6-77` 与 `docs/architecture.md:13-21`；`astrbot-t2i` 部署在 .54 机器，来自 `docs/architecture.md:21`。
+> 图中的端口/服务来自 `deploy/docker-compose.yml:6-77` 与 `docs/architecture.md:13-24`；`astrbot-t2i` 部署在现有内网部署主机（见 `docs/architecture.md:24`）。
 >
-> 插件 `D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/metadata.yaml:7` 要求 AstrBot `>=4.5.0`；`docs/deployment.md:8` 建议 4.10.4+。
+> 插件 `metadata.yaml:7` 要求 AstrBot `>=4.5.0`；`docs/deployment.md:8` 同样要求 `>=4.5.0`。
 
 ### 3.2 关键数据流
 
@@ -189,7 +194,7 @@ flowchart LR
 | 5 | **组卡每次任务都重新解密 + 整包序列化** | `playerObject()` 每次 `Decrypt` + `json.Decode`；worker 请求体带完整 `player` | 存档数 MB 时 CPU/内存开销重复；队列深时放大 | `internal/service/deck.go:166-183`、`internal/service/save.go:168-184` |
 | 6 | **worker 内存重** | 每线程独立 WASM 实例 + 数据集，约 200–300 MB；默认 2 线程 | 并发受机器内存限制；扩容是加机器不是加 goroutine | `docs/architecture.md:94-96` |
 | 7 | **t2i 是渲染单点** | 插件默认走 AstrBot `html_render`；只有配置了 `render_endpoint` 才有直连回退；**超时直接抛错，不走回退** | t2i 超时/挂掉时，配了回退也可能直接“图片渲染失败” | `bdon/render.py:378-392,404-411`、`main.py:327-334` |
-| 8 | **每页 1.55 MB 字体** | `D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/res/noto-subset.b64.txt` 实测 1,553,080 B；`PageRenderer.render` 每页注入 | 每张图上传 payload 至少 1.5 MB；`_escape_jinja` 还要对整串做 3 次 replace | `bdon/render.py:486-488,299-309` |
+| 8 | **每页 1.55 MB 字体** | 插件仓库 `res/noto-subset.b64.txt` 实测 1,553,080 B；`PageRenderer.render` 每页注入 | 每张图上传 payload 至少 1.5 MB；`_escape_jinja` 还要对整串做 3 次 replace | `bdon/render.py:486-488,299-309` |
 | 9 | **列表无上限** | `LIST_PAGE_SIZE=10_000`；宽泛关键词可能渲染几十上百张卡 | 页面极高、渲染慢、图片大；`search.parse_page` 仍被 `search.resolve` 调用（`bdon/search.py:232`），但 `LIST_PAGE_SIZE=10_000` 让分页几乎不触发 | `bdon/constants.py:15`、`bdon/search.py:16-19,50-56` |
 | 10 | **素材站是外部依赖** | 模板图片直链 `assets.bdon.moe`，渲染机必须能访问 | 素材站故障时页面只剩占位/文字 | `bdon/assets.py:55-179`、`bdon/templates/_macros.html:2-12` |
 | 11 | **无订阅/推送** | 没有任何订阅表或轮询任务 | 用户无法被提醒活动/榜线/公告 | `README.md:153`、`docs/architecture.md:186-190` |
@@ -240,7 +245,7 @@ flowchart LR
 | `/活动规划` | 无；需活动 PT 模型 + 组卡 | 需新实现 | 先做 PT/消耗模型，再接组卡 | P2 |
 | `/卡池` | 已有 `查卡池/卡池/招募/转蛋`；详情/搜索/当前池 | 完全一致 | 保持 | P0（已覆盖） |
 | `/查背包` | 无；存档物品字段待验证 | 需新实现 | 先验证 `_player` 物品；再做分类页 | P2 |
-| `/生日` | 原始 `MasterCharacter` 已有 `_birthdayMonth`/`_birthdayDay`（`D:/Users/桌面/astrbot-work/out/MasterCharacter.json` 首行 11/22），但插件 `_build_characters` 未读（`bdon/models.py:1708-1737`） | 需新实现 | 补模型字段 + 生日页面 | P2 |
+| `/生日` | 原始 `MasterCharacter` 已有 `_birthdayMonth`/`_birthdayDay`（插件工作区的 `out/MasterCharacter.json` 首行 11/22），但插件 `_build_characters` 未读（`bdon/models.py:1708-1737`） | 需新实现 | 补模型字段 + 生日页面 | P2 |
 | `/虚拟live` | 无虚拟 Live 表/模型 | 不适用 | 不实现；原因：邦多利无虚拟 Live | — |
 
 ### 4.2 个人资料 / 绑定 / 隐私
@@ -321,7 +326,7 @@ flowchart LR
 | `/歌曲别名` | 无歌曲别名系统；插件只有角色别名 JSON（`bdon/aliases.py`），且无查询指令 | 需新实现 | 新增 `歌曲别名` 查询；数据源可复用 MasterData 标题/别名 | P2 |
 | `/添加歌曲别名` | 无提交 | 需新实现 | 需审核表/权限 | P2 |
 | `/删除歌曲别名` | 无 | 需新实现 | 管理员 | P2 |
-| `/角色别名` | 只读 `bdon/aliases.py` + `D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/res/character_aliases.json`；无查询指令 | 需新实现 | 新增查询 | P2 |
+| `/角色别名` | 只读 `bdon/aliases.py` + `res/character_aliases.json`；无查询指令 | 需新实现 | 新增查询 | P2 |
 | `/添加角色别名` | 无 | 需新实现 | 审核 | P2 |
 | `/删除角色别名` | 无 | 需新实现 | 管理员 | P2 |
 | `/待审核别名` | 无 | 需新实现 | 审核队列 | P2 |
@@ -567,7 +572,7 @@ if args.strip().lower() in {"help", "-h", "-help", "--help", "帮助"}:
 **插件（Python）**：
 
 ```bash
-cd D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon
+cd <plugin>
 python -m pytest tests -q -p no:cacheprovider
 ```
 
@@ -581,7 +586,7 @@ python -m pytest tests -q -p no:cacheprovider
 **云端（Go）**：
 
 ```bash
-cd D:/Users/桌面/mzkbot/HotaruBot
+cd <repo>
 GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe test ./...
 ```
 
@@ -641,7 +646,7 @@ GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe test ./...
 | P2-2 | 别名 | 无用户可编辑别名/审核 | 搜索靠内置 JSON，社区无法贡献 | `bdon/aliases.py:1-68` | 两阶段 `pending_alias → alias`；管理员审核 |
 | P2-3 | 查询 | 无 `歌曲meta`、`歌曲排行`、`控分` | 进阶玩家需求 | `bdon/models.py`、`bdon/chartsheet.py` | 用谱面/技能数据 + 组卡 |
 | P2-4 | 资料卡 | 无背景上传/调整/自定义/信息面板 | 与 Haruki 的资料卡个性化差距 | `bdon/templates/profile.html:22` | 新增背景存储/裁剪；透明 PNG 模板 |
-| P2-5 | 杂项 | 无 `时区`、`注册时间`、`生日`、`背包` | 长尾体验 | `bdon/constants.py:232-324`、`D:/Users/桌面/astrbot-work/out/MasterCharacter.json` | 生日补模型；其余先验证存档字段 |
+| P2-5 | 杂项 | 无 `时区`、`注册时间`、`生日`、`背包` | 长尾体验 | `bdon/constants.py:232-324`、插件工作区的 `out/MasterCharacter.json` | 生日补模型；其余先验证存档字段 |
 | P2-6 | 查询 | 无 `查物量`、`bpms`、`谱面样式` | 长尾查询 | `bdon/chartsheet.py:782-816` | 建索引/主题参数 |
 | P2-7 | 架构 | 单实例 SQLite/进程内缓存 | 无法水平扩展 | `docs/architecture.md:150-155` | 换 Postgres/Redis；先抽象 `service.Store`（已接口化） |
 | P2-8 | 运维 | 无管理后台/压测 | 运营效率低 | `README.md:153` | 先做只读状态页；压测脚本 |
@@ -760,7 +765,7 @@ GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe test ./...
 | 三次全串 `replace` 转义 | 大字符串复制；可改单次正则 | `bdon/render.py:299-309` |
 | 列表 `10_000` 无上限 | 宽泛关键词渲染巨大图；`-p2` 仍被解析（`bdon/search.py:232`），只是分页几乎不触发 | `bdon/constants.py:15`、`bdon/search.py:16-19` |
 | 固定 1160×688 + `overflow:hidden` | 数据变多会静默裁切；`PROFILE_HEIGHT` 未被使用 | `bdon/templates/profile.html:22`、`bdon/constants.py:28` |
-| `deck_render_width` 不改变版面 | schema 滑块 720–1440；`main.py:2828-2830` 的 clamp 是 720–1600，但模板仍固定 1200px | `D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/_conf_schema.json:171-178`、`bdon/templates/deck_result.html:33` |
+| `deck_render_width` 不改变版面 | schema 滑块 720–1440；`main.py:2828-2830` 的 clamp 是 720–1600，但模板仍固定 1200px | `_conf_schema.json:171-178`、`bdon/templates/deck_result.html:33` |
 | 超时不走回退 | 最常见的超时场景下“回退地址”失效 | `bdon/render.py:378-392` |
 
 ---
@@ -773,15 +778,15 @@ GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe test ./...
 
 | 命令 | 结果 | 说明 |
 |---|---|---|
-| `cd D:/Users/桌面/mzkbot/HotaruBot && GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe test ./...` | `ok`：`internal/cache`、`internal/httpapi`、`internal/secret`、`internal/service`、`internal/store`、`internal/upstream`；`no test files`：`cmd/ournotes-cloud`、`internal/bootstrap`、`internal/config`、`internal/model` | 多数包为 cached；未运行 `-race`；Go 工具链为仓库内 `.toolchain/go/bin/go.exe` |
-| `cd D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon && python -m pytest tests -q -p no:cacheprovider` | `86 passed in 2.84s` | Python 3.12.10；未运行真实 AstrBot `html_render`/t2i 渲染 |
+| `cd <repo> && GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe test ./...` | `ok`：`internal/cache`、`internal/httpapi`、`internal/secret`、`internal/service`、`internal/store`、`internal/upstream`；`no test files`：`cmd/ournotes-cloud`、`internal/bootstrap`、`internal/config`、`internal/model` | 多数包为 cached；未运行 `-race`；Go 工具链为仓库内 `.toolchain/go/bin/go.exe` |
+| `cd <plugin> && python -m pytest tests -q -p no:cacheprovider` | `86 passed in 2.84s` | Python 3.12.10；未运行真实 AstrBot `html_render`/t2i 渲染 |
 
 > 本轮复核只重跑了 Haruki handler 提取、插件 kind/trigger 统计、生日 JSON 读取与路径/行号检查；Go/Python 全量测试为上一轮记录，未重跑。
 
 **Haruki 指令集提取（本轮复核运行）**：
 
 ```bash
-cd C:/Users/21557/AppData/Local/Temp/zcode-refs/Haruki-Cloud
+cd Haruki-Cloud
 grep -rhoE 'func \(sekaiHandlers\) [A-Za-z0-9_]+Handle\(' --include='*.go' --exclude='*_test.go' internal/pjsk/handler | wc -l
 # 117
 grep -rhoE 'Path:[[:space:]]*"[^"]+"' --include='*.go' --exclude='*_test.go' internal/pjsk/handler | sed -E 's/.*"([^"]+)"/\1/' | sort -u | wc -l
@@ -799,7 +804,7 @@ grep -rhoE 'Path:[[:space:]]*"[^"]+"' --include='*.go' --exclude='*_test.go' int
 
 以下条目仍需验证，不要在实现前当成事实；已确认的会注明：
 
-1. 邦多利 `_player` 是否含**活动履历**（`/活动记录`）、**注册时间**（`/注册时间`）、**物品/背包**（`/查背包`）、**奖励领取状态**（`/歌曲奖励`）。**生日已确认**（`MasterCharacter`，不在 `_player`）：`MasterCharacter` 原始表含 `_birthdayMonth`/`_birthdayDay`（`D:/Users/桌面/astrbot-work/out/MasterCharacter.json` 首行 11/22），插件 `_build_characters` 未读（`bdon/models.py:1708-1737`）。
+1. 邦多利 `_player` 是否含**活动履历**（`/活动记录`）、**注册时间**（`/注册时间`）、**物品/背包**（`/查背包`）、**奖励领取状态**（`/歌曲奖励`）。**生日已确认**（`MasterCharacter`，不在 `_player`）：`MasterCharacter` 原始表含 `_birthdayMonth`/`_birthdayDay`（插件工作区的 `out/MasterCharacter.json` 首行 11/22），插件 `_build_characters` 未读（`bdon/models.py:1708-1737`）。
 2. 邦多利是否存在 **5v5**、**power bonus**、**区域道具**、**羁绊**、**队长次数**、**角色等级任务**、**自定义房间**、**3D 服装**、**虚拟 Live**、**MySekai**。当前 MasterData 75 张表与存档摘要中未见对应表/字段（`bdon/constants.py:232-324`、`internal/model/model.go:104-136`）。
 3. 上游榜线接口是否支持**全榜**（而非只返回请求的档位）、是否支持**按玩家搜索**；这决定 `/sk` 能否低成本实现。
 4. 邦多利是否有**第三方榜线预测源**（33kit/Moesekai/SekaRun 是 PJSK 源，不能假设覆盖邦多利）。
@@ -807,7 +812,7 @@ grep -rhoE 'Path:[[:space:]]*"[^"]+"' --include='*.go' --exclude='*_test.go' int
 6. t2i 是否支持**静态字体 URL**、是否有**渲染结果缓存**；当前插件按“每次注入 data URI”实现（`bdon/render.py:486-488`）。
 7. 资料卡实际输出像素：插件 `scale=high`（`main.py:1845`）按 t2i `device_scale_factor_level` 推断约 1508×894，但未实测（插件 `README` 仍写 1160×688）。
 8. `moenotes-api` 是否有榜线历史/采样端点；如果没有，P1-1 必须自建。
-9. 插件 `D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/CHANGELOG.md:8`、`D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/README.md:201`、`bdon/constants.py:21-22` 的文档漂移是否要在本轮一并修（别名仍在、模板 19 个、贴纸 5 列）。
+9. 插件 `CHANGELOG.md:8`、`README.md:201`、`bdon/constants.py:21-22` 的文档漂移是否要在本轮一并修（别名仍在、模板 19 个、贴纸 5 列）。
 
 ### 8.3 参考索引
 
@@ -823,15 +828,9 @@ grep -rhoE 'Path:[[:space:]]*"[^"]+"' --include='*.go' --exclude='*_test.go' int
 
 **插件仓库**：
 
-- `D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/main.py`
+- `main.py`
 - `bdon/constants.py`、`bdon/cloud.py`、`bdon/deck.py`、`bdon/render.py`、`bdon/profile.py`、`bdon/save.py`、`bdon/progression.py`、`bdon/aliases.py`、`bdon/search.py`、`bdon/assets.py`
 - `bdon/templates/help.html`、`bdon/templates/profile.html`、`bdon/templates/chart_preview.html`、`bdon/templates/deck_result.html`
 - `tests/`（86 passed）
 
-**参考仓库笔记**：
-
-- `C:/Users/21557/AppData/Local/Temp/zcode-refs/notes/current-cloud.md`
-- `C:/Users/21557/AppData/Local/Temp/zcode-refs/notes/current-plugin.md`
-- `C:/Users/21557/AppData/Local/Temp/zcode-refs/notes/haruki-cloud.md`
-- `C:/Users/21557/AppData/Local/Temp/zcode-refs/notes/lunabot.md`
-- `C:/Users/21557/AppData/Local/Temp/zcode-refs/notes/moebot-sekai.md`
+**参考仓库笔记**：内部材料，不随仓库分发。

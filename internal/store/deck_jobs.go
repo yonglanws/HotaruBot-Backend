@@ -7,7 +7,7 @@ import (
 	"errors"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/model"
 )
 
 const deckJobMatches = `j.binding_id=b.id AND j.region=b.region AND j.binding_generation=b.generation

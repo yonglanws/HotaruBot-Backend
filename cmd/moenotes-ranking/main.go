@@ -13,8 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/ranking"
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/ranking"
 )
 
 func main() {
@@ -65,13 +64,11 @@ func run(ctx context.Context, cfg ranking.Config, logger *slog.Logger) error {
 	defer func() { _ = store.Close() }()
 
 	var sampler *ranking.Sampler
-	if cfg.GatewayKey != "" {
-		gateway := upstream.NewGateway(cfg.GatewayBase, cfg.GatewayKey,
-			int(cfg.Timeout.Seconds()), cfg.SampleWorkers, 0)
-		sampler = ranking.NewSampler(store, gateway, cfg.SamplerConfig(), logger)
-		logger.Info("ranking: sampler enabled")
+	if provider, detail, enabled := ranking.NewSamplerProvider(cfg); enabled {
+		sampler = ranking.NewSampler(store, provider, cfg.SamplerConfig(), logger)
+		logger.Info("ranking: sampler enabled", "upstream_mode", detail)
 	} else {
-		logger.Warn("ranking: RANKING_GATEWAY_KEY is empty; sampler disabled")
+		logger.Warn("ranking: sampler disabled", "reason", detail)
 	}
 
 	endpoints := []endpoint{{"api", &http.Server{

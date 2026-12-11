@@ -67,6 +67,21 @@ type Config struct {
 	// key is generated under DataDir/save.key on first start.
 	SaveEncryptionKey string
 
+	// Save owner verifier settings. Production defaults to "disabled" (fail-closed).
+	OwnerVerifierMode             string
+	OwnerVerifierBase             string
+	OwnerVerifierPath             string
+	OwnerVerifierAuthHeader       string
+	OwnerVerifierAuthPrefix       string
+	OwnerVerifierAuthPrefixSet    bool
+	OwnerVerifierToken            string
+	OwnerVerifierTimeout          time.Duration
+	OwnerVerifierMockVerified     bool
+	OwnerVerifierMockAccountID    string
+	OwnerVerifierMockProofVersion string
+
+	MaxBindingsPerRegion int
+
 	HaneokaWorkerURL   string
 	HaneokaWorkerToken string
 	DeckMaxConcurrent  int
@@ -81,41 +96,51 @@ func Load() (Config, error) {
 	_ = godotenv.Load()
 
 	cfg := Config{
-		ListenAddr:             env("LISTEN_ADDR", ":8081"),
-		APIKey:                 env("CLOUD_API_KEY", ""),
-		AdminKey:               env("CLOUD_ADMIN_KEY", ""),
-		DataDir:                env("DATA_DIR", "./data"),
-		DBPath:                 env("DB_PATH", ""),
-		MoenotesAPIBase:        strings.TrimRight(env("MOENOTES_API_BASE", "http://127.0.0.1:8080"), "/"),
-		MoenotesAPIKey:         env("MOENOTES_API_KEY", ""),
-		OpenPlatformBase:       strings.TrimRight(env("OPEN_PLATFORM_BASE", "https://passport.bdon.moe/api/open/v1"), "/"),
-		OpenPlatformAppKey:     env("OPEN_PLATFORM_APP_KEY", ""),
-		OpenPlatformClientID:   env("OPEN_PLATFORM_CLIENT_ID", ""),
-		OpenPlatformInvite:     env("OPEN_PLATFORM_INVITE", "https://bdon.moe/open-platform"),
-		UpstreamMode:           strings.ToLower(env("UPSTREAM_MODE", "hybrid")),
-		UpstreamTimeout:        envDuration("UPSTREAM_TIMEOUT", 12*time.Second),
-		UpstreamMaxConcurrency: envInt("UPSTREAM_MAX_CONCURRENCY", 8),
-		CacheTTLProfile:        envDuration("CACHE_TTL_PROFILE", 10*time.Minute),
-		CacheTTLEvent:          envDuration("CACHE_TTL_EVENT", 30*time.Second),
-		CacheTTLGacha:          envDuration("CACHE_TTL_GACHA", time.Hour),
-		CacheTTLAnnouncement:   envDuration("CACHE_TTL_ANNOUNCEMENT", 10*time.Minute),
-		CacheTTLCard:           envDuration("CACHE_TTL_CARD", 24*time.Hour),
-		RankingBase:            strings.TrimRight(env("RANKING_BASE", ""), "/"),
-		RankingAPIKey:          env("RANKING_API_KEY", ""),
-		RankingAdminKey:        env("RANKING_ADMIN_KEY", ""),
-		RankingClientTimeout:   envDuration("RANKING_CLIENT_TIMEOUT", 5*time.Second),
-		RankingCacheTTLLine:    envDuration("RANKING_CACHE_TTL_LINE", 10*time.Second),
-		RankingCacheTTLHistory: envDuration("RANKING_CACHE_TTL_HISTORY", 60*time.Second),
-		RankingCacheTTLPredict: envDuration("RANKING_CACHE_TTL_PREDICT", 60*time.Second),
-		RankingCacheTTLEvents:  envDuration("RANKING_CACHE_TTL_EVENTS", 300*time.Second),
-		SaveEncryptionKey:      env("SAVE_ENCRYPTION_KEY", ""),
-		HaneokaWorkerURL:       strings.TrimRight(env("HANEOKA_WORKER_URL", ""), "/"),
-		HaneokaWorkerToken:     env("HANEOKA_WORKER_TOKEN", ""),
-		DeckMaxConcurrent:      envInt("DECK_MAX_CONCURRENT", 2),
-		DeckQueueSize:          envInt("DECK_QUEUE_SIZE", 0),
-		DeckJobTTL:             envDuration("DECK_JOB_TTL", 7*24*time.Hour),
-		DeckJobKeep:            envInt("DECK_JOB_KEEP", 20),
-		LogLevel:               strings.ToLower(env("LOG_LEVEL", "info")),
+		ListenAddr:                    env("LISTEN_ADDR", ":8081"),
+		APIKey:                        env("CLOUD_API_KEY", ""),
+		AdminKey:                      env("CLOUD_ADMIN_KEY", ""),
+		DataDir:                       env("DATA_DIR", "./data"),
+		DBPath:                        env("DB_PATH", ""),
+		MoenotesAPIBase:               strings.TrimRight(env("MOENOTES_API_BASE", "http://127.0.0.1:8080"), "/"),
+		MoenotesAPIKey:                env("MOENOTES_API_KEY", ""),
+		OpenPlatformBase:              strings.TrimRight(env("OPEN_PLATFORM_BASE", "https://passport.bdon.moe/api/open/v1"), "/"),
+		OpenPlatformAppKey:            env("OPEN_PLATFORM_APP_KEY", ""),
+		OpenPlatformClientID:          env("OPEN_PLATFORM_CLIENT_ID", ""),
+		OpenPlatformInvite:            env("OPEN_PLATFORM_INVITE", "https://bdon.moe/open-platform"),
+		UpstreamMode:                  strings.ToLower(env("UPSTREAM_MODE", "hybrid")),
+		UpstreamTimeout:               envDuration("UPSTREAM_TIMEOUT", 12*time.Second),
+		UpstreamMaxConcurrency:        envInt("UPSTREAM_MAX_CONCURRENCY", 8),
+		CacheTTLProfile:               envDuration("CACHE_TTL_PROFILE", 10*time.Minute),
+		CacheTTLEvent:                 envDuration("CACHE_TTL_EVENT", 30*time.Second),
+		CacheTTLGacha:                 envDuration("CACHE_TTL_GACHA", time.Hour),
+		CacheTTLAnnouncement:          envDuration("CACHE_TTL_ANNOUNCEMENT", 10*time.Minute),
+		CacheTTLCard:                  envDuration("CACHE_TTL_CARD", 24*time.Hour),
+		RankingBase:                   strings.TrimRight(env("RANKING_BASE", ""), "/"),
+		RankingAPIKey:                 env("RANKING_API_KEY", ""),
+		RankingAdminKey:               env("RANKING_ADMIN_KEY", ""),
+		RankingClientTimeout:          envDuration("RANKING_CLIENT_TIMEOUT", 5*time.Second),
+		RankingCacheTTLLine:           envDuration("RANKING_CACHE_TTL_LINE", 10*time.Second),
+		RankingCacheTTLHistory:        envDuration("RANKING_CACHE_TTL_HISTORY", 60*time.Second),
+		RankingCacheTTLPredict:        envDuration("RANKING_CACHE_TTL_PREDICT", 60*time.Second),
+		RankingCacheTTLEvents:         envDuration("RANKING_CACHE_TTL_EVENTS", 300*time.Second),
+		SaveEncryptionKey:             env("SAVE_ENCRYPTION_KEY", ""),
+		OwnerVerifierMode:             strings.ToLower(env("OWNER_VERIFIER_MODE", "disabled")),
+		OwnerVerifierBase:             strings.TrimRight(env("OWNER_VERIFIER_BASE", ""), "/"),
+		OwnerVerifierPath:             env("OWNER_VERIFIER_PATH", "/v1/saves/verify-owner"),
+		OwnerVerifierAuthHeader:       env("OWNER_VERIFIER_AUTH_HEADER", "Authorization"),
+		OwnerVerifierToken:            env("OWNER_VERIFIER_TOKEN", ""),
+		OwnerVerifierTimeout:          envDuration("OWNER_VERIFIER_TIMEOUT", 5*time.Second),
+		OwnerVerifierMockVerified:     envBool("OWNER_VERIFIER_MOCK_VERIFIED", true),
+		OwnerVerifierMockAccountID:    env("OWNER_VERIFIER_MOCK_ACCOUNT_ID", ""),
+		OwnerVerifierMockProofVersion: env("OWNER_VERIFIER_MOCK_PROOF_VERSION", "mock-v1"),
+		MaxBindingsPerRegion:          envInt("MAX_BINDINGS_PER_REGION", 5),
+		HaneokaWorkerURL:              strings.TrimRight(env("HANEOKA_WORKER_URL", ""), "/"),
+		HaneokaWorkerToken:            env("HANEOKA_WORKER_TOKEN", ""),
+		DeckMaxConcurrent:             envInt("DECK_MAX_CONCURRENT", 2),
+		DeckQueueSize:                 envInt("DECK_QUEUE_SIZE", 0),
+		DeckJobTTL:                    envDuration("DECK_JOB_TTL", 7*24*time.Hour),
+		DeckJobKeep:                   envInt("DECK_JOB_KEEP", 20),
+		LogLevel:                      strings.ToLower(env("LOG_LEVEL", "info")),
 	}
 
 	if cfg.DBPath == "" {
@@ -160,6 +185,24 @@ func Load() (Config, error) {
 	}
 	if cfg.RankingBase != "" && cfg.RankingAPIKey == "" {
 		return cfg, fmt.Errorf("RANKING_API_KEY is required when RANKING_BASE is set")
+	}
+	if v, ok := os.LookupEnv("OWNER_VERIFIER_AUTH_PREFIX"); ok {
+		cfg.OwnerVerifierAuthPrefix = v
+		cfg.OwnerVerifierAuthPrefixSet = true
+	}
+	if cfg.OwnerVerifierMode == "" {
+		cfg.OwnerVerifierMode = "disabled"
+	}
+	switch cfg.OwnerVerifierMode {
+	case "disabled", "http", "mock":
+	default:
+		return cfg, fmt.Errorf("OWNER_VERIFIER_MODE must be disabled, http or mock (got %q)", cfg.OwnerVerifierMode)
+	}
+	if cfg.OwnerVerifierMode == "http" && cfg.OwnerVerifierBase == "" {
+		return cfg, fmt.Errorf("OWNER_VERIFIER_BASE is required for OWNER_VERIFIER_MODE=http")
+	}
+	if cfg.MaxBindingsPerRegion < 1 {
+		cfg.MaxBindingsPerRegion = 5
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return cfg, fmt.Errorf("create DATA_DIR: %w", err)
@@ -234,4 +277,19 @@ func envDuration(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return v
+}
+
+func envBool(key string, fallback bool) bool {
+	raw := strings.ToLower(env(key, ""))
+	if raw == "" {
+		return fallback
+	}
+	switch raw {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
 }

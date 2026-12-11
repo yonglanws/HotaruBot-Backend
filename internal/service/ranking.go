@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"strings"
 
-	"hotarubot/ournotes-cloud/internal/cache"
-	"hotarubot/ournotes-cloud/internal/model"
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/cache"
+	"hotarubot-backend/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 // ErrRankingDisabled means RANKING_BASE is empty; the HTTP layer maps it to

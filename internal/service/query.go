@@ -6,11 +6,18 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
-	"hotarubot/ournotes-cloud/internal/cache"
-	"hotarubot/ournotes-cloud/internal/model"
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/cache"
+	"hotarubot-backend/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
+
+// profileNegativeTTL keeps a definitive profile 404 for a short window so a
+// repeat lookup of the same missing ID does not hit upstream again. Only 404
+// is remembered; 401/403/429/5xx and transport failures keep their normal,
+// uncached behavior.
+const profileNegativeTTL = 20 * time.Second
 
 // ValidationError is a caller mistake (HTTP 400), not an upstream failure.
 type ValidationError struct {
@@ -43,9 +50,12 @@ func (s *Service) Profile(ctx context.Context, region, profileID string) (model.
 		return model.Profile{}, err
 	}
 	key := cache.Key("profile", r, id)
-	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLProfile, func(ctx context.Context) ([]byte, error) {
-		return s.upstream.Profile(ctx, r, id)
-	})
+	payload, err := s.cache.FetchJSONWithNegative(ctx, key, s.cfg.CacheTTLProfile, profileNegativeTTL,
+		func(ctx context.Context) ([]byte, error) {
+			return s.upstream.Profile(ctx, r, id)
+		},
+		upstream.IsNotFound,
+	)
 	if err != nil {
 		return model.Profile{}, err
 	}

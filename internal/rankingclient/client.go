@@ -18,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 // ErrDisabled means RANKING_BASE is empty; the caller should surface 503

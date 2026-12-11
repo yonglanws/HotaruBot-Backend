@@ -6,7 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"hotarubot/ournotes-cloud/internal/config"
+	"hotarubot-backend/ournotes-cloud/internal/config"
 )
 
 func TestRankingProxyPreservesUpstreamBadRequest(t *testing.T) {

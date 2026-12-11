@@ -4,12 +4,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"net/http"
 	"strings"
 
-	"hotarubot/ournotes-cloud/internal/model"
-	"hotarubot/ournotes-cloud/internal/store"
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/store"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 var ErrProofRequired = errors.New("save owner proof is required")
@@ -41,27 +40,32 @@ func bindingActor(ctx context.Context, platform, sender string) (model.RequestSc
 }
 
 func (s *Service) CreateBinding(ctx context.Context, platform, platformUserID, region, profileID string) (model.Binding, error) {
+	b, _, err := s.UpsertBinding(ctx, platform, platformUserID, region, profileID, false)
+	return b, err
+}
+
+func (s *Service) UpsertBinding(ctx context.Context, platform, platformUserID, region, profileID string, setPrimary bool) (model.Binding, bool, error) {
 	scope, scoped, err := bindingActor(ctx, platform, platformUserID)
 	if err != nil {
-		return model.Binding{}, err
+		return model.Binding{}, false, err
 	}
 	if scoped {
 		r, ok := model.NormalizeRegion(region)
 		if !ok || r != scope.Region {
-			return model.Binding{}, ErrProofRequired
+			return model.Binding{}, false, ErrProofRequired
 		}
 	}
 	platform = strings.TrimSpace(platform)
 	platformUserID = strings.TrimSpace(platformUserID)
 	if platform == "" || len(platform) > 32 {
-		return model.Binding{}, &ValidationError{Field: "platform", Message: "is required (max 32 chars)"}
+		return model.Binding{}, false, &ValidationError{Field: "platform", Message: "is required (max 32 chars)"}
 	}
 	if platformUserID == "" || len(platformUserID) > 128 {
-		return model.Binding{}, &ValidationError{Field: "platformUserId", Message: "is required (max 128 chars)"}
+		return model.Binding{}, false, &ValidationError{Field: "platformUserId", Message: "is required (max 128 chars)"}
 	}
 	r, id, err := normalizeProfile(region, profileID)
 	if err != nil {
-		return model.Binding{}, err
+		return model.Binding{}, false, err
 	}
 
 	binding := model.Binding{
@@ -77,34 +81,67 @@ func (s *Service) CreateBinding(ctx context.Context, platform, platformUserID, r
 		binding.PlayerID = profile.PlayerID
 		binding.DisplayName = profile.Name
 	case upstream.IsNotFound(profileErr):
-		return model.Binding{}, profileErr
+		return model.Binding{}, false, profileErr
 	default:
 		slog.Warn("binding created without public profile metadata", "region", r)
 	}
-	return s.store.UpsertBinding(ctx, binding)
+	maxPerRegion := s.cfg.MaxBindingsPerRegion
+	if maxPerRegion <= 0 {
+		maxPerRegion = 5
+	}
+	return s.store.UpsertBindingWithOptions(ctx, binding, setPrimary, maxPerRegion)
 }
 
 func (s *Service) ListBindings(ctx context.Context, platform, platformUserID string) ([]model.Binding, error) {
+	return s.ListBindingsForRegion(ctx, platform, platformUserID, "")
+}
+
+func (s *Service) ListBindingsForRegion(ctx context.Context, platform, platformUserID, region string) ([]model.Binding, error) {
 	scope, scoped, err := bindingActor(ctx, platform, platformUserID)
 	if err != nil {
 		return nil, err
 	}
+	region = strings.TrimSpace(region)
+	if region != "" {
+		normalized, ok := model.NormalizeRegion(region)
+		if !ok {
+			return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+		}
+		region = normalized
+	}
 	if scoped && scope.Region != "" {
-		b, err := s.store.GetBindingByUser(ctx, scope.Platform, scope.Sender, scope.Region)
-		if errors.Is(err, store.ErrNotFound) {
-			return []model.Binding{}, nil
+		if region != "" && region != scope.Region {
+			return nil, ErrProofRequired
 		}
-		if err != nil {
-			return nil, err
-		}
-		return []model.Binding{b}, nil
+		return s.store.ListBindingsByRegion(ctx, scope.Platform, scope.Sender, scope.Region)
 	}
 	platform = strings.TrimSpace(platform)
 	platformUserID = strings.TrimSpace(platformUserID)
 	if platform == "" || platformUserID == "" {
 		return nil, &ValidationError{Field: "platform", Message: "platform and platformUserId are required"}
 	}
+	if region != "" {
+		return s.store.ListBindingsByRegion(ctx, platform, platformUserID, region)
+	}
 	return s.store.ListBindings(ctx, platform, platformUserID)
+}
+
+func (s *Service) SetPrimaryBinding(ctx context.Context, id int64) (model.Binding, error) {
+	scope, scoped := requestScope(ctx)
+	if scoped {
+		if !scope.Valid() || scope.Region == "" || id <= 0 {
+			return model.Binding{}, ErrProofRequired
+		}
+		b, err := s.store.SetPrimaryBinding(ctx, id, &scope)
+		if errors.Is(err, store.ErrNotFound) {
+			return model.Binding{}, ErrProofRequired
+		}
+		return b, err
+	}
+	if id <= 0 {
+		return model.Binding{}, &ValidationError{Field: "bindingId", Message: "must be positive"}
+	}
+	return s.store.SetPrimaryBinding(ctx, id, nil)
 }
 
 func (s *Service) GetBinding(ctx context.Context, id int64) (model.Binding, error) {
@@ -115,21 +152,89 @@ func (s *Service) GetBinding(ctx context.Context, id int64) (model.Binding, erro
 }
 
 func (s *Service) DeleteBinding(ctx context.Context, id int64) error {
+	_, err := s.DeleteBindingWithPromotion(ctx, id)
+	return err
+}
+
+func (s *Service) DeleteBindingWithPromotion(ctx context.Context, id int64) (model.DeleteBindingResult, error) {
 	scope, scoped := requestScope(ctx)
 	if scoped {
 		if !scope.Valid() || scope.Region == "" || id <= 0 {
-			return ErrProofRequired
+			return model.DeleteBindingResult{}, ErrProofRequired
 		}
-		if err := s.store.DeleteBinding(ctx, id, &scope); errors.Is(err, store.ErrNotFound) {
-			return ErrProofRequired
-		} else {
-			return err
+		promotedID, err := s.store.DeleteBindingWithPromotion(ctx, id, &scope)
+		if errors.Is(err, store.ErrNotFound) {
+			return model.DeleteBindingResult{}, ErrProofRequired
 		}
+		if err != nil {
+			return model.DeleteBindingResult{}, err
+		}
+		return model.DeleteBindingResult{Deleted: true, PromotedBindingID: promotedID}, nil
 	}
 	if id <= 0 {
-		return &ValidationError{Field: "bindingId", Message: "must be positive"}
+		return model.DeleteBindingResult{}, &ValidationError{Field: "bindingId", Message: "must be positive"}
 	}
-	return s.store.DeleteBinding(ctx, id, nil)
+	promotedID, err := s.store.DeleteBindingWithPromotion(ctx, id, nil)
+	if err != nil {
+		return model.DeleteBindingResult{}, err
+	}
+	return model.DeleteBindingResult{Deleted: true, PromotedBindingID: promotedID}, nil
+}
+
+func (s *Service) GetUserPreference(ctx context.Context, platform, platformUserID string) (model.UserPreference, error) {
+	scope, scoped, err := bindingActor(ctx, platform, platformUserID)
+	if err != nil {
+		return model.UserPreference{}, err
+	}
+	if scoped {
+		platform = scope.Platform
+		platformUserID = scope.Sender
+	}
+	platform = strings.TrimSpace(platform)
+	platformUserID = strings.TrimSpace(platformUserID)
+	if platform == "" || len(platform) > 32 {
+		return model.UserPreference{}, &ValidationError{Field: "platform", Message: "is required (max 32 chars)"}
+	}
+	if platformUserID == "" || len(platformUserID) > 128 {
+		return model.UserPreference{}, &ValidationError{Field: "platformUserId", Message: "is required (max 128 chars)"}
+	}
+	pref, err := s.store.GetUserPreference(ctx, platform, platformUserID)
+	if errors.Is(err, store.ErrNotFound) {
+		return model.UserPreference{Platform: platform, PlatformUserID: platformUserID}, nil
+	}
+	return pref, err
+}
+
+func (s *Service) SetUserPreference(ctx context.Context, platform, platformUserID, defaultRegion string) (model.UserPreference, error) {
+	scope, scoped, err := bindingActor(ctx, platform, platformUserID)
+	if err != nil {
+		return model.UserPreference{}, err
+	}
+	if scoped {
+		platform = scope.Platform
+		platformUserID = scope.Sender
+	}
+	platform = strings.TrimSpace(platform)
+	platformUserID = strings.TrimSpace(platformUserID)
+	if platform == "" || len(platform) > 32 {
+		return model.UserPreference{}, &ValidationError{Field: "platform", Message: "is required (max 32 chars)"}
+	}
+	if platformUserID == "" || len(platformUserID) > 128 {
+		return model.UserPreference{}, &ValidationError{Field: "platformUserId", Message: "is required (max 128 chars)"}
+	}
+	region := strings.TrimSpace(defaultRegion)
+	if region != "" {
+		normalized, ok := model.NormalizeRegion(region)
+		if !ok {
+			return model.UserPreference{}, &ValidationError{Field: "defaultRegion", Message: "must be tw, jp, en, kr or empty"}
+		}
+		region = normalized
+	}
+	return s.store.UpsertUserPreference(ctx, model.UserPreference{
+		Platform:       platform,
+		PlatformUserID: platformUserID,
+		DefaultRegion:  region,
+	})
 }
 
 // authorizedSave is a point-in-time view; it is never cached. Version is the
@@ -142,9 +247,18 @@ type authorizedSave struct {
 
 func (s *Service) authorizeSave(ctx context.Context, bindingID int64) (authorizedSave, error) {
 	scope, _ := requestScope(ctx)
-	appID := strings.TrimSpace(s.cfg.OpenPlatformClientID)
-	if !scope.Private() || bindingID <= 0 || s.ownerVerifier == nil || appID == "" {
+	if !scope.Private() || bindingID <= 0 {
 		return authorizedSave{}, ErrProofRequired
+	}
+	if s.ownerVerifier == nil {
+		return authorizedSave{}, ErrProofRequired
+	}
+	if dv, ok := s.ownerVerifier.(interface{ Disabled() bool }); ok && dv.Disabled() {
+		return authorizedSave{}, ErrOwnerVerifierUnavailable
+	}
+	appID := strings.TrimSpace(s.cfg.OpenPlatformClientID)
+	if appID == "" {
+		return authorizedSave{}, ErrOwnerVerifierUnavailable
 	}
 	binding, err := s.store.GetBinding(ctx, bindingID)
 	if err != nil {
@@ -159,8 +273,11 @@ func (s *Service) authorizeSave(ctx context.Context, bindingID int64) (authorize
 	if errors.Is(err, ErrProofRequired) {
 		return authorizedSave{}, ErrProofRequired
 	}
+	if errors.Is(err, context.Canceled) {
+		return authorizedSave{}, context.Canceled
+	}
 	if err != nil {
-		return authorizedSave{}, privateDependencyError(err, "proof", http.StatusServiceUnavailable)
+		return authorizedSave{}, ErrOwnerVerifierUnavailable
 	}
 	if grant.Subject != subject || !validDownloadAccount(grant.DownloadAccountID) ||
 		grant.ProofVersion == "" || len(grant.ProofVersion) > 128 || strings.TrimSpace(grant.ProofVersion) != grant.ProofVersion {

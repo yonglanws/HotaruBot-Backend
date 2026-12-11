@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/model"
 )
 
 func seedLegacyJobs(t *testing.T, st *Store, jobs []model.DeckJob) {

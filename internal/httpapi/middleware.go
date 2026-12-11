@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/model"
-	"hotarubot/ournotes-cloud/internal/service"
+	"hotarubot-backend/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/service"
 )
 
 type contextKey string
@@ -42,7 +42,9 @@ func (s *Server) requestID(next http.Handler) http.Handler {
 			id = newRequestID()
 		}
 		w.Header().Set("X-Request-Id", id)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey, id)))
+		ctx := context.WithValue(r.Context(), requestIDKey, id)
+		ctx = service.WithRequestID(ctx, id)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

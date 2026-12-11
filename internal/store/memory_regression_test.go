@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/model"
 )
 
 func TestCloudMemoryStoreBindingRoundTripSharesPool(t *testing.T) {

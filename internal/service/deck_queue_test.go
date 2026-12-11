@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/cache"
-	"hotarubot/ournotes-cloud/internal/config"
-	"hotarubot/ournotes-cloud/internal/model"
-	"hotarubot/ournotes-cloud/internal/secret"
-	"hotarubot/ournotes-cloud/internal/store"
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/cache"
+	"hotarubot-backend/ournotes-cloud/internal/config"
+	"hotarubot-backend/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/secret"
+	"hotarubot-backend/ournotes-cloud/internal/store"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 const fixtureApp = "fixture-app"
@@ -263,4 +263,5 @@ func TestDeckQueueFullReturns429(t *testing.T) {
 	if upstreamErr.RetryAfter <= 0 {
 		t.Fatalf("expected RetryAfter, got %v", upstreamErr.RetryAfter)
 	}
+	svc.Close()
 }

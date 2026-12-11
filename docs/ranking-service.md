@@ -1,5 +1,7 @@
-# 榜线服务（`moenotes-ranking`）设计
+# HotaruBot-Backend 榜线服务（`moenotes-ranking`）设计
 
+> 内部归档，非架构契约；与代码冲突时以代码为准。
+>
 > **状态**：P0 核心已落地（2026-12-09）：`cmd/moenotes-ranking` + `internal/ranking` 提供
 > 5 张 P0 表、采样器与 `events`/`line`/`history`/`health` API（含 `admin/events/import`、
 > `admin/tiers`、`admin/sampling`）；cloud 代理（X-02）、插件活动日历同步（X-05）与
@@ -10,6 +12,8 @@
 >
 > **路径约定**：本文引用的“现有路径”均已核对存在；标 **【规划】** 的包、文件、表、端点
 > 在 P0 中已按 §8.1 落地一部分，尚未落地的仍按本文新建。密钥只写环境变量名，不写值。
+> 文中引用的 `notes/*.md` 是调研阶段的本地笔记，不随仓库分发；这些引用只用于说明来源，
+> 读者应以仓库内代码与公开 API 为准。
 >
 > **与现有 cloud 的关系**：cloud 的 `GET /v1/event/{region}/{eventId}/ranking` 继续保留，作为实时榜线的降级路径；`moenotes-ranking` 只新增“历史 + 预测 + 订阅”，不替换它。
 
@@ -31,8 +35,8 @@
 | 非目标 | 原因 |
 |---|---|
 | 全玩家搜索、玩家轨迹、查房/查水表 | 需要存储玩家 ID/名字与更密的采样，隐私与预算成本都高；P2 再评估 |
-| 秒级实时榜线 | 游戏账号约 1 req/s 共享（`deploy/moenotes-api/config.example.toml:13`、`docs/architecture.md:113-122`），15 秒已是最后冲刺期的上限 |
-| 聚合 33kit/Moesekai/SekaRun 等外部预测源 | 这些是 PJSK 数据源，邦多利是否有对应源**未验证**（`docs/comparison-haruki.md:671`）；P0/P1 只做本地模型 |
+| 秒级实时榜线 | 游戏账号约 1 req/s 共享（`deploy/moenotes-api/config.example.toml:13`、`docs/architecture.md:167-175`），15 秒已是最后冲刺期的上限 |
+| 聚合 33kit/Moesekai/SekaRun 等外部预测源 | 这些是 PJSK 数据源，邦多利是否有对应源**未验证**（对标归档）；P0/P1 只做本地模型 |
 | 替代 cloud 的实时榜线端点 | 现有插件与用户已经依赖 `GET /v1/event/{region}/{eventId}/ranking`；新服务只做增量 |
 | 多租户 SaaS | 单 bot、单部署；订阅按 `platform/platformUserId/groupId` 隔离即可 |
 | 默认存储玩家名/ID | 档线只需要点数；默认丢弃 `profile` 字段，避免把公开榜变成玩家数据库 |
@@ -52,13 +56,13 @@
 
 | 能力 | 现状 | 证据 |
 |---|---|---|
-| 实时榜线 | 有；`GET /v1/event/{region}/{eventID}/ranking?ranks=`，原样透传上游 JSON，默认 TTL 30 秒 | `internal/httpapi/server.go:36`、`internal/httpapi/handlers.go:100-117`、`internal/service/query.go:126-153`、`internal/config/config.go:81`、`docs/api.md:59-62` |
-| 榜线缓存键 | `event:<region>:<eventID>:<ranks 逗号串>`；`ranks` **未排序**，`[10,1,100]` 与 `[1,10,100]` 会各打一次上游 | `internal/service/query.go:145`；对照 `/v1/profiles` 的 `sort.Strings`：`internal/service/query.go:81-82` |
+| 实时榜线 | 有；`GET /v1/event/{region}/{eventID}/ranking?ranks=`，原样透传上游 JSON，默认 TTL 30 秒 | `internal/httpapi/server.go:36`、`internal/httpapi/handlers.go:100-117`、`internal/service/query.go:136-168`、`internal/config/config.go:81`、`docs/api.md:59-62` |
+| 榜线缓存键 | `event:<region>:<eventID>:<ranks 逗号串>`；设计基线未排序，当前 `EventRanking` 已排序去重 | `internal/service/query.go:136-160`；对照 `/v1/profiles` 的 `sort.Strings`：`internal/service/query.go:91` |
 | 历史 | 无；SQLite 只有 `bindings`/`save_imports`/`cache`/`deck_jobs` 四张表 | `internal/store/store.go:92-138` |
-| 预测 | 无 | `README.md:153`、`docs/architecture.md:186-190` |
-| 事件日历 | cloud 无活动列表端点；插件侧有 MasterData `MasterEvent` | 插件 `bdon/models.py:1520-1524`；样例 `D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/tests/.data/masterdata/hk-tw-mo/MasterEvent.json` |
-| 订阅 | 无 | `README.md:153`；`docs/comparison-haruki.md:75` 也确认 Haruki 没有活动/榜线订阅 |
-| 指标 | cloud 有 `/v1/status`，本次未发现 Prometheus 导出 | `internal/service/service.go:102-175`、`docs/comparison-haruki.md:196` |
+| 预测 | 无 | `docs/api.md` 的「榜线历史」一节 |
+| 事件日历 | cloud 无活动列表端点；插件侧有 MasterData `MasterEvent` | 插件 `bdon/models.py:1520-1524`；样例 `tests/.data/masterdata/hk-tw-mo/MasterEvent.json`（插件仓库） |
+| 订阅 | 无 | `docs/api.md` 的「榜线历史」一节；对标归档也确认 Haruki 没有活动/榜线订阅 |
+| 指标 | cloud 有 `/v1/status`，本次未发现 Prometheus 导出 | `internal/service/service.go:102-175`、对标归档 |
 | 插件输出 | 只取前 20 条，纯文本「#名次 名字 点数」 | 插件 `main.py:2674-2689`、`main.py:2703-2717` |
 
 **结论**：这不是“再加一个查询参数”能解决的差距。要做的是一条新的数据链路：采样器 → 存储 → 聚合/预测 → API → cloud 代理 → 插件渲染/订阅。
@@ -123,7 +127,7 @@ raw, err := gw.EventRanking(ctx, region, eventID, ranks)
 
 理由：
 
-1. **一次请求**：上游按 `ranks` 列表返回，34 档和 3 档都是一次 HTTP 请求；cloud 现有校验允许最多 100 个（`internal/service/query.go:137-139`），34 在契约内。
+1. **一次请求**：上游按 `ranks` 列表返回，34 档和 3 档都是一次 HTTP 请求；cloud 现有校验允许最多 100 个（`internal/service/query.go:147-149`），34 在契约内。
 2. **头部密集**：1–10 全采，领奖台变化最有信息量，且不增加请求数。
 3. **覆盖常见档位**：与 Haruki 的总榜常用档位基本对齐（`notes/haruki-cloud.md:453-457`），并补上 moebot 默认档位缺失的 200000/300000（`notes/moebot-sekai.md:400-409` 把这一点列为应规避项）。
 4. **固定不随用户变**：不同用户请求不同档位会导致缓存分裂、曲线不可比；档位梯子是运维配置，不是请求参数。
@@ -146,7 +150,7 @@ raw, err := gw.EventRanking(ctx, region, eventID, ranks)
 | `_isRankingDisabled` | `ranking_enabled` | 取反；样例活动 1 的 `_isRankingDisabled=true`，即 `ranking_enabled=false`，**不能默认所有活动都有榜** |
 | `_nameTextId` | — | 是文案 ID，不是显示名；服务不解析 |
 
-样例：`D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/tests/.data/masterdata/hk-tw-mo/MasterEvent.json` 第一条 `_id=1`、`_startAt="2026/09/30 18:00:00"`、`_endAt="2026/10/08 20:59:59"`、`_isRankingDisabled=true`。插件已经把 `_isRankingDisabled` 取反映射成 `Event.ranking_score`（插件 `bdon/models.py:3205`），并且 `Event` 自带 `start_dt`/`end_dt`/`display_end_dt`/`name`/`event_type`（插件 `bdon/models.py:743-786`）。
+样例：`tests/.data/masterdata/hk-tw-mo/MasterEvent.json`（插件仓库）第一条 `_id=1`、`_startAt="2026/09/30 18:00:00"`、`_endAt="2026/10/08 20:59:59"`、`_isRankingDisabled=true`。插件已经把 `_isRankingDisabled` 取反映射成 `Event.ranking_score`（插件 `bdon/models.py:3205`），并且 `Event` 自带 `start_dt`/`end_dt`/`display_end_dt`/`name`/`event_type`（插件 `bdon/models.py:743-786`）。
 
 **【建议】事件日历由插件同步，不由 ranking 解析时间字符串。** 插件已经按区服时区解析了 `Event.start_dt`/`end_dt`（区服时区见 `bdon/constants.py:101-138`），它把 Unix 秒 POST 给 cloud，cloud 再转给 ranking：
 
@@ -1284,7 +1288,7 @@ else:
 | `RankingClientTimeout` | `RANKING_CLIENT_TIMEOUT` | `5s` | cloud → ranking 的超时；不要与 ranking 自身的 `RANKING_TIMEOUT`（10s，ranking→gateway）混用 |
 | `RankingCacheTTLLine` | `RANKING_CACHE_TTL_LINE` | `10s` | 当前线 |
 | `RankingCacheTTLHistory` | `RANKING_CACHE_TTL_HISTORY` | `60s` | 历史 |
-| `RankingCacheTTLPredict` | `RANKING_CACHE_TTL_PREDICT` | `60s` | 预测 |
+| `RankingCacheTTLPredict` | `RANKING_CACHE_TTL_PREDICT` | `60s` | 预测；预留，预测端点当前 `enabled:false` |
 | `RankingCacheTTLEvents` | `RANKING_CACHE_TTL_EVENTS` | `300s` | 活动日历 |
 
 **客户端【已落地 2026-12-09，位于 `internal/rankingclient`】**：返回 `json.RawMessage` 与 `*upstream.Error`。复用 `upstream.Error` 的好处是 `writeError` 的映射不用改（`internal/httpapi/errors.go:37-61`），但 **timeout 必须显式构造成 `Status:504`**，见下面的错误映射说明。
@@ -1317,7 +1321,7 @@ POST   /v1/ranking/notifications/ack
 - `POST /v1/ranking/events/sync` 也用 `s.auth`，但聊天侧要求 `event.is_admin()`（插件 `main.py:726-727` 已有管理员判断）；如果希望更严格，改为 `s.adminAuth` 并给插件配置 `cloud_admin_key`。
 - 现有 `GET /v1/event/{region}/{eventID}/ranking` **不改**，继续作为实时降级。
 
-**缓存键**（用 `cache.Key`，`internal/cache/cache.go:82-84`）：
+**缓存键**（用 `cache.Key`，`internal/cache/cache.go:119-121`）：
 
 ```text
 ranking:events:<region>:<status>:<limit>
@@ -1326,7 +1330,7 @@ ranking:history:<region>:<eventID>:<sorted-ranks>:<from>:<to>:<step>
 ranking:predict:<region>:<eventID>:<sorted-ranks>
 ```
 
-**先排序再去重**。这既修正现有 `EventRanking` 的缓存键分裂（`internal/service/query.go:145`），也让 `/v1/ranking/*` 从一开始就是规范键。对照 `/v1/profiles` 的 `sort.Strings`（`internal/service/query.go:81-82`）。
+**先排序再去重**。这既修正现有 `EventRanking` 的缓存键分裂（`internal/service/query.go:159-160`），也让 `/v1/ranking/*` 从一开始就是规范键。对照 `/v1/profiles` 的 `sort.Strings`（`internal/service/query.go:91`）。
 
 **错误映射**：
 
@@ -1358,7 +1362,7 @@ ranking:predict:<region>:<eventID>:<sorted-ranks>
 | `榜线订阅列表` | `我的榜线订阅` | `ranking_subs` | 无 | 文本 |
 | `同步榜线活动` | `同步活动日历`（管理员） | `ranking_sync_events` | 无 | 文本 |
 
-**正则冲突**：`_build_command_pattern` 按长度倒序（`main.py:182-186`），`榜线预测` 会排在 `榜线` 前面；`榜线` 以中文结尾，不加 ASCII 边界，所以 `榜线预测` 能正确优先。**不要**加裸 `sk`（`docs/comparison-haruki.md:437` 已警告它会误吞普通英文）。
+**正则冲突**：`_build_command_pattern` 按长度倒序（`main.py:182-186`），`榜线预测` 会排在 `榜线` 前面；`榜线` 以中文结尾，不加 ASCII 边界，所以 `榜线预测` 能正确优先。**不要**加裸 `sk`（对标归档已警告它会误吞普通英文）。
 
 **分发**：`_handle_cloud_query` 现在只处理 `ranking`/`announcements`/`event_deck`（`main.py:571`）；把 `ranking_history`/`ranking_predict`/`ranking_events` 加进这个集合，或新增 `_handle_ranking_query`。`ranking` 分支（`main.py:2674-2689`）改成：
 
@@ -1445,7 +1449,7 @@ Haruki 只有 `/烤森生日监听`，没有活动/榜线订阅（`notes/haruki-
 - **构建**【规划】（当前 `cmd/moenotes-ranking` 尚未创建，命令暂不可运行）：
 
 ```bash
-cd D:/Users/桌面/mzkbot/HotaruBot
+cd <repo>
 GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe build -trimpath -ldflags="-s -w" -o bin/moenotes-ranking.exe ./cmd/moenotes-ranking
 ```
 
@@ -1495,17 +1499,20 @@ GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe build -trimpath -ldflags="-s -w" -o
 | `RANKING_DB_PATH` | `$DATA_DIR/ranking.db` | SQLite 文件 |
 | `RANKING_API_KEY` | 空 | cloud → ranking 读接口 |
 | `RANKING_ADMIN_KEY` | 空 | 管理端点 |
+| `RANKING_UPSTREAM_MODE` | `gateway` | `gateway` / `openplatform` / `hybrid` |
 | `RANKING_GATEWAY_BASE` | `http://127.0.0.1:8080` | moenotes-api |
 | `RANKING_GATEWAY_KEY` | 空 | 与 `MOENOTES_API_KEY` 相同 |
+| `RANKING_OPEN_PLATFORM_BASE` | `https://passport.bdon.moe/api/open/v1` | StarMoe 开放平台地址 |
+| `RANKING_OPEN_PLATFORM_KEY` | 空 | `sm_live_...` Secret |
 | `RANKING_MAX_RPS` | `0.25` | 全局采样令牌桶 |
 | `RANKING_SAMPLE_WORKERS` | `2` | 采样并发 |
-| `RANKING_TIMEOUT` | `10s` | 上游超时（ranking→gateway）；cloud→ranking 用 `RANKING_CLIENT_TIMEOUT`，见 §6.1 |
+| `RANKING_TIMEOUT` | `10s` | 上游超时（ranking→上游）；cloud→ranking 用 `RANKING_CLIENT_TIMEOUT`，见 §6.1 |
 | `RANKING_RETRY_MAX` | `3` | 单次采样最多重试次数 |
-| `RANKING_SAMPLE_INTERVAL` | `60s` | 常规间隔 |
-| `RANKING_SAMPLE_FAST_INTERVAL` | `30s` | 最后 2h |
-| `RANKING_SAMPLE_FINAL_INTERVAL` | `15s` | 最后 30m |
+| `RANKING_SAMPLE_INTERVAL` | `60s`（开放平台 `180s`） | 常规间隔 |
+| `RANKING_SAMPLE_FAST_INTERVAL` | `30s`（开放平台 `90s`） | 最后 2h |
+| `RANKING_SAMPLE_FINAL_INTERVAL` | `15s`（开放平台 `60s`） | 最后 30m |
 | `RANKING_MIN_INTERVAL` | `10s` | 下限 |
-| `RANKING_MAX_INTERVAL` | `300s` | 上限 |
+| `RANKING_MAX_INTERVAL` | `300s`（开放平台 `600s`） | 上限 |
 | `RANKING_TIERS` | 见 §2.3 | 档位梯子 |
 | `RANKING_RETENTION_RAW` | `1440h`（60 天） | 原始样本 |
 | `RANKING_RETENTION_POLL_LOG` | `1440h`（60 天） | 采样日志 `ranking_poll_log`；与 raw 分开配置 |
@@ -1680,9 +1687,9 @@ GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe build -trimpath -ldflags="-s -w" -o
 
 | 路径 | 证明什么 |
 |---|---|
-| `internal/service/query.go:126-153` | 现有 `EventRanking` 的实现、默认档位、100 上限 |
-| `internal/service/query.go:145` | 缓存键未排序 |
-| `internal/service/query.go:81-82` | `/v1/profiles` 已排序，可对照 |
+| `internal/service/query.go:136-168` | 现有 `EventRanking` 的实现、默认档位、100 上限 |
+| `internal/service/query.go:159-160` | 缓存键未排序（当前实现已排序去重） |
+| `internal/service/query.go:91` | `/v1/profiles` 已排序，可对照 |
 | `internal/config/config.go:81` | `CACHE_TTL_EVENT` 默认 30 秒 |
 | `internal/httpapi/server.go:36` | 现有路由 |
 | `internal/httpapi/handlers.go:100-117` | 现有 handler |
@@ -1693,11 +1700,11 @@ GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe build -trimpath -ldflags="-s -w" -o
 | `internal/upstream/router.go:97-127` | hybrid 回退逻辑 |
 | `internal/store/store.go:92-138` | 现有四张表；没有 ranking 表 |
 | `internal/store/store.go:39-57` | WAL、单写/多读 |
-| `internal/cache/cache.go:82-96` | `cache.Key` 与 `FetchJSON` |
+| `internal/cache/cache.go:119-121,125` | `cache.Key` 与 `FetchJSON` |
 | `docs/api.md:59-62` | 现有 ranking 契约与 JSON 形状 |
-| `docs/architecture.md:113-122` | 1 req/s 容量模型 |
-| `docs/architecture.md:186-190` | `moenotes-ranking` 被列为“不在本仓库” |
-| `README.md:153` | 历史榜线服务是待办 |
+| `docs/architecture.md:167-175` | 1 req/s 容量模型 |
+| `docs/architecture.md:20` | `moenotes-ranking` 是独立进程 |
+| `docs/api.md` 的「榜线历史」一节 | 历史榜线服务已落地；预测/订阅仍是 Later |
 | `deploy/moenotes-api/config.example.toml:12-16` | 1000ms 间隔、32 排队、10s 超时、15s 缓存 |
 | `deploy/docker-compose.yml:6,21,48` | 现有三个服务与端口 8080/8081/8082 |
 | `deploy/.env.example` | 现有环境变量命名风格 |
@@ -1715,15 +1722,12 @@ GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe build -trimpath -ldflags="-s -w" -o
 | 插件 `bdon/render.py:101-102` | `num`/`pct` 过滤器 |
 | 插件 `bdon/render.py:489-506` | `PageRenderer.render` |
 | 插件 `tests/.data/masterdata/hk-tw-mo/MasterEvent.json` | `_startAt`/`_endAt`/`_isRankingDisabled` 的真实样例 |
-| `C:/Users/21557/AppData/Local/Temp/zcode-refs/notes/haruki-cloud.md` | Haruki 榜线/预测事实 |
-| `C:/Users/21557/AppData/Local/Temp/zcode-refs/notes/lunabot.md` | lunabot 采集/存储/预测事实 |
-| `C:/Users/21557/AppData/Local/Temp/zcode-refs/notes/moebot-sekai.md` | moebot 榜线/预测事实 |
 
 ### 9.3 未验证清单
 
 以下条目在实现前不能当成事实：
 
-1. **上游是否接受一次 34 档、是否按请求档位返回**：cloud 契约允许最多 100 个（`internal/service/query.go:137-139`），但没有实测 34 档的响应大小/延迟/429 行为。
+1. **上游是否接受一次 34 档、是否按请求档位返回**：cloud 契约允许最多 100 个（`internal/service/query.go:147-149`），但没有实测 34 档的响应大小/延迟/429 行为。
 2. **`point` 的实际类型**：现有文档与插件样例都是整数（`docs/api.md:61`、`main.py:2703-2717`），但没有覆盖小数/字符串。
 3. **ranking 响应是否包含活动 `start_at`/`end_at`**：现有文档只展示 `ranking` 数组；本设计不依赖它，事件窗口由插件同步。
 4. **`_isRankingDisabled` 在所有活动上的语义**：样例活动 1 为 `true`；是否所有无榜活动都置位，未穷举。
@@ -1739,7 +1743,7 @@ GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe build -trimpath -ldflags="-s -w" -o
 本次只对**现有仓库**做了基线检查，没有运行 `moenotes-ranking`（尚未实现）：
 
 ```text
-cd D:/Users/桌面/mzkbot/HotaruBot
+cd <repo>
 GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe vet ./...
 # 退出码 0，无输出
 

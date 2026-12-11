@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 // Config is the moenotes-ranking process configuration. Every field comes from
@@ -21,8 +23,11 @@ type Config struct {
 	APIKey   string
 	AdminKey string
 
-	GatewayBase string
-	GatewayKey  string
+	UpstreamMode     string
+	GatewayBase      string
+	GatewayKey       string
+	OpenPlatformBase string
+	OpenPlatformKey  string
 
 	MaxRPS        float64
 	SampleWorkers int
@@ -49,19 +54,27 @@ type Config struct {
 func LoadConfig() (Config, error) {
 	dataDir := envString("RANKING_DATA_DIR", "./data")
 	cfg := Config{
-		ListenAddr:  envString("RANKING_LISTEN_ADDR", ":8083"),
-		MetricsAddr: envString("RANKING_METRICS_ADDR", ""),
-		DataDir:     dataDir,
-		DBPath:      envString("RANKING_DB_PATH", filepath.Join(dataDir, "ranking.db")),
-		APIKey:      strings.TrimSpace(os.Getenv("RANKING_API_KEY")),
-		AdminKey:    strings.TrimSpace(os.Getenv("RANKING_ADMIN_KEY")),
-		GatewayBase: envString("RANKING_GATEWAY_BASE", "http://127.0.0.1:8080"),
-		GatewayKey:  strings.TrimSpace(os.Getenv("RANKING_GATEWAY_KEY")),
-		LogLevel:    envString("RANKING_LOG_LEVEL", "info"),
+		ListenAddr:       envString("RANKING_LISTEN_ADDR", ":8083"),
+		MetricsAddr:      envString("RANKING_METRICS_ADDR", ""),
+		DataDir:          dataDir,
+		DBPath:           envString("RANKING_DB_PATH", filepath.Join(dataDir, "ranking.db")),
+		APIKey:           strings.TrimSpace(os.Getenv("RANKING_API_KEY")),
+		AdminKey:         strings.TrimSpace(os.Getenv("RANKING_ADMIN_KEY")),
+		UpstreamMode:     strings.ToLower(envString("RANKING_UPSTREAM_MODE", "gateway")),
+		GatewayBase:      strings.TrimRight(envString("RANKING_GATEWAY_BASE", "http://127.0.0.1:8080"), "/"),
+		GatewayKey:       strings.TrimSpace(os.Getenv("RANKING_GATEWAY_KEY")),
+		OpenPlatformBase: strings.TrimRight(envString("RANKING_OPEN_PLATFORM_BASE", "https://passport.bdon.moe/api/open/v1"), "/"),
+		OpenPlatformKey:  strings.TrimSpace(os.Getenv("RANKING_OPEN_PLATFORM_KEY")),
+		LogLevel:         envString("RANKING_LOG_LEVEL", "info"),
 	}
 
 	if cfg.APIKey == "" {
 		return Config{}, fmt.Errorf("RANKING_API_KEY is required")
+	}
+	switch cfg.UpstreamMode {
+	case "gateway", "openplatform", "hybrid":
+	default:
+		return Config{}, fmt.Errorf("RANKING_UPSTREAM_MODE must be gateway, openplatform or hybrid")
 	}
 
 	var err error
@@ -86,19 +99,30 @@ func LoadConfig() (Config, error) {
 	if cfg.RetryMax < 0 {
 		return Config{}, fmt.Errorf("RANKING_RETRY_MAX must not be negative")
 	}
-	if cfg.SampleInterval, err = envDuration("RANKING_SAMPLE_INTERVAL", 60*time.Second); err != nil {
+	defaultSample := 60 * time.Second
+	defaultFast := 30 * time.Second
+	defaultFinal := 15 * time.Second
+	defaultMax := 300 * time.Second
+	if cfg.UpstreamMode == "openplatform" {
+		// Keep Open Platform daily quota comfortable by default (480 req/day/region).
+		defaultSample = 180 * time.Second
+		defaultFast = 90 * time.Second
+		defaultFinal = 60 * time.Second
+		defaultMax = 600 * time.Second
+	}
+	if cfg.SampleInterval, err = envDuration("RANKING_SAMPLE_INTERVAL", defaultSample); err != nil {
 		return Config{}, err
 	}
-	if cfg.FastInterval, err = envDuration("RANKING_SAMPLE_FAST_INTERVAL", 30*time.Second); err != nil {
+	if cfg.FastInterval, err = envDuration("RANKING_SAMPLE_FAST_INTERVAL", defaultFast); err != nil {
 		return Config{}, err
 	}
-	if cfg.FinalInterval, err = envDuration("RANKING_SAMPLE_FINAL_INTERVAL", 15*time.Second); err != nil {
+	if cfg.FinalInterval, err = envDuration("RANKING_SAMPLE_FINAL_INTERVAL", defaultFinal); err != nil {
 		return Config{}, err
 	}
 	if cfg.MinInterval, err = envDuration("RANKING_MIN_INTERVAL", 10*time.Second); err != nil {
 		return Config{}, err
 	}
-	if cfg.MaxInterval, err = envDuration("RANKING_MAX_INTERVAL", 300*time.Second); err != nil {
+	if cfg.MaxInterval, err = envDuration("RANKING_MAX_INTERVAL", defaultMax); err != nil {
 		return Config{}, err
 	}
 	if cfg.Heartbeat, err = envDuration("RANKING_HEARTBEAT", 30*time.Minute); err != nil {
@@ -128,6 +152,37 @@ func LoadConfig() (Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// NewSamplerProvider builds the ranking sampler's upstream provider according
+// to cfg.UpstreamMode ("gateway", "openplatform", or "hybrid"). It returns
+// (nil, reason, false) when the selected mode has no usable credentials so
+// the process can still serve already-imported history read-only.
+func NewSamplerProvider(cfg Config) (RankingProvider, string, bool) {
+	timeout := int(cfg.Timeout.Seconds())
+	if cfg.Timeout > 0 && timeout < 1 {
+		timeout = 1
+	}
+	gateway := upstream.NewGateway(cfg.GatewayBase, cfg.GatewayKey, timeout, cfg.SampleWorkers, 0)
+	open := upstream.NewOpenPlatform(cfg.OpenPlatformBase, cfg.OpenPlatformKey, timeout, cfg.SampleWorkers, 0)
+
+	switch cfg.UpstreamMode {
+	case "openplatform":
+		if !open.Configured() {
+			return nil, "RANKING_OPEN_PLATFORM_KEY is empty", false
+		}
+		return upstream.NewRouter("openplatform", gateway, open), "openplatform", true
+	case "hybrid":
+		if !gateway.Configured() && !open.Configured() {
+			return nil, "both RANKING_GATEWAY_KEY and RANKING_OPEN_PLATFORM_KEY are empty", false
+		}
+		return upstream.NewRouter("hybrid", gateway, open), "hybrid", true
+	default:
+		if !gateway.Configured() {
+			return nil, "RANKING_GATEWAY_KEY is empty", false
+		}
+		return upstream.NewRouter("gateway", gateway, open), "gateway", true
+	}
 }
 
 // SamplerConfig projects the process config onto the sampler.

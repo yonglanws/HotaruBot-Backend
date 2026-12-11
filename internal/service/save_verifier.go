@@ -1,0 +1,313 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"hotarubot-backend/ournotes-cloud/internal/config"
+	"hotarubot-backend/ournotes-cloud/internal/model"
+)
+
+var ErrOwnerVerifierUnavailable = errors.New("save owner verifier is unavailable")
+
+const (
+	defaultOwnerVerifierPath    = "/v1/saves/verify-owner"
+	defaultOwnerVerifierTimeout = 5 * time.Second
+	verifierMaxResponseBytes    = 1 << 20
+	verifierBreakerThreshold    = 3
+	verifierBreakerCooldown     = 30 * time.Second
+)
+
+type requestIDKey struct{}
+
+// WithRequestID attaches an incoming/generated X-Request-Id for upstream
+// correlation in service-level HTTP clients.
+func WithRequestID(ctx context.Context, id string) context.Context {
+	if id == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, requestIDKey{}, id)
+}
+
+func requestIDFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
+}
+
+// NewSaveOwnerVerifier constructs the configured SaveOwnerVerifier.
+// Production defaults to "disabled" (fail-closed with 503 owner_verifier_unavailable).
+func NewSaveOwnerVerifier(cfg config.Config) (SaveOwnerVerifier, error) {
+	mode := strings.ToLower(strings.TrimSpace(cfg.OwnerVerifierMode))
+	if mode == "" {
+		mode = "disabled"
+	}
+	switch mode {
+	case "disabled":
+		return disabledSaveOwnerVerifier{}, nil
+	case "mock":
+		return mockSaveOwnerVerifier{
+			verified:     cfg.OwnerVerifierMockVerified,
+			accountID:    strings.TrimSpace(cfg.OwnerVerifierMockAccountID),
+			proofVersion: strings.TrimSpace(cfg.OwnerVerifierMockProofVersion),
+		}, nil
+	case "http":
+		base := strings.TrimRight(strings.TrimSpace(cfg.OwnerVerifierBase), "/")
+		token := strings.TrimSpace(cfg.OwnerVerifierToken)
+		if token == "" {
+			token = strings.TrimSpace(cfg.OpenPlatformAppKey)
+		}
+		if base == "" {
+			return disabledSaveOwnerVerifier{}, nil
+		}
+		parsed, err := url.Parse(base)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return nil, fmt.Errorf("OWNER_VERIFIER_BASE must be a valid http(s) URL")
+		}
+		path := strings.TrimSpace(cfg.OwnerVerifierPath)
+		if path == "" {
+			path = defaultOwnerVerifierPath
+		}
+		if !strings.HasPrefix(path, "/") {
+			path = "/" + path
+		}
+		header := strings.TrimSpace(cfg.OwnerVerifierAuthHeader)
+		if header == "" {
+			header = "Authorization"
+		}
+		prefix := cfg.OwnerVerifierAuthPrefix
+		if !cfg.OwnerVerifierAuthPrefixSet {
+			if strings.EqualFold(header, "Authorization") {
+				prefix = "Bearer "
+			} else {
+				prefix = ""
+			}
+		}
+		timeout := cfg.OwnerVerifierTimeout
+		if timeout <= 0 {
+			timeout = defaultOwnerVerifierTimeout
+		}
+		return &httpSaveOwnerVerifier{
+			base:       base,
+			path:       path,
+			authHeader: header,
+			authPrefix: prefix,
+			token:      token,
+			client: &http.Client{
+				Timeout: timeout,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			},
+			cooldown:  verifierBreakerCooldown,
+			threshold: verifierBreakerThreshold,
+		}, nil
+	default:
+		return nil, fmt.Errorf("OWNER_VERIFIER_MODE must be disabled, http or mock (got %q)", cfg.OwnerVerifierMode)
+	}
+}
+
+type disabledSaveOwnerVerifier struct{}
+
+func (disabledSaveOwnerVerifier) Disabled() bool { return true }
+
+func (disabledSaveOwnerVerifier) VerifySaveOwner(context.Context, model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+	return model.SaveOwnerGrant{}, ErrOwnerVerifierUnavailable
+}
+
+type mockSaveOwnerVerifier struct {
+	verified     bool
+	accountID    string
+	proofVersion string
+}
+
+func (m mockSaveOwnerVerifier) VerifySaveOwner(_ context.Context, subject model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+	if !m.verified {
+		return model.SaveOwnerGrant{}, ErrProofRequired
+	}
+	accountID := m.accountID
+	if accountID == "" {
+		accountID = subject.ProfileID
+	}
+	proofVersion := m.proofVersion
+	if proofVersion == "" {
+		proofVersion = "mock-v1"
+	}
+	return model.SaveOwnerGrant{
+		Subject:           subject,
+		DownloadAccountID: accountID,
+		ProofVersion:      proofVersion,
+	}, nil
+}
+
+type httpSaveOwnerVerifier struct {
+	base       string
+	path       string
+	authHeader string
+	authPrefix string
+	token      string
+	client     *http.Client
+
+	mu        sync.Mutex
+	threshold int
+	cooldown  time.Duration
+	failures  int
+	openUntil time.Time
+	halfOpen  bool
+}
+
+type verifyOwnerRequest struct {
+	AppID     string `json:"appId"`
+	Platform  string `json:"platform"`
+	Sender    string `json:"sender"`
+	Region    string `json:"region"`
+	ProfileID string `json:"profileId"`
+}
+
+type verifyOwnerResponse struct {
+	Verified          bool   `json:"verified"`
+	DownloadAccountID string `json:"downloadAccountId"`
+	ProofVersion      string `json:"proofVersion"`
+}
+
+func (v *httpSaveOwnerVerifier) allow(now time.Time) (probe bool, ok bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.openUntil.IsZero() {
+		return false, true
+	}
+	if now.Before(v.openUntil) {
+		return false, false
+	}
+	if v.halfOpen {
+		return false, false
+	}
+	v.halfOpen = true
+	return true, true
+}
+
+func (v *httpSaveOwnerVerifier) record(probe bool, transientFailure bool, now time.Time) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if probe {
+		v.halfOpen = false
+	}
+	if !transientFailure {
+		v.failures = 0
+		v.openUntil = time.Time{}
+		return
+	}
+	v.failures++
+	if probe || v.failures >= v.threshold {
+		v.openUntil = now.Add(v.cooldown)
+		v.failures = 0
+	}
+}
+
+func (v *httpSaveOwnerVerifier) VerifySaveOwner(ctx context.Context, subject model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+	if err := ctx.Err(); err != nil {
+		return model.SaveOwnerGrant{}, err
+	}
+	if v.token == "" {
+		return model.SaveOwnerGrant{}, ErrOwnerVerifierUnavailable
+	}
+	probe, allowed := v.allow(time.Now())
+	if !allowed {
+		return model.SaveOwnerGrant{}, ErrOwnerVerifierUnavailable
+	}
+
+	grant, transientFailure, err := v.doVerify(ctx, subject)
+	if errors.Is(err, context.Canceled) {
+		if probe {
+			v.mu.Lock()
+			v.halfOpen = false
+			v.mu.Unlock()
+		}
+		return model.SaveOwnerGrant{}, context.Canceled
+	}
+	v.record(probe, transientFailure, time.Now())
+	return grant, err
+}
+
+func (v *httpSaveOwnerVerifier) doVerify(ctx context.Context, subject model.SaveOwnerSubject) (model.SaveOwnerGrant, bool, error) {
+	endpoint := v.base + v.renderPath(subject)
+	body, err := json.Marshal(verifyOwnerRequest{
+		AppID:     subject.AppID,
+		Platform:  subject.Platform,
+		Sender:    subject.Sender,
+		Region:    subject.Region,
+		ProfileID: subject.ProfileID,
+	})
+	if err != nil {
+		return model.SaveOwnerGrant{}, false, ErrOwnerVerifierUnavailable
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return model.SaveOwnerGrant{}, true, ErrOwnerVerifierUnavailable
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if v.token != "" {
+		req.Header.Set(v.authHeader, v.authPrefix+v.token)
+	}
+	if reqID := requestIDFromContext(ctx); reqID != "" {
+		req.Header.Set("X-Request-Id", reqID)
+	}
+
+	resp, err := v.client.Do(req)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return model.SaveOwnerGrant{}, false, context.Canceled
+		}
+		return model.SaveOwnerGrant{}, true, ErrOwnerVerifierUnavailable
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		return model.SaveOwnerGrant{}, false, ErrProofRequired
+	case http.StatusOK:
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, verifierMaxResponseBytes))
+		if err != nil {
+			return model.SaveOwnerGrant{}, true, ErrOwnerVerifierUnavailable
+		}
+		var payload verifyOwnerResponse
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return model.SaveOwnerGrant{}, true, ErrOwnerVerifierUnavailable
+		}
+		if !payload.Verified {
+			return model.SaveOwnerGrant{}, false, ErrProofRequired
+		}
+		if !validDownloadAccount(payload.DownloadAccountID) ||
+			payload.ProofVersion == "" || len(payload.ProofVersion) > 128 ||
+			strings.TrimSpace(payload.ProofVersion) != payload.ProofVersion {
+			return model.SaveOwnerGrant{}, false, ErrProofRequired
+		}
+		return model.SaveOwnerGrant{
+			Subject:           subject,
+			DownloadAccountID: payload.DownloadAccountID,
+			ProofVersion:      payload.ProofVersion,
+		}, false, nil
+	default:
+		return model.SaveOwnerGrant{}, true, ErrOwnerVerifierUnavailable
+	}
+}
+
+func (v *httpSaveOwnerVerifier) renderPath(subject model.SaveOwnerSubject) string {
+	r := strings.NewReplacer(
+		"{appId}", url.PathEscape(subject.AppID),
+		"{platform}", url.PathEscape(subject.Platform),
+		"{sender}", url.PathEscape(subject.Sender),
+		"{region}", url.PathEscape(subject.Region),
+		"{profileId}", url.PathEscape(subject.ProfileID),
+	)
+	return r.Replace(v.path)
+}

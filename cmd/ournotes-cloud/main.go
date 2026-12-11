@@ -7,8 +7,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"hotarubot/ournotes-cloud/internal/bootstrap"
-	"hotarubot/ournotes-cloud/internal/config"
+	"hotarubot-backend/ournotes-cloud/internal/bootstrap"
+	"hotarubot-backend/ournotes-cloud/internal/config"
 )
 
 const version = "0.1.0"

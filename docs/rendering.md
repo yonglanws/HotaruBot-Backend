@@ -1,9 +1,11 @@
-# 绘图（渲染）系统审计与优化
+# HotaruBot-Backend 绘图（渲染）系统审计与优化
 
-> 审计对象：`D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon`（AstrBot 插件，独立 git 仓库；审计阶段只读，R-07/R-10/R-11 的修复见 §8）。
-> 渲染服务参考：本地检出 `D:/Users/桌面/astrbot-work/astrbot-t2i-service`（部署实例版本未核对，见 §7）。
+> 审计对象：`astrbot_plugin_bdon`（AstrBot 插件，独立 git 仓库；审计阶段只读，R-07/R-10/R-11 的修复见 §8）。
+> 渲染服务参考：本地检出的 `astrbot-t2i-service`（部署实例版本未核对，见 §7）。
 > 审计日期：2026-12-09。所有数字均为本机实测，复现方式见 §3.8。
 > §0–§4 与 §7–§8 保留首次审计的版本、行号和数字；当前优化结果和待实测项见 §5–§6。
+> 字体文件 `res/noto-subset.b64.txt` 在审计时为 1,553,080 B；插件工作区当前为 1,553,736 B，
+> 文中按 1,553,080 B 计算的百分比未重算。
 
 ---
 
@@ -100,15 +102,15 @@
 
 | 资产 | 字节 | 说明 |
 |---|---|---|
-| `res/noto-subset.woff2` | 1,164,808 | 子集覆盖 4,964 个字符（CJK 3,372 / 假名 191 / 全角 95）；WOFF2 实际 4,637 个 glyph，cmap 3,871 |
-| `res/noto-subset.b64.txt` | **1,553,080** | base64，膨胀 1.333×，**每次渲染整份内联** |
+| `res/noto-subset.woff2` | 1,168,056 | 子集覆盖 4,979 个字符（CJK 3,379 / 假名 191 / 全角 95）；WOFF2 实际 4,648 个 glyph，cmap 3,882 |
+| `res/noto-subset.b64.txt` | **1,557,408** | base64，膨胀 1.333×，**每次渲染整份内联** |
 | `res/icons/*.png`（12 个） | 147,379 | 单张 4,186–27,829 |
 | 同上转 data URI | **196,788** | 膨胀 1.335×，`icons.py:37-45` 有 lru_cache |
 | `bdon/templates/*.html`（22 个） | 228,203 | base 43,201 / profile 22,556 / deck_result 21,780 / help 20,140 / event_detail 17,492 / _gacha_styles 16,347 |
 | `base.html` 的 `<style>` 块（`<style>` + 内容，不含 `</style>`） | 42,600 | deck_result 另有一份 14,122 B 的重复样式 |
 | `_gacha_styles.html` | 16,347 | 被 gacha_detail / gacha_result / gacha_search 各 include 一次 |
 
-字体来源：`tests/build_font.py:88-118`（模板全文 + 全部 masterdata 字符串 + 假名/全角/中文标点整段）。数字取自**工作区未提交版本**（`res/noto-subset.b64.txt` 1,553,080 B；`git show HEAD:` 为 1,552,920 B，差 160 B，不影响结论）。
+字体来源：`tests/build_font.py:88-118`（模板全文 + 全部 masterdata 字符串 + 假名/全角/中文标点整段）。数字取自**工作区未提交版本**（`res/noto-subset.b64.txt` 1,557,408 B；`git show HEAD:` 为 1,553,736 B，差 3,672 B，来自本轮文案改动，不影响结论）。
 
 ### 3.2 单页 HTML 体积（Jinja 渲染后 → 注入字体后）
 
@@ -166,12 +168,12 @@
 ### 3.7 现有测试
 
 ```text
-$ cd D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon
+$ cd <plugin>
 # 修复前基线（HEAD 的 86 个用例；排除 §8 新增文件）
-$ PYTHONPATH="D:/Users/桌面/astrbot-work/plugins" python -m pytest tests -q -p no:cacheprovider --ignore=tests/test_render_fixes.py
+$ python -m pytest tests -q -p no:cacheprovider --ignore=tests/test_render_fixes.py
 86 passed in 3.05s
 # 修复后用例数（含 §8 新增 3 个 + Haruki 别名测试 1 个）
-$ PYTHONPATH="D:/Users/桌面/astrbot-work/plugins" python -m pytest tests -q -p no:cacheprovider --collect-only
+$ python -m pytest tests -q -p no:cacheprovider --collect-only
 90 tests collected in 0.33s
 ```
 
@@ -182,24 +184,21 @@ $ PYTHONPATH="D:/Users/桌面/astrbot-work/plugins" python -m pytest tests -q -p
 
 ```bash
 # 1) 测试
-cd D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon
-PYTHONPATH="D:/Users/桌面/astrbot-work/plugins" python -m pytest tests -q -p no:cacheprovider
+cd <plugin>
+python -m pytest tests -q -p no:cacheprovider
 
 # 2) 体积（任选一页）
 python -I - <<'PY'
-import sys; sys.path[:0]=[r"D:/Users/桌面/astrbot-work/plugins",
-                          r"D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/tests"]
+import sys; sys.path[:0]=["..", "tests"]
 import test_profile
 from pathlib import Path
 from astrbot_plugin_bdon.bdon import render as R
-T=Path(r"D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/bdon/templates")
-env=R.build_environment(T); font=Path(r"D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/res/noto-subset.b64.txt").read_text().strip()
+T=Path("bdon/templates")
+env=R.build_environment(T); font=Path("res/noto-subset.b64.txt").read_text().strip()
 html=env.get_template("profile.html").render(**test_profile._profile_context())
 print(len(html.encode()), len(R._inject_font_face(html,font).encode()))
 PY
 ```
-
-本次实测脚本位于 `C:/Users/21557/AppData/Local/Temp/bdon-render-audit/measure.py`、`measure2.py`（临时目录，不入库）。
 
 ---
 
@@ -460,7 +459,7 @@ Q1+Q2 合计可把「最坏情况请求体」从 **70.3 MiB 降到 ≈ 1.7 MiB�
 ## 7. 未验证 / 边界
 
 1. **端到端渲染耗时**（Chrome 启动、图片下载、字体等待）未实测：本次审计环境没有可用的 t2i 服务（未配置 `render_endpoint`，也未调用 AstrBot 内置 `html_render`）。§3 的时间都是插件侧 CPU 时间。
-2. **部署实例的 `RENDER_CACHE_ENABLED` / `MAX_VIEWPORT_WIDTH` 实际取值**未知。§2.4 引用的是本地检出 `D:/Users/桌面/astrbot-work/astrbot-t2i-service` 的默认值；`docs/architecture.md` 写 t2i 在 `.54`，未核对版本。
+2. **部署实例的 `RENDER_CACHE_ENABLED` / `MAX_VIEWPORT_WIDTH` 实际取值**未知。§2.4 引用的是本地检出 `astrbot-t2i-service` 的默认值；`docs/architecture.md` 只标注“现有内网部署主机”，未核对版本。
 3. **AstrBot `Star.html_render` 的实现细节**（是否把 2 MB 模板落盘、是否透传 `options` 全部字段）未核对，本机无 AstrBot 源码；`tests/` 里的 stub 只保证签名一致。
 4. **生产 masterdata 的卡片/歌曲总量**未知：`tests/.data/masterdata` 只是样例（7 个活动、28 个卡池），所以 §3.4 的 2000 项是合成上界，不是真实命中数。
 5. **Chrome 单次截图的高度上限**未在本机验证；R-01 里「47,000 px 不可靠」是基于通用 CDP 限制与 CSS 推算的推断，不是实测。
@@ -483,8 +482,8 @@ Q1+Q2 合计可把「最坏情况请求体」从 **70.3 MiB 降到 ≈ 1.7 MiB�
 插件模板都显式写 `</head>`（`base.html:581`、`profile.html:161`、`deck_result.html:213`，下一行才是 `<body>`），实际走 `</head>` 分支；profile 的 `page_title` 含玩家名（`main.py:2334`），标题里出现 U+0130 一类字符时旧实现会把 `</head>` 切断，新实现取原串下标。
 
 ```text
-$ cd D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon
-$ PYTHONPATH="D:/Users/桌面/astrbot-work/plugins" python -m pytest tests/test_render_fixes.py -q -p no:cacheprovider
+$ cd <plugin>
+$ python -m pytest tests/test_render_fixes.py -q -p no:cacheprovider
 ...                                                                      [100%]
 3 passed in 0.37s
 ```
@@ -492,7 +491,7 @@ $ PYTHONPATH="D:/Users/桌面/astrbot-work/plugins" python -m pytest tests/test_
 同日另跑了受影响的既有文件（覆盖 `RenderService._post` 会话复用与 `_download`）：
 
 ```text
-$ PYTHONPATH="D:/Users/桌面/astrbot-work/plugins" python -m pytest tests/test_http_and_pil_fixes.py -q -p no:cacheprovider
+$ python -m pytest tests/test_http_and_pil_fixes.py -q -p no:cacheprovider
 ...                                                                      [100%]
 3 passed in 0.38s
 ```

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"hotarubot/ournotes-cloud/internal/upstream"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 func TestDisabledClient(t *testing.T) {

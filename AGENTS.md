@@ -1,4 +1,4 @@
-# HotaruBot Cloud — Agent Guidelines
+# HotaruBot-Backend — Agent Guidelines
 
 本文件是本仓库（`ournotes-cloud`）面向 AI 助手（Codex、Claude、Copilot 等）的唯一协作说明。
 根目录的 [`CLAUDE.md`](CLAUDE.md) 只有一行指针，指向这里；要改规则请改本文件，不要复制到别处。
@@ -10,13 +10,13 @@
 
 ## 1. 项目定位与两个仓库的关系
 
-HotaruBot 是《BanG Dream! Our Notes》（邦多利）的“Go 云端 + AstrBot 插件”组合：
+HotaruBot-Backend 是《BanG Dream! Our Notes》（邦多利）的“Go 云端 + AstrBot 插件”组合中的云端：
 
 | 部分 | 位置 | 技术 | 职责 |
 |---|---|---|---|
 | `ournotes-cloud` | **本仓库** | Go 1.27、标准库 `net/http`、`modernc.org/sqlite` | API、缓存、绑定、存档导入、组卡队列；只绑内网 |
 | `haneoka-worker` | 本仓库 `worker/` | Node.js >= 22、`worker_threads`、WASM | 组卡搜索；可选，未配置时组卡返回 `unavailable` |
-| `astrbot_plugin_bdon` | `D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon`（**独立 git 仓库，不在本仓库内**） | Python、AstrBot Star、Jinja2 | 指令解析、MasterData、图片渲染、聊天投递 |
+| `astrbot_plugin_bdon` | 独立 git 仓库（本机 checkout 见 §3.1 的 `$PLUGIN`） | Python、AstrBot Star、Jinja2 | 指令解析、MasterData、图片渲染、聊天投递 |
 | `moenotes-api` | 不在本仓库 | 自建游戏协议网关 | 实时玩家资料、榜线、卡池、公告；单账号约 1 req/s |
 | StarMoe Open Platform | 外部服务（bdon.moe） | HTTP API | 存档下载（`saves:read`）+ 查询兜底 |
 | `astrbot-t2i` / AstrBot `html_render` | 不在本仓库 | 外部渲染服务 | 把插件生成的 HTML 截成图片 |
@@ -26,7 +26,7 @@ HotaruBot 是《BanG Dream! Our Notes》（邦多利）的“Go 云端 + AstrBot
 - **本仓库只对外提供 HTTP 契约**，契约在 [`docs/api.md`](docs/api.md)。插件优先通过
   `cloud_base` + `cloud_api_key` 调用 `/v1/*`；未配置 cloud 时，资料/进度/查卡组可直接走
   Open Platform（`moenotes_client_secret`），但榜线/公告/组卡/导入存档仍需要 cloud。
-- 插件是独立仓库、独立版本（插件仓库 `metadata.yaml` 当前 `v1.10.0`）。**不要在本仓库里改插件代码，也不要把插件复制进来。**
+- 插件是独立仓库、独立版本（插件仓库 `metadata.yaml` 当前 `v1.12.0`）。**不要在本仓库里改插件代码，也不要把插件复制进来。**
 - 云端不产出任何像素：榜线/公告/卡组是原始 JSON，名片图来自上游，组卡结果图由插件渲染。
 - `worker/` 的引擎与数据集不随仓库分发，运行时从 `bdon.moe` / `storage.bdon.moe` 下载并校验。
 
@@ -82,7 +82,7 @@ HotaruBot/
 | `internal/httpapi` | 路由、Bearer/Admin 鉴权、JSON 错误映射、请求日志、panic 恢复 | `httpapi.New`（`internal/httpapi/server.go:16`） |
 | `internal/service` | 参数校验、region 归一化、缓存键、上游调用、存档导入/派生、组卡任务与 worker 池 | `service.New`（`internal/service/service.go:66`） |
 | `internal/store` | SQLite 读写池、四张表、按领域拆分的 CRUD | `store.Open`（`internal/store/store.go:28`） |
-| `internal/cache` | L1 LRU（512 条 / 单条 2 MiB / 总 64 MiB）+ L2 SQLite + 按 key singleflight | `Cache.FetchJSON`（`internal/cache/cache.go:88`） |
+| `internal/cache` | L1 LRU（512 条 / 单条 2 MiB / 总 64 MiB）+ L2 SQLite + 按 key singleflight | `Cache.FetchJSON`（`internal/cache/cache.go:125`） |
 | `internal/ranking` | 榜线历史：独立 SQLite（5 张 P0 表）、gateway 采样器、`events`/`line`/`history`/`health` API | `ranking.Open`、`NewSampler`、`NewServer`（`internal/ranking/store.go`、`sampler.go`、`api.go`） |
 | `internal/rankingclient` | cloud → ranking 的 JSON 客户端：Bearer、超时→504、错误归一、3 次失败/30s 熔断 | `rankingclient.New`、`Client.Get`、`Client.PostAdmin`（`internal/rankingclient/client.go`） |
 | `internal/secret` | AES-256-GCM 加密存档；密钥来自 `SAVE_ENCRYPTION_KEY` 或 `DATA_DIR/save.key` | `secret.New`（`internal/secret/secret.go:22`） |
@@ -112,26 +112,32 @@ HotaruBot/
 ### 3.1 Windows 本机（真实可跑）
 
 本机 Go 在 `.toolchain/go/bin/go.exe`（`go1.27.4 windows/amd64`）。用 `-C` 指定仓库根目录，
-避免依赖当前 shell 的 cwd：
+避免依赖当前 shell 的 cwd。先按自己的 checkout 设置两个变量（下面的命令都沿用它们）：
+
+```bash
+# 本机 checkout 路径；换机器时改成自己的路径。
+REPO="D:/Users/桌面/mzkbot/HotaruBot"
+PLUGIN="D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon"
+```
 
 ```bash
 # 全量测试
-D:/Users/桌面/mzkbot/HotaruBot/.toolchain/go/bin/go.exe -C D:/Users/桌面/mzkbot/HotaruBot test ./...
+$REPO/.toolchain/go/bin/go.exe -C $REPO test ./...
 
 # 静态检查 / 格式化 / 构建
-D:/Users/桌面/mzkbot/HotaruBot/.toolchain/go/bin/go.exe -C D:/Users/桌面/mzkbot/HotaruBot vet ./...
-D:/Users/桌面/mzkbot/HotaruBot/.toolchain/go/bin/go.exe -C D:/Users/桌面/mzkbot/HotaruBot fmt ./...
-D:/Users/桌面/mzkbot/HotaruBot/.toolchain/go/bin/go.exe -C D:/Users/桌面/mzkbot/HotaruBot build ./...
+$REPO/.toolchain/go/bin/go.exe -C $REPO vet ./...
+$REPO/.toolchain/go/bin/go.exe -C $REPO fmt ./...
+$REPO/.toolchain/go/bin/go.exe -C $REPO build ./...
 
 # 本机运行（需要先设置 MOENOTES_API_BASE、MOENOTES_API_KEY 等）
-D:/Users/桌面/mzkbot/HotaruBot/.toolchain/go/bin/go.exe -C D:/Users/桌面/mzkbot/HotaruBot run ./cmd/ournotes-cloud
+$REPO/.toolchain/go/bin/go.exe -C $REPO run ./cmd/ournotes-cloud
 ```
 
 Git Bash 下的一键脚本（内部已 `export GOTOOLCHAIN=local`，并在 `./.toolchain/go/bin/go.exe`
 不存在时回退到 `go`）：
 
 ```bash
-cd D:/Users/桌面/mzkbot/HotaruBot
+cd $REPO
 bash scripts/check.sh     # go fmt + go vet + go test -count=1 + worker node --test
 bash scripts/build.sh     # CGO_ENABLED=0 构建 bin/ournotes-cloud[.exe]
 bash scripts/dev.sh       # go run ./cmd/ournotes-cloud
@@ -148,11 +154,11 @@ bash scripts/dev.sh       # go run ./cmd/ournotes-cloud
 
 ```bash
 # worker（Node >= 22；无 npm 依赖，无需 npm install）
-cd D:/Users/桌面/mzkbot/HotaruBot/worker
+cd $REPO/worker
 node --test "test/*.test.mjs"      # 等价于 npm test
 
 # 插件（在插件仓库里跑，不在本仓库）
-cd D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon
+cd $PLUGIN
 python -m pytest tests -q
 ```
 
@@ -163,7 +169,7 @@ python -m pytest tests -q
 - `go test ./...`：全部包通过（`cmd/`、`internal/bootstrap`、`internal/config`、`internal/model` 无测试文件）。
 - `go vet ./...`、`go fmt ./...`、`go build ./...`：通过，`go fmt` 未改动文件。
 - `bash scripts/check.sh`：输出 `all checks passed`；其中 worker `24` 项通过。
-- 插件 `python -m pytest tests -q`：本次复核时 `144 passed`（测试数随插件工作树变化，以实际输出为准）。
+- 插件 `python -m pytest tests -q`：本次复核时 `432 passed`（测试数随插件工作树变化，以实际输出为准）。
 - `go test -race` 在**本机 Windows** 失败：`-race requires cgo; enable cgo by setting CGO_ENABLED=1`
   （本机没有可用的 C 工具链）。`-race` 只在 Linux CI 上跑，见 §7。
 
@@ -175,20 +181,22 @@ python -m pytest tests -q
 
 ### 4.1 两级缓存与 TTL
 
-- **L1**：进程内 LRU，最多 `512` 条、单条 `2 MiB`、总计 `64 MiB`（`internal/cache/cache.go:15-19`）。
-  超过预算按 LRU 淘汰（`:197-205`）。
+- **L1**：进程内 LRU，最多 `512` 条、单条 `2 MiB`、总计 `64 MiB`（`internal/cache/cache.go:14-21`）。
+  超过预算按 LRU 淘汰（`:423-428`）。
 - **L2**：SQLite `cache` 表（`payload`、`content_type`、`fetched_at`、`expires_at`，
   `internal/store/store.go:114-121`）。`CacheGet` 先判过期，过期即视为未命中
   （`internal/store/cache_store.go:10-27`）。
-- **只缓存成功且非空的结果**：loader 返回错误不写缓存；`ttl <= 0` 或空 payload 不写
-  （`internal/cache/cache.go:128-135`）。
+- **只缓存成功且非空的结果**：loader 返回错误不写 L2/L1；`ttl <= 0` 或空 payload 不写
+  （`internal/cache/cache.go`）。唯一例外是 profile 的确定性 404：`FetchJSONWithNegative`
+  在独立的进程内 map（最多 1024 条、每项 20 秒、惰性过期、不写 L2）里记住 20 秒，命中
+  不计入 `misses`；401/403/429/5xx 与传输错误仍不缓存（`internal/service/query.go`）。
 - **L2 → L1 不延长 TTL**：从 SQLite 读到时按 `expiresAt` 的剩余时间回填，避免热点 key
-  每次读取都把 TTL 重置成完整值（`internal/cache/cache.go:120-125`）。
+  每次读取都把 TTL 重置成完整值（`internal/cache/cache.go:333-335`）。
 - **TTL 默认值**：profile `10m`、event `30s`、gacha `1h`、announcement `10m`、card `24h`
-  （`internal/config/config.go:80-84`）；组卡目录固定 `1h`（`internal/service/deck.go:25`）。
-- **缓存键**：`cache.Key(parts...)` 用 `:` 拼接（`internal/cache/cache.go:82-84`）。
+  （`internal/config/config.go:98-102`）；组卡目录固定 `1h`（`internal/service/deck.go:25`）。
+- **缓存键**：`cache.Key(parts...)` 用 `:` 拼接（`internal/cache/cache.go:119-121`）。
   查询键必须带 region 与规范化后的 ID；批量 `accountIds` 先排序去重再入键，保证
-  `[a,b]` 与 `[b,a]` 共用一个条目（`internal/service/query.go:79-82`）。
+  `[a,b]` 与 `[b,a]` 共用一个条目（`internal/service/query.go:91`）。
   榜线 `ranks` 同样先排序去重（`canonicalRanks`，`internal/service/query.go`），
   保证 `[10,1,100]`、`[1,10,100]`、`[1,1,10,100]` 只打一次上游；排序后的切片同时
   传给上游，所以响应与缓存键一致，且不会改动调用方传入的切片。
@@ -198,7 +206,7 @@ python -m pytest tests -q
 ### 4.2 singleflight
 
 - 同 key 的并发未命中由 `golang.org/x/sync/singleflight` 合并；等待者拿到结果后**先重查 L1**，
-  因为前一个 loader 可能已经填充（`internal/cache/cache.go:106-114`）。
+  因为前一个 loader 可能已经填充（`internal/cache/cache.go:216-233`、`:322-324`）。
 - 存档导入另有 `importGroup`，键为 `import:<bindingId>`，避免同一绑定被并发导入
   （`internal/service/save.go:156-165`）。
 - 不要把“每个用户一份”的数据放进共享缓存键；共享数据（榜线、公告、卡池、组卡目录）
@@ -247,8 +255,7 @@ python -m pytest tests -q
 
 - 独立进程 `cmd/moenotes-ranking`，独立 SQLite `ranking.db`；**不要**把它塞进 cloud 的
   `internal/store`（cloud 的写池只有 1 条连接，见 §4.8）。
-- 采样只走 `upstream.Gateway`，不走 Open Platform；令牌桶默认 `0.25 rps`
-  （`RANKING_MAX_RPS`），与 cloud 共用游戏账号时给用户查询留余量。
+- 采样支持 `RANKING_UPSTREAM_MODE=gateway|openplatform|hybrid`（默认 `gateway`）；`openplatform` 模式下默认采样间隔自动放宽为 `180s`/`90s`/`60s`（上限 `600s`）以保护开放平台日配额；令牌桶默认 `0.25 rps`（`RANKING_MAX_RPS`）。
 - 只写变化 + 每 30 分钟心跳（`RANKING_HEARTBEAT`）；每次 poll 必写 `ranking_poll_log`，
   `history.gaps` 只从 poll log 计算，档位心跳不算断档。
 - `line` 缺失档位返回 `missing:true`，**不拿相邻档位顶替**；样本只存 rank/score，
@@ -377,7 +384,7 @@ python -m pytest tests -q
   （`internal/service/deck.go:247-260`）。批量键要先排序去重。
 - 清理用 `POST /v1/admin/cache/purge` 的 prefix；加新前缀时确认 `PurgePrefix` 能匹配到。
 - 名片图走 `FetchBytes`，单条超过 2 MiB 的 payload 不会进 L1，只会进 L2
-  （`internal/cache/cache.go:162-165`）。
+  （`internal/cache/cache.go:388`）。
 
 ### 5.3 改组卡队列或并发
 
@@ -499,7 +506,7 @@ python -m pytest tests -q
 本机 Go 是 `windows/amd64`，默认 `CGO_ENABLED=0`。执行：
 
 ```bash
-D:/Users/桌面/mzkbot/HotaruBot/.toolchain/go/bin/go.exe -C D:/Users/桌面/mzkbot/HotaruBot test -race ./...
+$REPO/.toolchain/go/bin/go.exe -C $REPO test -race ./...
 ```
 
 会直接失败：
@@ -513,7 +520,7 @@ race，需要先装 MinGW/GCC 并设 `CGO_ENABLED=1`，但项目不要求这样�
 
 ### 7.2 插件是独立仓库
 
-- 插件路径：`D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon`。它有自己的 `.git`、版本号
+- 插件路径：`$PLUGIN`。它有自己的 `.git`、版本号
   （`metadata.yaml`）和 `CHANGELOG.md`。
 - 本仓库的 `git status` 不应出现插件文件；插件改动不应出现在本仓库提交里。
 - 按当前任务约定：插件**只本地修改与测试，不 commit、不部署**。云端改动也不要顺手去改插件
@@ -527,7 +534,7 @@ race，需要先装 MinGW/GCC 并设 `CGO_ENABLED=1`，但项目不要求这样�
 - 模板或 MasterData 出现新字符后，在插件仓库执行：
 
   ```bash
-  cd D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon
+  cd $PLUGIN
   python tests/build_font.py
   ```
 
@@ -566,7 +573,9 @@ race，需要先装 MinGW/GCC 并设 `CGO_ENABLED=1`，但项目不要求这样�
   `:memory:` 与 `mode=memory`；不要另开第二个池去读同一个内存库。
 - **L2 TTL 被延长**：从 SQLite 回填 L1 时必须用剩余时间；用完整 TTL 会让热点 key 永不过期。
 - **空结果不缓存**：loader 返回空 payload 时不会写 L2/L1，这是故意的；不要为了“缓存未找到”
-  改成缓存空值（会把 404 永久化）。
+  改成缓存空值（会把 404 永久化）。唯一的 404 例外是 profile 的 `FetchJSONWithNegative`
+  进程内负缓存：只记确定性 404、最多 1024 条、20 秒过期、不写 L2，`PurgePrefix` 会按前缀
+  一并清理；其他错误与 401/403/429/5xx 不缓存。
 - **`Save` 不走网关**：网关的 `Save` 是 `501 unsupported`；走错会得到 502/501。
 - **队列满不是 500**：它是 429 + `Retry-After`，任务已标记 `failed`；客户端应提示稍后重试。
 - **设计与审计文档**（`docs/comparison-haruki.md`、`docs/ranking-service.md`、
@@ -575,21 +584,22 @@ race，需要先装 MinGW/GCC 并设 `CGO_ENABLED=1`，但项目不要求这样�
 - **榜线服务不要复用 cloud 的 `internal/store`**：它有独立的 `ranking.db` 与迁移
   （`internal/ranking/store.go`）。`history` 的 `1h`/`1d` 当前直接从 `ranking_samples`
   聚合，没有 `ranking_tier_hourly`/`daily` 表；P1 引入汇总表时再切换。
-- **模块路径**是 `hotarubot/ournotes-cloud`；新增包按 `internal/<domain>` 放，不要引入
+- **模块路径**是 `hotarubot-backend/ournotes-cloud`（产品名 HotaruBot-Backend；旧路径
+  `hotarubot/ournotes-cloud` 不再使用）；新增包按 `internal/<domain>` 放，不要引入
   循环依赖（`service` 依赖 `store`/`cache`/`secret`/`upstream`/`model`，反向不依赖）。
 
 ---
 
 ## 8. 提交前验证清单
 
-在仓库根目录执行：
+先按 §3.1 设置 `REPO` / `PLUGIN`，然后在仓库根目录执行：
 
-- [ ] `D:/Users/桌面/mzkbot/HotaruBot/.toolchain/go/bin/go.exe -C D:/Users/桌面/mzkbot/HotaruBot test ./...`
-- [ ] `D:/Users/桌面/mzkbot/HotaruBot/.toolchain/go/bin/go.exe -C D:/Users/桌面/mzkbot/HotaruBot vet ./...`
-- [ ] `D:/Users/桌面/mzkbot/HotaruBot/.toolchain/go/bin/go.exe -C D:/Users/桌面/mzkbot/HotaruBot build ./...`
-- [ ] `D:/Users/桌面/mzkbot/HotaruBot/.toolchain/go/bin/go.exe -C D:/Users/桌面/mzkbot/HotaruBot fmt ./...`
+- [ ] `$REPO/.toolchain/go/bin/go.exe -C $REPO test ./...`
+- [ ] `$REPO/.toolchain/go/bin/go.exe -C $REPO vet ./...`
+- [ ] `$REPO/.toolchain/go/bin/go.exe -C $REPO build ./...`
+- [ ] `$REPO/.toolchain/go/bin/go.exe -C $REPO fmt ./...`
       无输出（有输出说明有文件被格式化，提交格式化结果）；不要在本机用 `gofmt -l .`（见 §7.5）
-- [ ] 改了 `worker/`：`cd D:/Users/桌面/mzkbot/HotaruBot/worker && node --test "test/*.test.mjs"`
+- [ ] 改了 `worker/`：`cd $REPO/worker && node --test "test/*.test.mjs"`
 - [ ] 改了 `internal/ranking` 或 `cmd/moenotes-ranking`：`go test ./internal/ranking` 通过；
       配置/API 变更同步 `deploy/ranking.env.example`、`docs/api.md`、`docs/deployment.md`
 - [ ] 改了 API 契约：插件仓库 `python -m pytest tests -q` 仍通过，且 `docs/api.md` 已更新
@@ -623,5 +633,5 @@ race，需要先装 MinGW/GCC 并设 `CGO_ENABLED=1`，但项目不要求这样�
 | [`LICENSE`](LICENSE) | 本仓库 MIT；Haneoka 引擎另行遵守 AGPL-3.0-only |
 
 插件仓库的协作说明在
-`D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/AGENTS.md`；插件的人类文档在
-`D:/Users/桌面/astrbot-work/plugins/astrbot_plugin_bdon/README.md`。
+`$PLUGIN/AGENTS.md`；插件的人类文档在
+`$PLUGIN/README.md`。

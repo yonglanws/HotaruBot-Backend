@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"sync"
 
-	"hotarubot/ournotes-cloud/internal/config"
-	"hotarubot/ournotes-cloud/internal/service"
+	"hotarubot-backend/ournotes-cloud/internal/config"
+	"hotarubot-backend/ournotes-cloud/internal/service"
 )
 
 type Server struct {
@@ -60,8 +60,11 @@ func (s *Server) routes() {
 
 	s.mux.Handle("POST /v1/bindings", s.bdonScope(s.handleCreateBinding, metadataScope))
 	s.mux.Handle("GET /v1/bindings/{platform}/{userID}", s.bdonScope(s.handleListBindings, metadataScope))
+	s.mux.Handle("PATCH /v1/bindings/{bindingID}/primary", s.bdonScope(s.handleSetPrimaryBinding, metadataScope))
 	s.mux.Handle("DELETE /v1/bindings/{bindingID}", s.bdonScope(s.handleDeleteBinding, metadataScope))
 	s.mux.Handle("GET /v1/bindings/{bindingID}/save-access", s.bdonScope(s.handleSaveAccess, privateScope))
+	s.mux.Handle("GET /v1/preferences/{platform}/{userID}", s.bdonScope(s.handleGetUserPreference, metadataScope))
+	s.mux.Handle("PUT /v1/preferences/{platform}/{userID}", s.bdonScope(s.handleSetUserPreference, metadataScope))
 
 	s.mux.Handle("POST /v1/saves/import", s.bdonScope(s.handleImportSave, privateScope))
 	s.mux.Handle("GET /v1/saves/progression/{bindingID}", s.bdonScope(s.handleSaveProgression, privateScope))

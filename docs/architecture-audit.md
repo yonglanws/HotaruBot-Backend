@@ -1,6 +1,6 @@
 # HotaruBot 架构、绑定与绘图审计（2026-12-09）
 
-> 本文归档「HotaruBot 架构、绑定与绘图对标报告」的调查结论，工作流 ID 为 `dwfrun-29133f65-634d-4d97-a812-2ebeddc13137`。行号均以本次审计的固定提交为准。实施顺序见[后续优化计划](superpowers/plans/2026-12-09-architecture-optimization.md)。
+> 本文是内部审计归档，非架构契约；与代码冲突时以代码为准。行号均以本次审计的固定提交为准。
 
 ## 结论与当前决定
 
@@ -18,7 +18,7 @@
 | LunaBot | [`838aa4421cd947ca28b3126d48d16446f582fb48`](https://github.com/StarMoe-org/lunabot/tree/838aa4421cd947ca28b3126d48d16446f582fb48) |
 | 官方开放平台 | [公开目录](https://passport.bdon.moe/api/open/catalog)、[游戏 OpenAPI](https://passport.bdon.moe/api/open/openapi.json)、[独立存档指南](https://open-platform.bdon.moe/guides/saves.html) |
 
-33 项记录，30 项独立确认，3 项原命题需要收窄。**复现**指合成输入、临时 SQLite、回环 HTTP 或离线浏览器实际观察；**静态**指源码/公开契约独立复核；**收窄**只采纳表中已经成立的部分。表内以 `插件` 标出的路径均相对于独立插件仓库。早期横评保留在[Haruki 对标](comparison-haruki.md)，不得把旧基线的“每次重新走 t2i”套到本次插件版本。
+33 项记录，30 项独立确认，3 项原命题需要收窄。**复现**指合成输入、临时 SQLite、回环 HTTP 或离线浏览器实际观察；**静态**指源码/公开契约独立复核；**收窄**只采纳表中已经成立的部分。表内以 `插件` 标出的路径均相对于独立插件仓库。早期横评保留在内部对标归档，不得把旧基线的“每次重新走 t2i”套到本次插件版本。
 
 ## 保持的架构分工
 
