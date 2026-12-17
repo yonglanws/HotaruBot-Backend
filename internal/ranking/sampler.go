@@ -192,14 +192,14 @@ func (s *Sampler) SampleEvent(ctx context.Context, event Event) error {
 		s.recordFailure(ctx, event, "parse", now)
 		return parseErr
 	}
-	s.recordPollLog(ctx, event, now, elapsed, len(tiers), len(scores), "ok", "")
-
 	changed, writeErr := s.recordSamples(ctx, event, scores, anomalies, now)
 	if writeErr != nil {
+		s.recordPollLog(ctx, event, now, elapsed, len(tiers), len(scores), "error", "write_samples")
 		s.logger.Error("ranking: write samples")
 		s.recordFailure(ctx, event, "write_samples", now)
 		return writeErr
 	}
+	s.recordPollLog(ctx, event, now, elapsed, len(tiers), len(scores), "ok", "")
 	s.recordSuccess(ctx, event, now, changed)
 	return nil
 }
@@ -234,6 +234,13 @@ func (s *Sampler) fetch(ctx context.Context, event Event, tiers []int) (json.Raw
 		}
 		if delay > 30*time.Second {
 			delay = 30 * time.Second
+		}
+		var upstreamErr *upstream.Error
+		if errors.As(err, &upstreamErr) && upstreamErr.RetryAfter > delay {
+			delay = upstreamErr.RetryAfter
+			if delay > 5*time.Minute {
+				delay = 5 * time.Minute
+			}
 		}
 		if !sleepContext(ctx, delay) {
 			return nil, ctx.Err()

@@ -42,7 +42,11 @@ export const config = {
   dataDir: path.resolve(process.env.DATA_DIR || "data"),
   workerToken: process.env.WORKER_TOKEN || "",
   allowUnauthenticated: process.env.ALLOW_UNAUTHENTICATED === "1",
-  runtimeUrl: process.env.HANEOKA_RUNTIME_URL || "https://bdon.moe/haneoka-team-engine/runtime.json",
+  // ournotes-deck runtime descriptor (model/js/wasm with bytes + sha256).
+  // Local builds can use a file:// URL; see scripts/build-ournotes-engine.mjs.
+  runtimeUrl:
+    process.env.OURNOTES_DECK_RUNTIME_URL ||
+    "https://bdon.moe/ournotes-deck-engine/runtime.json",
   musicData: {
     intl: process.env.MUSIC_DATA_INTL || "https://storage.bdon.moe/moenotes/music-data",
     jp: process.env.MUSIC_DATA_JP || "https://storage.bdon.moe/moenotes/jp/music-data",
@@ -50,7 +54,8 @@ export const config = {
   datasets: datasetLines,
   concurrency: Math.max(1, Math.min(8, intEnv("WORKER_CONCURRENCY", 2))),
   maxQueue: Math.max(1, intEnv("WORKER_MAX_QUEUE", 32)),
-  maxBodyBytes: intEnv("WORKER_MAX_BODY_BYTES", 32 << 20),
+  maxQueueBytes: Math.max(1, intEnv("WORKER_MAX_QUEUE_BYTES", 128 << 20)),
+  maxBodyBytes: intEnv("WORKER_MAX_BODY_BYTES", 40 << 20),
   jobGraceMs: intEnv("WORKER_JOB_GRACE_MS", 15_000),
   downloadTimeoutMs: intEnv("WORKER_DOWNLOAD_TIMEOUT_MS", 30_000),
   logLevel: (process.env.LOG_LEVEL || "info").toLowerCase(),

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"hotarubot-backend/ournotes-cloud/internal/service"
@@ -25,6 +26,30 @@ type errorBody struct {
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, service.ErrProofRequired) {
 		writeJSONError(w, http.StatusForbidden, "proof_required", "save owner proof is required")
+		return
+	}
+	if errors.Is(err, service.ErrBindingLinksDisabled) {
+		writeJSONError(w, http.StatusServiceUnavailable, "binding_links_disabled", "MoeNotes binding links are disabled")
+		return
+	}
+	var linkLimit *service.BindingLinkRateLimitError
+	if errors.As(err, &linkLimit) {
+		seconds := int((linkLimit.RetryAfter + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		writeJSONError(w, http.StatusTooManyRequests, "binding_link_rate_limited", "binding link request is too frequent; retry later")
+		return
+	}
+	var verifyLimit *service.OwnerVerifierRateLimitError
+	if errors.As(err, &verifyLimit) {
+		seconds := int((verifyLimit.RetryAfter + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		writeJSONError(w, http.StatusTooManyRequests, "owner_verifier_rate_limited", "save owner verifier is rate limited; retry later")
 		return
 	}
 	if errors.Is(err, service.ErrOwnerVerifierUnavailable) {
@@ -53,32 +78,9 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		writeJSONError(w, http.StatusServiceUnavailable, "ranking_disabled", "ranking history service is not configured")
 		return
 	}
-	var upstreamErr *upstream.Error
-	if errors.As(err, &upstreamErr) {
-		status := http.StatusBadGateway
-		switch upstreamErr.Status {
-		case http.StatusNotFound:
-			status = http.StatusNotFound
-		case http.StatusTooManyRequests:
-			status = http.StatusTooManyRequests
-			if upstreamErr.RetryAfter > 0 {
-				w.Header().Set("Retry-After", strconv.Itoa(int(upstreamErr.RetryAfter.Seconds())))
-			}
-		case http.StatusServiceUnavailable:
-			status = http.StatusServiceUnavailable
-		case http.StatusGatewayTimeout:
-			status = http.StatusGatewayTimeout
-		case 0:
-			status = http.StatusBadGateway
-		}
-		code := upstreamErr.Code
-		if code == "" {
-			code = "upstream"
-		}
-		slog.Warn("upstream failure", "request_id", requestIDFrom(r), "upstream", upstreamErr.Upstream, "status", upstreamErr.Status, "code", code)
-		writeJSONError(w, status, code, upstreamErr.Message)
-		return
-	}
+	// Wrapped local context failures (for example an upstream.Error whose
+	// Unwrap returns context.Canceled/DeadlineExceeded) must keep their
+	// documented 499/504 semantics instead of falling into the 502 branch.
 	if errors.Is(err, context.DeadlineExceeded) {
 		writeJSONError(w, http.StatusGatewayTimeout, "request_timeout", "request deadline exceeded")
 		return
@@ -87,8 +89,93 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		writeJSONError(w, 499, "request_canceled", "request canceled")
 		return
 	}
+	var upstreamErr *upstream.Error
+	if errors.As(err, &upstreamErr) {
+		status := http.StatusBadGateway
+		switch upstreamErr.Status {
+		case http.StatusBadRequest:
+			status = http.StatusBadRequest
+		case http.StatusNotFound:
+			status = http.StatusNotFound
+		case http.StatusTooManyRequests:
+			status = http.StatusTooManyRequests
+			if upstreamErr.RetryAfter > 0 {
+				seconds := int((upstreamErr.RetryAfter + time.Second - 1) / time.Second)
+				if seconds < 1 {
+					seconds = 1
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(seconds))
+			}
+		case http.StatusServiceUnavailable:
+			status = http.StatusServiceUnavailable
+		case http.StatusGatewayTimeout:
+			status = http.StatusGatewayTimeout
+		case 0:
+			if upstreamErr.Code == "timeout" {
+				writeJSONError(w, http.StatusGatewayTimeout, "request_timeout", "request deadline exceeded")
+				return
+			}
+			if upstreamErr.Code == "canceled" {
+				writeJSONError(w, 499, "request_canceled", "request canceled")
+				return
+			}
+			status = http.StatusBadGateway
+		}
+		code := upstreamErr.Code
+		if code == "" {
+			code = "upstream"
+		}
+		slog.Warn("upstream failure", "request_id", requestIDFrom(r), "upstream", upstreamErr.Upstream, "status", upstreamErr.Status, "code", code)
+		message := upstreamErr.Message
+		if privateBindingPath(r.URL.Path) {
+			message = safeUpstreamMessage(status, code)
+		}
+		writeJSONError(w, status, code, message)
+		return
+	}
 	slog.Error("request failed", "request_id", requestIDFrom(r), "error_type", fmt.Sprintf("%T", err))
 	writeJSONError(w, http.StatusInternalServerError, "internal", "internal server error")
+}
+
+// privateBindingPath covers routes whose responses surface upstream or
+// internal dependency failures to chat users. Never forward arbitrary upstream
+// error text on these paths; the machine code is the stable contract.
+func privateBindingPath(path string) bool {
+	return strings.HasPrefix(path, "/v1/binding") ||
+		strings.HasPrefix(path, "/v1/saves") ||
+		strings.HasPrefix(path, "/v1/inventory") ||
+		strings.HasPrefix(path, "/v1/deck")
+}
+
+func safeUpstreamMessage(status int, code string) string {
+	switch code {
+	case "deck_queue_full":
+		return "deck queue is full; try again shortly"
+	case "deck_user_limit":
+		return "too many active deck jobs; try again shortly"
+	case "binding_link_rate_limited", "profile_rate_limited", "save_rate_limited":
+		return "upstream request was rate limited; retry later"
+	case "binding_link_timeout", "save_timeout", "request_timeout":
+		return "upstream request timed out"
+	case "invalid_response":
+		return "upstream returned an invalid response"
+	case "invalid_save":
+		return "save format is invalid"
+	}
+	switch status {
+	case http.StatusNotFound:
+		return "not found"
+	case http.StatusBadRequest:
+		return "invalid request"
+	case http.StatusTooManyRequests:
+		return "upstream request was rate limited; retry later"
+	case http.StatusServiceUnavailable:
+		return "upstream service is unavailable"
+	case http.StatusGatewayTimeout:
+		return "upstream request timed out"
+	default:
+		return "upstream request failed"
+	}
 }
 
 func writeJSONError(w http.ResponseWriter, status int, code, message string) {

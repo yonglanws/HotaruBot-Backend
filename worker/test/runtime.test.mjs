@@ -5,7 +5,8 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { loadDataset, loadRuntime, sha256, RuntimeError } from "../src/runtime.mjs";
+import { pathToFileURL } from "node:url";
+import { loadDataset, loadMusicMeta, loadRuntime, sha256, RuntimeError } from "../src/runtime.mjs";
 
 function hash(bytes) {
   return crypto.createHash("sha256").update(bytes).digest("hex");
@@ -22,8 +23,18 @@ function deckBytes() {
   );
 }
 
-async function fixture(t, { tamperDeck = false } = {}) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "haneoka-runtime-"));
+async function fixture(
+  t,
+  {
+    tamperDeck = false,
+    tamperManifest = false,
+    buildFile = null,
+    deckUrl = "deck-data.json",
+    badDeckRef = false,
+    oversizedDeck = false,
+  } = {}
+) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-deck-runtime-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const deck = deckBytes();
   const manifest = Buffer.from(
@@ -31,19 +42,19 @@ async function fixture(t, { tamperDeck = false } = {}) {
       format: "nnnotes.replay-manifest/1",
       deckData: {
         format: "nnnotes.deck-data/1",
-        url: "deck-data.json",
-        sha256: hash(deck),
-        bytes: deck.length,
+        url: deckUrl,
+        ...(badDeckRef ? {} : { sha256: hash(deck), bytes: deck.length }),
       },
     })
   );
   const build = Buffer.from(
     JSON.stringify({
       format: "moenotes.music-data-build/1",
+      ...(buildFile !== null ? { file: buildFile } : {}),
       replay: {
         format: "nnnotes.replay-manifest/1",
         manifestUrl: "replay/x/manifest.json",
-        sha256: hash(manifest),
+        sha256: tamperManifest ? "0".repeat(64) : hash(manifest),
       },
     })
   );
@@ -53,9 +64,15 @@ async function fixture(t, { tamperDeck = false } = {}) {
   const wasm = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
   const runtime = Buffer.from(
     JSON.stringify({
-      model: { name: "Haneoka", commit: "c0ffee", patchSha256: "patch" },
-      js: { url: "solver.mjs", sha256: hash(solver), bytes: solver.length },
-      wasm: { url: "team-engine.wasm", sha256: hash(wasm), bytes: wasm.length },
+      model: {
+        name: "ournotes-deck",
+        version: "0.0.12",
+        source: "https://github.com/StarMoe-org/ournotes-deck",
+        commit: "c0ffee",
+        wasmBindgen: "0.2.127",
+      },
+      js: { url: "ournotes_recommend_wasm.js", sha256: hash(solver), bytes: solver.length },
+      wasm: { url: "ournotes_recommend_wasm_bg.wasm", sha256: hash(wasm), bytes: wasm.length },
     })
   );
   const requests = [];
@@ -71,12 +88,20 @@ async function fixture(t, { tamperDeck = false } = {}) {
       case "/music-data/replay/x/manifest.json":
         return send(manifest);
       case "/music-data/replay/x/deck-data.json":
+        if (oversizedDeck) {
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "content-length": String(70 << 20),
+          });
+          res.end(deck);
+          return;
+        }
         return send(tamperDeck ? Buffer.concat([deck, Buffer.from(" ")]) : deck);
       case "/runtime.json":
         return send(runtime);
-      case "/solver.mjs":
+      case "/ournotes_recommend_wasm.js":
         return send(solver, "text/javascript");
-      case "/team-engine.wasm":
+      case "/ournotes_recommend_wasm_bg.wasm":
         return send(wasm, "application/wasm");
       default:
         res.writeHead(404);
@@ -84,7 +109,13 @@ async function fixture(t, { tamperDeck = false } = {}) {
     }
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  t.after(
+    () =>
+      new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections?.();
+      })
+  );
   const base = `http://127.0.0.1:${server.address().port}`;
   const config = {
     dataDir: dir,
@@ -128,12 +159,96 @@ test("loadDataset rejects tampered deck data", async (t) => {
   );
 });
 
+test("loadDataset fails closed on a tampered manifest instead of using fallback metadata", async (t) => {
+  const { config } = await fixture(t, { tamperManifest: true });
+  await assert.rejects(
+    () => loadDataset("intl", config),
+    (error) => error instanceof RuntimeError && error.code === "integrity"
+  );
+});
+
+test("loadDataset rejects malformed deck references and escaped paths", async (t) => {
+  const badRef = await fixture(t, { badDeckRef: true });
+  await assert.rejects(
+    () => loadDataset("intl", badRef.config),
+    (error) => error instanceof RuntimeError && error.code === "format"
+  );
+  const escaped = await fixture(t, { deckUrl: "../../../outside.json" });
+  await assert.rejects(
+    () => loadDataset("intl", escaped.config),
+    (error) => error instanceof RuntimeError && error.code === "format"
+  );
+});
+
+test("loadDataset rejects oversized downloads from Content-Length", async (t) => {
+  const { config } = await fixture(t, { oversizedDeck: true });
+  await assert.rejects(
+    () => loadDataset("intl", config),
+    (error) => error instanceof RuntimeError && error.code === "integrity"
+  );
+});
+
+test("loadMusicMeta rejects build.file paths escaping the dataset root", async (t) => {
+  const { config } = await fixture(t, { buildFile: "../../outside.json" });
+  await assert.rejects(
+    () => loadMusicMeta("intl", config),
+    (error) => error instanceof RuntimeError && error.code === "format"
+  );
+});
+
 test("loadRuntime verifies the engine and imports the solver", async (t) => {
   const { config } = await fixture(t);
   const runtime = await loadRuntime(config);
+  assert.equal(runtime.descriptor.model.name, "ournotes-deck");
   assert.equal(runtime.descriptor.model.commit, "c0ffee");
   assert.equal(runtime.wasmSha256, runtime.descriptor.wasm.sha256);
   assert.equal(typeof runtime.module.DeckSolver, "function");
   const solver = new runtime.module.DeckSolver(Buffer.from("{}"), { datasetId: "d" });
   assert.equal(solver.datasetId, "d");
+});
+
+test("loadRuntime supports local file:// bundles and verifies hashes", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-deck-local-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const solver = Buffer.from(
+    "export default async function init() {};\nexport class DeckSolver { constructor(bytes, options) { this.datasetId = options.datasetId; } }\n"
+  );
+  const wasm = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
+  await fs.writeFile(path.join(dir, "ournotes_recommend_wasm.js"), solver);
+  await fs.writeFile(path.join(dir, "ournotes_recommend_wasm_bg.wasm"), wasm);
+  await fs.writeFile(
+    path.join(dir, "runtime.json"),
+    JSON.stringify({
+      model: { name: "ournotes-deck", version: "0.0.12", commit: "c0ffee" },
+      js: { url: "ournotes_recommend_wasm.js", sha256: hash(solver), bytes: solver.length },
+      wasm: { url: "ournotes_recommend_wasm_bg.wasm", sha256: hash(wasm), bytes: wasm.length },
+    })
+  );
+  const runtime = await loadRuntime({
+    dataDir: path.join(dir, "data"),
+    runtimeUrl: pathToFileURL(path.join(dir, "runtime.json")).href,
+    downloadTimeoutMs: 5_000,
+    logLevel: "error",
+  });
+  assert.equal(runtime.descriptor.model.commit, "c0ffee");
+  assert.equal(runtime.wasmBytes.length, wasm.length);
+});
+
+test("loadRuntime rejects descriptors without integrity fields", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-deck-invalid-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.writeFile(
+    path.join(dir, "runtime.json"),
+    JSON.stringify({ model: { commit: "c0ffee" }, js: { url: "a.js" }, wasm: { url: "a.wasm" } })
+  );
+  await assert.rejects(
+    () =>
+      loadRuntime({
+        dataDir: path.join(dir, "data"),
+        runtimeUrl: pathToFileURL(path.join(dir, "runtime.json")).href,
+        downloadTimeoutMs: 5_000,
+        logLevel: "error",
+      }),
+    (error) => error instanceof RuntimeError && error.code === "format"
+  );
 });

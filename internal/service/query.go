@@ -37,7 +37,10 @@ func normalizeProfile(region, profileID string) (string, string, error) {
 	if !ok {
 		return "", "", &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
 	}
-	id := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(profileID), "#"))
+	id := strings.TrimSpace(profileID)
+	if strings.HasPrefix(id, "#") {
+		id = strings.TrimSpace(strings.TrimPrefix(id, "#"))
+	}
 	if !model.ValidateProfileID(r, id) {
 		return "", "", &ValidationError{Field: "profileId", Message: "is not a valid " + r + " profile id"}
 	}
@@ -70,9 +73,15 @@ func (s *Service) Profiles(ctx context.Context, region string, accountIDs []stri
 	cleaned := make([]string, 0, len(accountIDs))
 	seen := make(map[string]struct{}, len(accountIDs))
 	for _, raw := range accountIDs {
-		id := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "#"))
+		id := strings.TrimSpace(raw)
+		if strings.HasPrefix(id, "#") {
+			id = strings.TrimSpace(strings.TrimPrefix(id, "#"))
+		}
 		if id == "" {
 			continue
+		}
+		if !model.ValidateProfileID(r, id) {
+			return nil, &ValidationError{Field: "accountIds", Message: "contains an invalid " + r + " profile id"}
 		}
 		if _, exists := seen[id]; exists {
 			continue
@@ -107,6 +116,9 @@ func (s *Service) Favorites(ctx context.Context, region, playerID string) (json.
 	playerID = strings.TrimSpace(playerID)
 	if playerID == "" {
 		return nil, &ValidationError{Field: "playerId", Message: "is required"}
+	}
+	if !model.ValidPlayerID(playerID) {
+		return nil, &ValidationError{Field: "playerId", Message: "is invalid"}
 	}
 	key := cache.Key("favorites", r, playerID)
 	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLProfile, func(ctx context.Context) ([]byte, error) {
@@ -178,6 +190,9 @@ func (s *Service) EventDeck(ctx context.Context, region string, eventID int64, p
 	playerID = strings.TrimSpace(playerID)
 	if playerID == "" {
 		return nil, &ValidationError{Field: "playerId", Message: "is required"}
+	}
+	if !model.ValidPlayerID(playerID) {
+		return nil, &ValidationError{Field: "playerId", Message: "is invalid"}
 	}
 	key := cache.Key("deck", r, fmt.Sprintf("%d", eventID), playerID)
 	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLProfile, func(ctx context.Context) ([]byte, error) {

@@ -1,9 +1,13 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const MAX_DOWNLOAD = 64 << 20;
+const HEX64 = /^[0-9a-f]{64}$/i;
+const MAX_REDIRECTS = 4;
+const CACHE_KEEP = 3;
+const cacheInFlight = new Map();
 
 export function sha256(bytes) {
   return crypto.createHash("sha256").update(bytes).digest("hex");
@@ -24,37 +28,306 @@ function log(config, level, message, fields = {}) {
   else console.log(line);
 }
 
-async function download(url, config, { expectBytes, expectSha256 } = {}) {
+function verifyBytes(url, bytes, { expectBytes, expectSha256 } = {}) {
+  if (bytes.length > MAX_DOWNLOAD) {
+    throw new RuntimeError("integrity", `${url}: body exceeds 64 MiB`);
+  }
+  if (expectBytes !== undefined && bytes.length !== expectBytes) {
+    throw new RuntimeError("integrity", `${url}: expected ${expectBytes} bytes, got ${bytes.length}`);
+  }
+  if (expectSha256 !== undefined) {
+    const actual = sha256(bytes);
+    if (actual !== expectSha256.toLowerCase()) {
+      throw new RuntimeError("integrity", `${url}: sha256 ${actual} != ${expectSha256}`);
+    }
+  }
+  return bytes;
+}
+
+function isMissingResource(error) {
+  if (!(error instanceof RuntimeError) || error.code !== "network") return false;
+  return /HTTP 404\b/.test(error.message) || /ENOENT/.test(error.message);
+}
+
+function parseUrl(value, label) {
+  try {
+    return new URL(value);
+  } catch {
+    throw new RuntimeError("format", `${label}: invalid URL`);
+  }
+}
+
+function filePathOf(url, label) {
+  try {
+    return fileURLToPath(url);
+  } catch {
+    throw new RuntimeError("format", `${label}: invalid file URL`);
+  }
+}
+
+function resolveAgainst(baseUrl, reference, label) {
+  try {
+    return new URL(reference, baseUrl).href;
+  } catch {
+    throw new RuntimeError("format", `${label}: invalid URL`);
+  }
+}
+
+function decodedPathname(url, label) {
+  try {
+    return decodeURIComponent(url.pathname);
+  } catch {
+    throw new RuntimeError("format", `${label}: invalid percent-encoding in URL path`);
+  }
+}
+
+function assertHttpPathWithin(baseDirUrl, candidate, label) {
+  const basePath = decodedPathname(baseDirUrl, label);
+  const basePrefix = basePath.endsWith("/") ? basePath : `${basePath}/`;
+  const candidatePath = decodedPathname(candidate, label);
+  if (!candidatePath.startsWith(basePrefix)) {
+    throw new RuntimeError("format", `${label}: path escapes the configured root`);
+  }
+  const rest = candidatePath.slice(basePrefix.length);
+  if (rest.split("/").some((segment) => segment === "." || segment === ".." || segment.includes("\\"))) {
+    throw new RuntimeError("format", `${label}: path escapes the configured root`);
+  }
+}
+
+function resolveDatasetUrl(rootUrl, candidateUrl, label) {
+  const base = parseUrl(rootUrl, label);
+  const candidate = parseUrl(candidateUrl, label);
+  if (candidate.username || candidate.password) {
+    throw new RuntimeError("format", `${label}: URL must not contain credentials`);
+  }
+  if (base.protocol === "file:") {
+    if (candidate.protocol !== "file:") {
+      throw new RuntimeError("format", `${label}: must stay on the configured local dataset path`);
+    }
+    const basePath = path.resolve(filePathOf(base, label));
+    const candidatePath = path.resolve(filePathOf(candidate, label));
+    if (!candidatePath.startsWith(basePath + path.sep)) {
+      throw new RuntimeError("format", `${label}: path escapes the configured dataset root`);
+    }
+    return candidate;
+  }
+  if (!["http:", "https:"].includes(base.protocol) || !["http:", "https:"].includes(candidate.protocol)) {
+    throw new RuntimeError("format", `${label}: unsupported URL scheme`);
+  }
+  if (candidate.origin !== base.origin) {
+    throw new RuntimeError("format", `${label}: must stay on the configured origin`);
+  }
+  assertHttpPathWithin(base, candidate, label);
+  return candidate;
+}
+
+function validateRuntimeEntryUrl(descriptorUrl, entryUrl, label) {
+  const base = parseUrl(descriptorUrl, label);
+  const candidate = parseUrl(entryUrl, label);
+  if (candidate.username || candidate.password) {
+    throw new RuntimeError("format", `${label}: URL must not contain credentials`);
+  }
+  if (base.protocol === "file:") {
+    if (candidate.protocol !== "file:") {
+      throw new RuntimeError("format", `${label}: must stay a local file URL`);
+    }
+    const baseDir = path.dirname(path.resolve(filePathOf(base, label)));
+    const candidatePath = path.resolve(filePathOf(candidate, label));
+    if (!candidatePath.startsWith(baseDir + path.sep)) {
+      throw new RuntimeError("format", `${label}: path escapes the runtime descriptor directory`);
+    }
+    return candidate;
+  }
+  if (!["http:", "https:"].includes(base.protocol)) {
+    throw new RuntimeError("format", `${label}: unsupported descriptor URL scheme`);
+  }
+  if (!["http:", "https:"].includes(candidate.protocol)) {
+    throw new RuntimeError("format", `${label}: unsupported URL scheme`);
+  }
+  if (candidate.origin !== base.origin) {
+    throw new RuntimeError("format", `${label}: must stay on the configured origin`);
+  }
+  const baseDir = new URL("./", base);
+  assertHttpPathWithin(baseDir, candidate, label);
+  return candidate;
+}
+
+async function realpathForCheck(filePath) {
+  try {
+    return await fs.realpath(filePath);
+  } catch {
+    const parent = await fs.realpath(path.dirname(filePath)).catch(() => path.resolve(path.dirname(filePath)));
+    return path.join(parent, path.basename(filePath));
+  }
+}
+
+async function assertLocalWithin(baseDir, candidatePath, label) {
+  const baseResolved = path.resolve(await realpathForCheck(baseDir));
+  const candidateResolved = path.resolve(await realpathForCheck(candidatePath));
+  if (!candidateResolved.startsWith(baseResolved + path.sep)) {
+    throw new RuntimeError("format", `${label}: path escapes the configured root`);
+  }
+}
+
+async function assertLocalUrlWithin(rootUrl, candidateUrl, label) {
+  if (!rootUrl.startsWith("file:") && !candidateUrl.startsWith("file:")) return;
+  const basePath = filePathOf(parseUrl(rootUrl, label), label);
+  const candidatePath = filePathOf(parseUrl(candidateUrl, label), label);
+  await assertLocalWithin(basePath, candidatePath, label);
+}
+
+async function discardResponseBody(response) {
+  try {
+    if (response.body?.cancel) await response.body.cancel();
+    else if (typeof response.arrayBuffer === "function") await response.arrayBuffer();
+  } catch {
+    // ignore cancellation/read failures while rejecting a response
+  }
+}
+
+async function readResponseBytes(response, url) {
+  const header = response.headers?.get?.("content-length");
+  if (header) {
+    const declared = Number(header);
+    if (Number.isFinite(declared) && declared > MAX_DOWNLOAD) {
+      await discardResponseBody(response);
+      throw new RuntimeError("integrity", `${url}: body exceeds 64 MiB`);
+    }
+  }
+  if (!response.body) {
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length > MAX_DOWNLOAD) {
+      throw new RuntimeError("integrity", `${url}: body exceeds 64 MiB`);
+    }
+    return bytes;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > MAX_DOWNLOAD) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore cancellation failure while rejecting oversized input
+        }
+        throw new RuntimeError("integrity", `${url}: body exceeds 64 MiB`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+  return Buffer.concat(chunks, total);
+}
+
+function isRedirectStatus(status) {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+async function fetchWithRedirects(url, config, options = {}) {
+  let current = new URL(url);
+  for (let hops = 0; ; hops++) {
+    const response = await fetch(current.href, {
+      signal: AbortSignal.timeout(config.downloadTimeoutMs),
+      headers: { accept: "*/*" },
+      redirect: "manual",
+    });
+    if (isRedirectStatus(response.status)) {
+      const location = response.headers.get("location");
+      await discardResponseBody(response);
+      if (!location) {
+        throw new RuntimeError("network", `${url}: HTTP ${response.status} redirect without Location`);
+      }
+      if (hops >= MAX_REDIRECTS) {
+        throw new RuntimeError("network", `${url}: too many redirects`);
+      }
+      let next;
+      try {
+        next = new URL(location, current);
+      } catch {
+        throw new RuntimeError("format", `${url}: invalid redirect location`);
+      }
+      if (next.username || next.password) {
+        throw new RuntimeError("format", `${url}: redirect URL must not contain credentials`);
+      }
+      if (!["http:", "https:"].includes(next.protocol)) {
+        throw new RuntimeError("format", `${url}: unsupported redirect scheme`);
+      }
+      if (options.validateUrl) {
+        options.validateUrl(next.href);
+      } else if (next.origin !== current.origin) {
+        throw new RuntimeError("format", `${url}: redirect must stay on the configured origin`);
+      }
+      current = next;
+      continue;
+    }
+    if (!response.ok) {
+      await discardResponseBody(response);
+      const retryable = response.status === 429 || response.status >= 500;
+      const error = new RuntimeError("network", `${url}: HTTP ${response.status}`);
+      error.retryable = retryable;
+      throw error;
+    }
+    return await readResponseBytes(response, url);
+  }
+}
+
+async function download(url, config, options = {}) {
+  // Local bundles built by scripts/build-ournotes-engine.mjs use file:// URLs.
+  // They still pass through the same size/SHA-256 verification as downloads.
+  if (url.startsWith("file:")) {
+    const parsed = parseUrl(url, url);
+    if (parsed.protocol !== "file:") {
+      throw new RuntimeError("format", `${url}: invalid file URL`);
+    }
+    const filePath = filePathOf(parsed, url);
+    if (options.validateLocalPath) await options.validateLocalPath(filePath);
+    let stat;
+    try {
+      stat = await fs.stat(filePath);
+    } catch (error) {
+      throw new RuntimeError("network", `${url}: ${error?.message || "cannot read file"}`);
+    }
+    if (!stat.isFile()) {
+      throw new RuntimeError("network", `${url}: not a regular file`);
+    }
+    if (stat.size > MAX_DOWNLOAD) {
+      throw new RuntimeError("integrity", `${url}: body exceeds 64 MiB`);
+    }
+    if (options.expectBytes !== undefined && stat.size !== options.expectBytes) {
+      throw new RuntimeError("integrity", `${url}: expected ${options.expectBytes} bytes, got ${stat.size}`);
+    }
+    let bytes;
+    try {
+      bytes = await fs.readFile(filePath);
+    } catch (error) {
+      throw new RuntimeError("network", `${url}: ${error?.message || "cannot read file"}`);
+    }
+    return verifyBytes(url, bytes, options);
+  }
   let lastError;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const response = await fetch(url, {
-        signal: AbortSignal.timeout(config.downloadTimeoutMs),
-        headers: { accept: "*/*" },
-      });
-      if (response.status === 429 || response.status >= 500) {
-        throw new RuntimeError("network", `${url}: HTTP ${response.status}`);
-      }
-      if (!response.ok) {
-        throw new RuntimeError("network", `${url}: HTTP ${response.status}`);
-      }
-      const bytes = Buffer.from(await response.arrayBuffer());
-      if (bytes.length > MAX_DOWNLOAD) {
-        throw new RuntimeError("integrity", `${url}: body exceeds 64 MiB`);
-      }
-      if (expectBytes !== undefined && bytes.length !== expectBytes) {
-        throw new RuntimeError("integrity", `${url}: expected ${expectBytes} bytes, got ${bytes.length}`);
-      }
-      if (expectSha256 !== undefined) {
-        const actual = sha256(bytes);
-        if (actual !== expectSha256.toLowerCase()) {
-          throw new RuntimeError("integrity", `${url}: sha256 ${actual} != ${expectSha256}`);
-        }
-      }
-      return bytes;
+      const bytes = await fetchWithRedirects(url, config, options);
+      return verifyBytes(url, bytes, options);
     } catch (error) {
       lastError = error;
-      if (error instanceof RuntimeError && error.code === "integrity") throw error;
+      if (
+        error instanceof RuntimeError &&
+        (error.code === "integrity" || error.code === "format" || error.retryable === false)
+      ) {
+        throw error;
+      }
       if (attempt < 3) {
         await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
       }
@@ -65,7 +338,7 @@ async function download(url, config, { expectBytes, expectSha256 } = {}) {
     : new RuntimeError("network", `${url}: ${lastError?.message || "download failed"}`);
 }
 
-async function readJson(url, config, options) {
+async function readJson(url, config, options = {}) {
   const bytes = await download(url, config, options);
   try {
     return JSON.parse(bytes.toString("utf8"));
@@ -74,49 +347,169 @@ async function readJson(url, config, options) {
   }
 }
 
-async function cachedFile(file, config, url, { bytes, sha256: hash }) {
+async function pruneOldCache(file) {
+  const dir = path.dirname(file);
+  const base = path.basename(file);
+  const match = /^(.+)-[0-9a-f]{64}(\.[^.]+)$/i.exec(base);
+  if (!match) return;
+  const prefix = `${match[1]}-`;
+  const ext = match[2];
+  let names;
   try {
-    const existing = await fs.readFile(file);
-    if (existing.length === bytes && sha256(existing) === hash.toLowerCase()) {
-      log(config, "debug", "runtime cache hit", { file });
-      return existing;
-    }
+    names = await fs.readdir(dir);
   } catch {
-    // missing or unreadable: download below
+    return;
   }
-  const downloaded = await download(url, config, { expectBytes: bytes, expectSha256: hash });
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  const temp = `${file}.tmp-${crypto.randomBytes(6).toString("hex")}`;
-  await fs.writeFile(temp, downloaded);
-  await fs.rename(temp, file);
-  log(config, "info", "runtime cached", { file, bytes: downloaded.length });
-  return downloaded;
+  const entries = [];
+  for (const name of names) {
+    if (name === base || !name.startsWith(prefix) || !name.endsWith(ext)) continue;
+    const middle = name.slice(prefix.length, name.length - ext.length);
+    if (!HEX64.test(middle)) continue;
+    const full = path.join(dir, name);
+    const stat = await fs.stat(full).catch(() => null);
+    if (stat?.isFile()) entries.push({ full, mtimeMs: stat.mtimeMs });
+  }
+  entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const entry of entries.slice(CACHE_KEEP - 1)) {
+    await fs.rm(entry.full, { force: true }).catch(() => {});
+  }
+}
+
+async function cachedFile(file, config, url, { bytes, sha256: hash, ...options }) {
+  const pending = cacheInFlight.get(file);
+  if (pending) return pending;
+  const task = (async () => {
+    try {
+      const stat = await fs.stat(file);
+      if (stat.size <= MAX_DOWNLOAD && stat.size === bytes && HEX64.test(String(hash))) {
+        const existing = await fs.readFile(file);
+        if (existing.length === bytes && sha256(existing) === hash.toLowerCase()) {
+          log(config, "debug", "runtime cache hit", { file });
+          return existing;
+        }
+      }
+    } catch {
+      // missing or unreadable: download below
+    }
+    const downloaded = await download(url, config, {
+      ...options,
+      expectBytes: bytes,
+      expectSha256: hash,
+    });
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    const temp = `${file}.tmp-${process.pid}-${crypto.randomBytes(8).toString("hex")}`;
+    try {
+      await fs.writeFile(temp, downloaded);
+      try {
+        await fs.rename(temp, file);
+      } catch (error) {
+        // Multiple worker threads can cache the same content concurrently.
+        // On platforms where rename cannot replace an existing file, accept
+        // the winner only when it has identical verified content.
+        let winner = null;
+        try {
+          winner = await fs.readFile(file);
+        } catch {
+          winner = null;
+        }
+        if (!winner || winner.length !== bytes || sha256(winner) !== hash.toLowerCase()) {
+          throw error;
+        }
+      }
+    } catch (error) {
+      throw error instanceof RuntimeError
+        ? error
+        : new RuntimeError("network", `${url}: cannot cache file: ${error?.message || "write failed"}`);
+    } finally {
+      await fs.rm(temp, { force: true }).catch(() => {});
+    }
+    await pruneOldCache(file).catch(() => {});
+    log(config, "info", "runtime cached", { file, bytes: downloaded.length });
+    return downloaded;
+  })();
+  cacheInFlight.set(file, task);
+  try {
+    return await task;
+  } finally {
+    if (cacheInFlight.get(file) === task) cacheInFlight.delete(file);
+  }
+}
+
+function validateRuntimeDescriptor(url, descriptor) {
+  if (!descriptor || typeof descriptor !== "object" || Array.isArray(descriptor)) {
+    throw new RuntimeError("format", `${url}: runtime descriptor must be an object`);
+  }
+  for (const key of ["js", "wasm"]) {
+    const entry = descriptor[key];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.url !== "string" || !entry.url) {
+      throw new RuntimeError("format", `${url}: missing ${key}.url entry`);
+    }
+    if (!Number.isSafeInteger(entry.bytes) || entry.bytes < 1) {
+      throw new RuntimeError("format", `${url}: ${key}.bytes must be a positive integer`);
+    }
+    if (typeof entry.sha256 !== "string" || !HEX64.test(entry.sha256)) {
+      throw new RuntimeError("format", `${url}: ${key}.sha256 must be a 64-character hex digest`);
+    }
+  }
 }
 
 export async function loadRuntime(config) {
   const descriptorUrl = config.runtimeUrl;
-  const descriptor = await readJson(descriptorUrl, config);
-  if (!descriptor?.js?.url || !descriptor?.wasm?.url) {
-    throw new RuntimeError("format", `${descriptorUrl}: missing js/wasm entries`);
+  try {
+    const parsed = parseUrl(descriptorUrl, "runtime descriptor");
+    if (parsed.username || parsed.password || !["http:", "https:", "file:"].includes(parsed.protocol)) {
+      throw new Error("unsupported descriptor URL");
+    }
+  } catch {
+    throw new RuntimeError("format", "runtime descriptor URL is invalid");
   }
-  const resolve = (entry) => new URL(entry.url, descriptorUrl).href;
-  const jsUrl = resolve(descriptor.js);
-  const wasmUrl = resolve(descriptor.wasm);
+  const descriptor = await readJson(descriptorUrl, config);
+  validateRuntimeDescriptor(descriptorUrl, descriptor);
+  const resolve = (entry, label) => {
+    const absolute = resolveAgainst(descriptorUrl, entry.url, label);
+    return validateRuntimeEntryUrl(descriptorUrl, absolute, label);
+  };
+  const jsUrl = resolve(descriptor.js, "js").href;
+  const wasmUrl = resolve(descriptor.wasm, "wasm").href;
+  const descriptorParsed = parseUrl(descriptorUrl, "runtime descriptor");
+  const localBaseDir =
+    descriptorParsed.protocol === "file:"
+      ? path.dirname(path.resolve(filePathOf(descriptorParsed, "runtime descriptor")))
+      : null;
+  const validateLocalPath = localBaseDir
+    ? async (filePath) => assertLocalWithin(localBaseDir, filePath, "runtime entry")
+    : undefined;
   const runtimeDir = path.join(config.dataDir, "runtime");
   const jsFile = path.join(runtimeDir, `solver-${descriptor.js.sha256}.mjs`);
-  const wasmFile = path.join(runtimeDir, `team-engine-${descriptor.wasm.sha256}.wasm`);
+  const wasmFile = path.join(runtimeDir, `ournotes-deck-${descriptor.wasm.sha256}.wasm`);
+  const entryOptions = (label) => ({
+    validateUrl: (href) => validateRuntimeEntryUrl(descriptorUrl, href, label).href,
+    validateLocalPath,
+  });
 
   const [solverBytes, wasmBytes] = await Promise.all([
-    cachedFile(jsFile, config, jsUrl, descriptor.js),
-    cachedFile(wasmFile, config, wasmUrl, descriptor.wasm),
+    cachedFile(jsFile, config, jsUrl, {
+      bytes: descriptor.js.bytes,
+      sha256: descriptor.js.sha256,
+      ...entryOptions("js"),
+    }),
+    cachedFile(wasmFile, config, wasmUrl, {
+      bytes: descriptor.wasm.bytes,
+      sha256: descriptor.wasm.sha256,
+      ...entryOptions("wasm"),
+    }),
   ]);
 
   const module = await import(`${pathToFileURL(jsFile).href}?v=${descriptor.js.sha256}`);
   await module.default({ module_or_path: wasmBytes });
 
-  log(config, "info", "Haneoka engine loaded", {
-    commit: descriptor.model?.commit,
-    patch: descriptor.model?.patchSha256,
+  const model = descriptor.model ?? {};
+  log(config, "info", "ournotes-deck engine loaded", {
+    name: model.name ?? "ournotes-deck",
+    version: model.version ?? null,
+    source: model.source ?? null,
+    commit: model.commit ?? null,
+    wasmBindgen: model.wasmBindgen ?? null,
     wasm: descriptor.wasm.sha256,
   });
   return {
@@ -128,39 +521,113 @@ export async function loadRuntime(config) {
   };
 }
 
-async function resolveReplay(entry, baseUrl, config) {
-  const manifestUrl = new URL(entry.manifestUrl, baseUrl).href;
+function datasetOptions(rootUrl, label) {
+  const options = {
+    validateUrl: (href) => resolveDatasetUrl(rootUrl, href, label).href,
+  };
+  if (rootUrl.startsWith("file:")) {
+    const rootPath = filePathOf(parseUrl(rootUrl, label), label);
+    options.validateLocalPath = async (filePath) => assertLocalWithin(rootPath, filePath, label);
+  }
+  return options;
+}
+
+async function resolveReplay(entry, baseUrl, config, rootUrl) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    throw new RuntimeError("format", `${baseUrl}: replay reference must be an object`);
+  }
+  if (typeof entry.manifestUrl !== "string" || !entry.manifestUrl) {
+    throw new RuntimeError("format", `${baseUrl}: replay.manifestUrl is required`);
+  }
+  if (typeof entry.sha256 !== "string" || !HEX64.test(entry.sha256)) {
+    throw new RuntimeError("format", `${baseUrl}: replay.sha256 must be a 64-character hex digest`);
+  }
+  const manifestLabel = `${baseUrl}: replay.manifestUrl`;
+  const manifestUrl = resolveDatasetUrl(
+    rootUrl,
+    resolveAgainst(baseUrl, entry.manifestUrl, manifestLabel),
+    manifestLabel
+  ).href;
+  await assertLocalUrlWithin(rootUrl, manifestUrl, manifestLabel);
   const manifest = await readJson(manifestUrl, config, {
     expectSha256: entry.sha256,
+    ...datasetOptions(rootUrl, `${manifestUrl}: replay manifest`),
   });
   if (manifest.format !== "nnnotes.replay-manifest/1") {
     throw new RuntimeError("format", `${manifestUrl}: unexpected format ${manifest.format}`);
   }
-  if (!manifest.deckData?.url) {
+  const deckData = manifest.deckData;
+  if (
+    !deckData ||
+    typeof deckData !== "object" ||
+    Array.isArray(deckData) ||
+    typeof deckData.url !== "string" ||
+    !deckData.url
+  ) {
     throw new RuntimeError("format", `${manifestUrl}: no deckData entry`);
   }
-  const deckUrl = new URL(manifest.deckData.url, manifestUrl).href;
-  return { manifestUrl, deckUrl, deckData: manifest.deckData };
+  if (!Number.isSafeInteger(deckData.bytes) || deckData.bytes < 1) {
+    throw new RuntimeError("format", `${manifestUrl}: deckData.bytes must be a positive integer`);
+  }
+  if (typeof deckData.sha256 !== "string" || !HEX64.test(deckData.sha256)) {
+    throw new RuntimeError("format", `${manifestUrl}: deckData.sha256 must be a 64-character hex digest`);
+  }
+  const deckLabel = `${manifestUrl}: deckData.url`;
+  const deckUrl = resolveDatasetUrl(
+    rootUrl,
+    resolveAgainst(manifestUrl, deckData.url, deckLabel),
+    deckLabel
+  ).href;
+  await assertLocalUrlWithin(rootUrl, deckUrl, deckLabel);
+  return { manifestUrl, deckUrl, deckData };
 }
 
 export async function loadMusicMeta(line, config) {
   const base = config.musicData[line];
   if (!base) throw new RuntimeError("format", `unknown dataset line ${line}`);
-  const root = base.replace(/\/$/, "");
+  const rootUrl = base.endsWith("/") ? base : `${base}/`;
+  const buildUrl = resolveAgainst(rootUrl, "build.json", `${line}: build.json`);
+  const options = datasetOptions(rootUrl, `${line}: metadata`);
   let build = null;
   try {
-    build = await readJson(`${root}/build.json`, config);
-  } catch {
-    // build.json is optional for metadata; fall back to the plain file name
+    build = await readJson(buildUrl, config, options);
+  } catch (error) {
+    // build.json is optional for metadata; only a missing manifest falls back.
+    if (!isMissingResource(error)) throw error;
   }
-  const file = build?.file || "music-data.json";
-  const url = `${root}/${file}`;
+  let file = "music-data.json";
+  if (build !== null) {
+    if (typeof build !== "object" || Array.isArray(build)) {
+      throw new RuntimeError("format", `${buildUrl}: build manifest must be an object`);
+    }
+    if (build.file !== undefined) {
+      if (typeof build.file !== "string" || !build.file.trim()) {
+        throw new RuntimeError("format", `${buildUrl}: file must be a non-empty string`);
+      }
+      file = build.file;
+    }
+    if (build.sha256 !== undefined && (typeof build.sha256 !== "string" || !HEX64.test(build.sha256))) {
+      throw new RuntimeError("format", `${buildUrl}: sha256 must be a 64-character hex digest`);
+    }
+    if (build.bytes !== undefined && (!Number.isSafeInteger(build.bytes) || build.bytes < 1)) {
+      throw new RuntimeError("format", `${buildUrl}: bytes must be a positive integer`);
+    }
+    if (build.sha256 !== undefined && build.bytes === undefined) {
+      throw new RuntimeError("format", `${buildUrl}: bytes is required with sha256`);
+    }
+  }
+  const url = resolveDatasetUrl(
+    rootUrl,
+    resolveAgainst(rootUrl, file, `${buildUrl}: file`),
+    `${buildUrl}: file`
+  ).href;
+  await assertLocalUrlWithin(rootUrl, url, `${buildUrl}: file`);
   const metaFile = build?.sha256
     ? path.join(config.dataDir, "meta", `${line}-${build.sha256}.json`)
     : null;
   const bytes = metaFile
-    ? await cachedFile(metaFile, config, url, { bytes: build.bytes, sha256: build.sha256 })
-    : await download(url, config);
+    ? await cachedFile(metaFile, config, url, { bytes: build.bytes, sha256: build.sha256, ...options })
+    : await download(url, config, options);
   let data;
   try {
     data = JSON.parse(bytes.toString("utf8"));
@@ -202,24 +669,33 @@ export async function loadMusicMeta(line, config) {
 export async function loadDataset(line, config) {
   const base = config.musicData[line];
   if (!base) throw new RuntimeError("format", `unknown dataset line ${line}`);
-  const buildUrl = `${base.replace(/\/$/, "")}/build.json`;
-  let source;
-  let build;
+  const rootUrl = base.endsWith("/") ? base : `${base}/`;
+  const buildUrl = resolveAgainst(rootUrl, "build.json", `${line}: build.json`);
+  const options = datasetOptions(rootUrl, `${line}: dataset`);
+  let build = null;
   try {
-    build = await readJson(buildUrl, config);
-    source = build.replay ? resolveReplay(build.replay, buildUrl, config) : null;
+    build = await readJson(buildUrl, config, options);
   } catch (error) {
+    if (!isMissingResource(error)) throw error;
     log(config, "warn", "build.json unavailable, falling back to music-data.json", {
       line,
       error: error.message,
     });
-    source = null;
+  }
+  let source = null;
+  if (build !== null) {
+    if (typeof build !== "object" || Array.isArray(build)) {
+      throw new RuntimeError("format", `${buildUrl}: build manifest must be an object`);
+    }
+    if (build.replay !== undefined) {
+      source = await resolveReplay(build.replay, buildUrl, config, rootUrl);
+    }
   }
   if (!source) {
-    const musicUrl = `${base.replace(/\/$/, "")}/music-data.json`;
-    const music = await readJson(musicUrl, config);
+    const musicUrl = resolveAgainst(rootUrl, "music-data.json", `${line}: music-data.json`);
+    const music = await readJson(musicUrl, config, options);
     if (!music.replay) throw new RuntimeError("format", `${musicUrl}: no replay manifest`);
-    source = await resolveReplay(music.replay, musicUrl, config);
+    source = await resolveReplay(music.replay, musicUrl, config, rootUrl);
   }
   const resolved = await source;
   const deckFile = path.join(
@@ -230,6 +706,7 @@ export async function loadDataset(line, config) {
   const bytes = await cachedFile(deckFile, config, resolved.deckUrl, {
     bytes: resolved.deckData.bytes,
     sha256: resolved.deckData.sha256,
+    ...options,
   });
   const datasetId = sha256(bytes);
   if (datasetId !== resolved.deckData.sha256.toLowerCase()) {

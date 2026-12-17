@@ -1,13 +1,13 @@
 # HotaruBot-Backend
 
-《BanG Dream! Our Notes》机器人后端服务群，配合前端 AstrBot 插件 HotaruBot-Frontend（`astrbot_plugin_bdon`，独立仓库）提供玩家资料、榜线与历史曲线、公告、卡组查询、存档管理与 Haneoka 智能组卡能力。
+《BanG Dream! Our Notes》机器人后端服务群，配合前端 AstrBot 插件 HotaruBot-Frontend（`astrbot_plugin_bdon`，独立仓库）提供玩家资料、榜线与历史曲线、公告、卡组查询、存档管理与 ournotes-deck 智能组卡能力。
 
 ## 整体架构与前后端协作
 
 前后端严格分离，通过内网 HTTP + JSON 契约通信：
 
 - **前端（`astrbot_plugin_bdon`）**：负责聊天平台接入（QQ / OneBot）、指令解析、本地 MasterData 同步与检索、HTML/图片渲染（依赖 AstrBot `html_render` / `t2i`）。
-- **后端（本仓库）**：负责上游网关保护（两级缓存 + `singleflight` + 熔断限流）、公开绑定与加密存档管理、榜线历史采样与 Haneoka 组卡计算。**后端不产出页面像素，除透传玩家名片 PNG 外只输出 JSON。**
+- **后端（本仓库）**：负责上游网关保护（两级缓存 + `singleflight` + 熔断限流）、公开绑定与加密存档管理、榜线历史采样与 ournotes-deck 组卡计算。**后端不产出页面像素，除透传玩家名片 PNG 外只输出 JSON。**
 
 ```text
 QQ / OneBot 用户
@@ -19,7 +19,7 @@ AstrBot + HotaruBot-Frontend（astrbot_plugin_bdon，独立仓库）
 ournotes-cloud（Go 主服务 :8081）
   ├─ L1 内存 LRU + L2 SQLite（缓存 / 绑定 / 加密存档 / 组卡任务）
   ├─ /v1/ranking/* ──▶ moenotes-ranking（Go 榜线历史服务 :8083 + ranking.db）
-  ├─ /v1/deck/*    ──▶ haneoka-worker（Node.js + WASM 组卡引擎 :8082）
+  ├─ /v1/deck/*    ──▶ ournotes-deck-worker（Node.js + WASM 组卡引擎 :8082，Compose 服务名沿用 haneoka-worker）
   └─ 上游 Router（gateway / openplatform / hybrid + 熔断）
        ├─ moenotes-api（自建游戏协议网关 :8080）
        └─ StarMoe Open Platform（bdon.moe，存档下载 + 查询兜底）
@@ -31,7 +31,7 @@ ournotes-cloud（Go 主服务 :8081）
 |---|---|---|
 | `ournotes-cloud` | `cmd/ournotes-cloud`（Go） | 统一对外 HTTP API、两级缓存、绑定/存档加密、有界组卡队列、上游路由 |
 | `moenotes-ranking` | `cmd/moenotes-ranking`（Go，可选） | 独立榜线采样器与历史曲线只读 API（`events` / `line` / `history`） |
-| `haneoka-worker` | `worker/`（Node.js >= 22，可选） | 加载 Haneoka WASM 引擎与数据集，执行组卡搜索 |
+| `ournotes-deck-worker` | `worker/`（Node.js >= 22，可选） | 加载 ournotes-deck WASM 引擎与数据集，执行组卡搜索（Compose 服务名与 `HANEOKA_WORKER_*` 变量为兼容既有部署而保留） |
 | `moenotes-api` | `deploy/moenotes-api/`（外部镜像） | 自建游戏协议网关；单游戏账号约 1 req/s |
 
 ## 仓库目录
@@ -52,7 +52,7 @@ HotaruBot-Backend/
 │   ├── upstream/            # moenotes-api / Open Platform 客户端、限速、熔断与路由
 │   ├── ranking/             # 榜线采样器、SQLite 存储与 HTTP API
 │   └── rankingclient/       # cloud → ranking 代理客户端与轻量熔断
-├── worker/                  # Haneoka 组卡执行器（无第三方 npm 依赖）
+├── worker/                  # ournotes-deck 组卡执行器（无第三方 npm 依赖）
 ├── deploy/                  # Docker Compose、环境变量示例、moenotes-api 与 Prometheus 配置
 ├── scripts/                 # check.sh / build.sh / dev.sh / loadtest.sh / check-plugin-contract.sh
 └── docs/                    # 架构、API 契约、部署与专题参考文档
@@ -72,7 +72,10 @@ cd deploy
 cp .env.example .env
 # 编辑 .env，填写 CLOUD_API_KEY、CLOUD_ADMIN_KEY、MOENOTES_API_KEY、
 # OPEN_PLATFORM_APP_KEY、OPEN_PLATFORM_CLIENT_ID、HANEOKA_WORKER_TOKEN 等
-# 建议设置 OPEN_PLATFORM_INVITE=https://bdon.moe/account
+# 组卡引擎默认使用 https://bdon.moe/ournotes-deck-engine/runtime.json，可用
+# OURNOTES_DECK_RUNTIME_URL 覆盖；本地可用 worker/scripts/build-ournotes-engine.mjs 构建
+# 设置 OPEN_PLATFORM_INVITE=https://bdon.moe/account（旧模板的控制台地址会归一化）
+# 私聊配对与存档属主核验：模板已设 OWNER_VERIFIER_MODE=starmoe（需 OPEN_PLATFORM_CLIENT_ID 与 OPEN_PLATFORM_APP_KEY）
 
 docker compose up -d --build
 curl -s http://127.0.0.1:8081/healthz
@@ -93,9 +96,9 @@ curl -s http://127.0.0.1:8081/readyz
 
 - **保护上游配额**：`moenotes-api` 单游戏账号仅支持约 `1 req/s`。共享数据（榜线、卡池、公告、组卡目录）全部经由 L1/L2 缓存与 `singleflight` 合并回源，可按需开启 `UPSTREAM_RPS` / `GATEWAY_RPS` 限流。
 - **敏感存档保护**：原始 `_player` 仅在内存中解析与校验，以 AES-256-GCM 密文落入 SQLite，绝不落盘明文或打入日志。请务必同时备份 `ournotes.db` 与 `save.key`。
-- **属主核验分离**：聊天公开绑定（`bindings`）与开放平台授权（`saves:read`）均不直接证明聊天发送者拥有该游戏存档。私有接口（存档导入、库存、进度、组卡）要求独立服务端核验器 `SaveOwnerVerifier`；当前生产未接入独立核验源时，私有接口默认返回 `403 proof_required`，仅开放公开查询功能。
-- **Haneoka 许可与署名**：`worker/` 封装代码使用 MIT 许可；运行时下载校验的 WASM 引擎采用 **AGPL-3.0-only + 第 7(b) 条署名条款**，任何展示组卡结果的界面必须保留：
-  `Team-building algorithm from Haneoka — https://haneoka.org`
+- **属主核验分离**：聊天公开绑定（`bindings`）与开放平台授权（`saves:read`）均不直接证明聊天发送者拥有该游戏存档。私有接口要求 `SaveOwnerVerifier`：`OWNER_VERIFIER_MODE=starmoe` 时，私聊发起一次性配对链接，用户在 MoeNotes 账号页选择自己的存档并输入确认码，云端按聊天身份伪名向 StarMoe 核验归属后自动绑定并导入；默认 `disabled` 或未配置凭据时，私有接口返回 `503 owner_verifier_unavailable` / `403 proof_required`，只开放公开查询。
+- **组卡引擎许可与署名**：`worker/` 封装代码使用 MIT 许可；运行时使用的 [StarMoe-org/ournotes-deck](https://github.com/StarMoe-org/ournotes-deck) 引擎采用 **MIT OR Apache-2.0** 双许可（许可证文本见 `worker/LICENSE-MIT`、`worker/LICENSE-APACHE`），组卡结果固定附带来源署名：
+  `Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck`
 
 ## 开发与校验
 
@@ -114,7 +117,8 @@ BDON_CONTRACT_PLUGIN_DIR=/path/to/astrbot_plugin_bdon bash scripts/check-plugin-
 | [docs/architecture.md](docs/architecture.md) | 系统组件、前后端分工、缓存/熔断/队列机制与安全模型 |
 | [docs/api.md](docs/api.md) | `/v1/*` 完整 HTTP 契约、作用域请求头、错误码与指标说明 |
 | [docs/deployment.md](docs/deployment.md) | 生产部署、环境变量、榜线服务接入、备份升级、监控与排障 |
-| [worker/README.md](worker/README.md) | Haneoka 组卡 worker 接口、环境变量与本地调试 |
+| [worker/README.md](worker/README.md) | ournotes-deck 组卡 worker 接口、环境变量与本地调试 |
+| [docs/worker-benchmark.md](docs/worker-benchmark.md) | ournotes-deck 组卡性能测试、与旧 Haneoka 引擎的对比口径及替换标注 |
 | [deploy/moenotes-api/README.md](deploy/moenotes-api/README.md) | 自建 `moenotes-api` 游戏协议网关配置指南 |
 
 <details>

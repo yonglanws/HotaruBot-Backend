@@ -6,6 +6,9 @@
 .ruff_cache
 __pycache__
 data
+worker/engine
+worker/.engine-src
+worker/.engine-target
 _refs
 node_modules
 *.zip

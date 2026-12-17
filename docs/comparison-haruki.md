@@ -19,9 +19,9 @@
 
 HotaruBot 是《BanG Dream! Our Notes》（下称邦多利）的“Go 云端 + AstrBot 插件”组合：
 
-- **`ournotes-cloud`**：Go 1.27 内网后端，面向上层插件提供查档/查榜/卡池/公告/绑定/存档/组卡的 HTTP 契约；用 L1 内存 LRU + L2 SQLite TTL + singleflight 扛上游约 1 req/s 的网关；把组卡请求经有界队列转给 Node 22 + WASM 的 Haneoka worker（`README.md:3-9`、`docs/architecture.md:13-21`、`internal/cache/cache.go:98-143`、`internal/service/deck.go:88-102`）。
+- **`ournotes-cloud`**：Go 1.27 内网后端，面向上层插件提供查档/查榜/卡池/公告/绑定/存档/组卡的 HTTP 契约；用 L1 内存 LRU + L2 SQLite TTL + singleflight 扛上游约 1 req/s 的网关；把组卡请求经有界队列转给 Node 22 + WASM 的 ournotes-deck worker（`README.md:3-9`、`docs/architecture.md:13-21`、`internal/cache/cache.go:98-143`、`internal/service/deck.go:88-102`）。
 - **`astrbot_plugin_bdon`**：AstrBot Star 插件，把 75 张 MasterData（4 区服；`tw` 提供简/繁两套展示脚本，`jp/kr/en` 各一种语言）与云端数据用 Jinja2 模板 + AstrBot `html_render`（或可选直连 t2i）渲染成聊天图片；共 27 个指令 kind、181 个触发词（`COMMAND_ALIASES` 175 + `ART_COMMANDS` 4 + `SYNC_COMMANDS` 2），榜线/公告/卡组/绑定/导入/组卡任务类输出纯文本（`bdon/constants.py:327-528`、`main.py:515-722`、`bdon/render.py:428-495`）。
-- **`haneoka-worker`**：Node 22 + worker_threads + WASM 的组卡求解器，`:8082`，可选；未配置时 cloud 直接返回 `unavailable`，不假装成功（`worker/README.md:6-10`、`docs/architecture.md:92`）。
+- **`ournotes-deck-worker`（Compose 服务名 `haneoka-worker`）**：Node 22 + worker_threads + WASM 的 ournotes-deck 组卡求解器，`:8082`，可选；未配置时 cloud 直接返回 `unavailable`，不假装成功（`worker/README.md`、`docs/architecture.md`）。
 - **渲染**：`astrbot-t2i` 不在本仓库内；云端不产出任何榜线图/名片图/组卡图的像素（`docs/architecture.md:9,21`、`docs/architecture.md:186-190`）。
 
 设计目标是“Haruki 式全功能”：个人资料、榜线、卡组、名片、公告、组卡，单 bot、万级注册用户（`docs/architecture.md:3-9`）。**注意这是目标，不是现状**：当前榜线只有 30 秒快照，没有历史与预测（`README.md:153`、`docs/architecture.md:186-188`）。
@@ -72,7 +72,7 @@ HotaruBot 是《BanG Dream! Our Notes》（下称邦多利）的“Go 云端 + A
 | **Web/框架** | `net/http` + `ServeMux`（cloud）；AstrBot Star 插件 | Fiber v3 + Ent v0.14.6 + Redis | NoneBot2 + OneBot v11 适配器 | 自研 bot 引擎（ZeroBot v1.8.2 兼容）+ Connect 控制台 + Vue SPA |
 | **存储** | SQLite WAL 四表：`bindings`/`save_imports`/`cache`/`deck_jobs`；写 1 读 4 | PostgreSQL/MySQL/SQLite，7 个 Ent 客户端；PJSK 库无 ranking 表 | SQLite（榜线每活动一库，WAL）+ FileDB（5s 批量落盘） | SQLite（ncruces WASM，无 cgo）+ sqlite-vec，迁移 0001-0008 |
 | **缓存** | L1 进程内 LRU（512 条/单条 2 MiB/总 64 MiB）+ L2 SQLite TTL + 每 key singleflight；L2 命中按剩余 TTL 回填 | Redis + PG `image_cache_entries`/`render_cache_index` + 对象存储；渲染键版本化 | 榜线 DB→内存（以 DB mtime 为版本）→gameapi 兜底；Painter 内容 hash PNG 缓存 | 渲染结果缓存（模板分层 TTL、256 MB/1024 条、LRU）+ 并发预算（默认 2 并发/排队 8） |
-| **部署** | cloud（:8081）+ 自建 moenotes-api（127.0.0.1:8080）+ haneoka-worker（:8082）+ AstrBot + t2i；内网 | 单二进制三角色；Drawing/Tracker/deck-service/Toolbox 均为外部服务 | bot 进程 + 7 个旁挂服务（HTTP + 共享 SQLite） | 两容器：moebot-sekai（:8080/:9466）+ moebot-render（:50051/:51051）；cgo 构建 |
+| **部署** | cloud（:8081）+ 自建 moenotes-api（127.0.0.1:8080）+ ournotes-deck worker（:8082，服务名 haneoka-worker）+ AstrBot + t2i；内网 | 单二进制三角色；Drawing/Tracker/deck-service/Toolbox 均为外部服务 | bot 进程 + 7 个旁挂服务（HTTP + 共享 SQLite） | 两容器：moebot-sekai（:8080/:9466）+ moebot-render（:50051/:51051）；cgo 构建 |
 | **指令层** | 单正则 181 词（按长度倒序、ASCII 词尾边界）+ 可选区服前缀 + 手写 if 分发 | manifest 下发 → 客户端前缀树 → `POST /api/v2/bot/:botId/pjsk/<path>`；端点校验 `matched_command`；`-help` 通用拦截 | `CmdHandler`（on_command+aliases）+ `SekaiCmdHandler` 对“命令×5 区服×prefix_arg”笛卡尔展开；`lunabot/helps/*.md` 即帮助 | `moebot-sekai/internal/plugins/moesekai/commandparser/definitions.go` 单表 + 区服/WL 自动展开 + `yieldToLongerCommand`（长指令让位）+ 控制台别名 |
 | **绘图** | Jinja2（autoescape、trim/lstrip、num/pct）+ `PageRenderer` → AstrBot `html_render`（默认）或直连 t2i；19 个页面模板 + 3 共享；谱面用 SVG | 独立 Drawing 服务（不在仓库）；Cloud 只发 C13 指令头、收 `ArtifactRef`/字节；图片转 URL | 自研 PIL Widget 布局引擎 + Painter 进程池 + 内容 hash 缓存；matplotlib 折线；Playwright 截谱面 SVG/Markdown | Rust/Skia `moebot-render`（gRPC）；Go 组件树 DSL + YAML 模板；每模板 testdata/snapshots + pixelmatch/SSIM 比对 |
 | **榜线** | 上游快照 + 30 秒 TTL + singleflight；原样透传 JSON；**无历史、无预测** | 实时打 Event-Tracker v2（query/check-room/line/speed/trace）；Cloud **不存榜线**；预测多源 | `event_tracker` 写 SQLite（TOP100 强制插、border 变化才写；60s/10s 双频）；bot 读同库；多源+本地 KNN/FDA 预测 | 消费公开 `rks-n.exmeaning.com` 的 `latest`/`churn`/`worldlink-*`；预测单源 `rk.exmeaning.com`；无历史 |
@@ -132,7 +132,7 @@ flowchart LR
   subgraph Up["上游与 worker"]
     GW["moenotes-api<br/>127.0.0.1:8080"]
     OP["StarMoe Open Platform<br/>saves:read + 查询兜底"]
-    WK["haneoka-worker<br/>Node 22 + WASM :8082"]
+    WK["ournotes-deck worker<br/>Node 22 + WASM :8082"]
     DATA[("deck-data<br/>intl / jp")]
   end
   U --> AB
@@ -180,7 +180,7 @@ flowchart LR
 
 1. 插件 `组卡` → `_handle_deck_command()` 解析参数 → `POST /v1/deck/jobs`（`main.py:2848,2980-3033`、`bdon/cloud.py:306-316`）。
 2. cloud 校验绑定与已导入存档 → 建 job → 入有界队列；满则立即 429 `deck_queue_full` + `Retry-After: 5`，并把 job 写 `failed`（`internal/service/deck.go:52-102`）。
-3. `DECK_MAX_CONCURRENT` 个 goroutine 消费；每个任务解密存档、整包序列化 `_player`，`POST {HANEOKA_WORKER_URL}/v1/recommend`；单任务超时 10 分钟（`internal/service/deck.go:162-193`、`internal/service/save.go:168-184`）。
+3. `DECK_MAX_CONCURRENT` 个 goroutine 消费；每个任务解密存档、整包序列化 `_player`，`POST {HANEOKA_WORKER_URL}/v1/recommend`（兼容变量名）；单任务超时 10 分钟（`internal/service/deck.go:162-193`、`internal/service/save.go:168-184`）。
 4. 插件轮询 `GET /v1/deck/jobs/{jobId}`；完成后 `build_deck_view()` + `bdon/templates/deck_result.html` 出图，失败降级 `format_deck_text()`（`bdon/cloud.py:327-329`、`main.py:2811-2846`、`bdon/deck.py:970-1297`）。
 
 ### 3.3 单点与瓶颈
@@ -808,7 +808,7 @@ grep -rhoE 'Path:[[:space:]]*"[^"]+"' --include='*.go' --exclude='*_test.go' int
 2. 邦多利是否存在 **5v5**、**power bonus**、**区域道具**、**羁绊**、**队长次数**、**角色等级任务**、**自定义房间**、**3D 服装**、**虚拟 Live**、**MySekai**。当前 MasterData 75 张表与存档摘要中未见对应表/字段（`bdon/constants.py:232-324`、`internal/model/model.go:104-136`）。
 3. 上游榜线接口是否支持**全榜**（而非只返回请求的档位）、是否支持**按玩家搜索**；这决定 `/sk` 能否低成本实现。
 4. 邦多利是否有**第三方榜线预测源**（33kit/Moesekai/SekaRun 是 PJSK 源，不能假设覆盖邦多利）。
-5. Haneoka worker 是否支持 **bonus（活动加成）** 作为求解目标；当前 `docs/api.md:192-206` 的 goal 列表没有 bonus。
+5. ournotes-deck worker 是否支持 **bonus（活动加成）** 作为求解目标；当前 `docs/api.md` 的 goal 列表没有 bonus。
 6. t2i 是否支持**静态字体 URL**、是否有**渲染结果缓存**；当前插件按“每次注入 data URI”实现（`bdon/render.py:486-488`）。
 7. 资料卡实际输出像素：插件 `scale=high`（`main.py:1845`）按 t2i `device_scale_factor_level` 推断约 1508×894，但未实测（插件 `README` 仍写 1160×688）。
 8. `moenotes-api` 是否有榜线历史/采样端点；如果没有，P1-1 必须自建。

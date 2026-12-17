@@ -29,6 +29,17 @@ FROM bindings b JOIN save_imports s ON s.binding_id=b.id WHERE `+snapshotMatches
 	return requireChangedRow(res, err)
 }
 
+// CountActiveDeckJobsForUser counts queued/running deck jobs owned by a
+// sender. It backs the per-sender admission limit without holding private data.
+func (s *Store) CountActiveDeckJobsForUser(ctx context.Context, platform, userID string) (int, error) {
+	var n int
+	err := s.writeDB.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM deck_jobs j JOIN bindings b ON b.id=j.binding_id
+WHERE b.platform=? AND b.platform_user_id=? AND j.status IN ('queued','running')`,
+		platform, userID).Scan(&n)
+	return n, err
+}
+
 // deckHasCurrentSnapshot indexes the job transition by its pinned owner and
 // the current binding and snapshot, atomically with the write.
 const deckHasCurrentSnapshot = `EXISTS (
@@ -84,20 +95,29 @@ UPDATE deck_jobs SET status='failed', error=?, updated_at=? WHERE status IN ('qu
 	return res.RowsAffected()
 }
 
-// PurgeDeckJobs deletes jobs older than before while keeping the newest keep
-// jobs for every binding.
+// PurgeDeckJobs deletes terminal jobs older than before and caps each
+// binding at the newest keep terminal jobs. Old rows are deleted even when a
+// binding has fewer than keep jobs; previously the keep window kept them
+// forever. Active queued/running jobs are left for FailStaleDeckJobs and the
+// task timeout instead of being deleted under a worker.
 func (s *Store) PurgeDeckJobs(ctx context.Context, before time.Time, keep int) (int64, error) {
 	if keep < 0 {
 		keep = 0
 	}
 	res, err := s.writeDB.ExecContext(ctx, `
 DELETE FROM deck_jobs
-WHERE created_at < ?
-  AND id NOT IN (
-    SELECT id FROM (
-      SELECT id, ROW_NUMBER() OVER (PARTITION BY binding_id ORDER BY created_at DESC) AS rn
-      FROM deck_jobs
-    ) WHERE rn <= ?
+WHERE status NOT IN ('queued','running')
+  AND (
+    created_at < ?
+    OR id NOT IN (
+      SELECT id FROM (
+        SELECT id, ROW_NUMBER() OVER (
+          PARTITION BY binding_id ORDER BY created_at DESC, id DESC
+        ) AS rn
+        FROM deck_jobs
+        WHERE status NOT IN ('queued','running')
+      ) WHERE rn <= ?
+    )
   )`, before.Unix(), keep)
 	if err != nil {
 		return 0, err

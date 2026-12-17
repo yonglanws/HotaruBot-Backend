@@ -73,6 +73,14 @@ func timeoutOf(seconds int) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
+// SaveLinkProvider is the separate Open Platform consent contract. A game
+// gateway can supply public profiles but cannot establish save ownership.
+type SaveLinkProvider interface {
+	StartSaveLink(ctx context.Context, clientID, subject string) (SaveLinkStart, error)
+	SaveLinkStatus(ctx context.Context, clientID, subject, ticket string) (SaveLinkStatus, error)
+	VerifySaveOwner(ctx context.Context, clientID, subject, region, profileID string) (SaveOwnerProof, error)
+}
+
 // Provider is the query surface shared by the self-hosted gateway and the
 // StarMoe Open Platform.
 type Provider interface {

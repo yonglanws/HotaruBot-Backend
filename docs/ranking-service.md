@@ -839,7 +839,7 @@ SQLite 与 Postgres 各实现一份；`cmd/moenotes-ranking`（【规划】）�
 ```
 
 - `step`：`raw` / `5m` / `1h` / `1d`，默认 `1h`。`raw`/`5m` 读 `ranking_samples`，`1h` 读 `ranking_tier_hourly`，`1d` 读 `ranking_tier_daily`。
-- `raw` 每档最多返回 5000 点；超过时按等间隔抽稀并置 `downsampled:true`。图表用 `1h`，不要用 `raw`。
+- `raw` 每档最多返回 5000 点，所有档位合计最多 20000 点（每档上限随档位数收紧，保证响应远低于云端 8 MiB 限制）；超过时按等间隔抽稀并置 `downsampled:true`。单次 `from`/`to` 窗口上限 400 天。图表用 `1h`，不要用 `raw`。
 - `coverage`：窗口内“有成功 poll 的 5 分钟桶数 / 总 5 分钟桶数”；来自 `ranking_poll_log`，与档位是否变化无关。
 - `gaps`：`ranking_poll_log` 中相邻成功 poll 间隔 > 3×interval 的区间；`from`/`to` 都是 Unix 秒。`gaps` 只表示**采样器断档**，不表示某档位没返回；档位缺失由 `line.missing` 或 `series` 里该档位点少体现。
 - 超过 `ranking_poll_log` 保留期（默认 60 天，`RANKING_RETENTION_POLL_LOG`）的活动没有 poll log：`gaps` 返回空数组并置 `gapsAvailable:false`，不要把它当成“无缺口”。
@@ -1458,7 +1458,7 @@ GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe build -trimpath -ldflags="-s -w" -o
 
 ### 7.2 compose
 
-追加到 `deploy/docker-compose.yml`（【规划】片段；当前 compose 只有 `moenotes-api`/`cloud`/`haneoka-worker`，见 `deploy/docker-compose.yml:6,21,48`）：
+追加到 `deploy/docker-compose.yml`（【规划】片段；当前 compose 只有 `moenotes-api`/`cloud`/`haneoka-worker`（ournotes-deck worker），见 `deploy/docker-compose.yml:6,21,48`）：
 
 ```yaml
   moenotes-ranking:

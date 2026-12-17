@@ -492,10 +492,11 @@ func (s *Server) handleAdminPurge(w http.ResponseWriter, r *http.Request) {
 	}
 	var deleted int64
 	var err error
-	if strings.TrimSpace(req.Prefix) == "" {
+	prefix := strings.TrimSpace(req.Prefix)
+	if prefix == "" {
 		deleted, err = s.svc.PurgeExpired(r.Context())
 	} else {
-		deleted, err = s.svc.PurgePrefix(r.Context(), req.Prefix)
+		deleted, err = s.svc.PurgePrefix(r.Context(), prefix)
 	}
 	if err != nil {
 		writeError(w, r, err)
@@ -511,7 +512,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	if err := decoder.Decode(dst); err != nil {
 		return fmt.Errorf("invalid JSON body: %w", err)
 	}
-	if decoder.More() {
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return errors.New("invalid JSON body: trailing data")
 	}
 	return nil

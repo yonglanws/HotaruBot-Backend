@@ -79,8 +79,27 @@ type scopePolicy int
 const (
 	metadataScope scopePolicy = iota
 	privateScope
-	privateJobLookup
+	deckScope
+	deckJobLookup
+	bindingLinkScope
 )
+
+func (p scopePolicy) allowsAudience(audience string) bool {
+	switch p {
+	case metadataScope:
+		return true
+	case privateScope, bindingLinkScope:
+		return audience == "private"
+	case deckScope, deckJobLookup:
+		return audience == "private" || audience == "group"
+	default:
+		return false
+	}
+}
+
+func (p scopePolicy) requiresRegion() bool {
+	return p == privateScope || p == deckScope
+}
 
 // A scope only identifies who the trusted app is acting for. The service
 // still has to verify independent save ownership for every private request.
@@ -103,15 +122,13 @@ func (s *Server) bdonScope(next http.HandlerFunc, policy scopePolicy) http.Handl
 			}
 			*target = values[0]
 		}
-		if (present || policy != metadataScope) && !scope.Valid() ||
-			policy != metadataScope && scope.Audience != "private" ||
-			policy == privateScope && scope.Region == "" {
+		if !present || !scope.Valid() ||
+			!policy.allowsAudience(scope.Audience) ||
+			policy.requiresRegion() && scope.Region == "" {
 			writeError(w, r, service.ErrProofRequired)
 			return
 		}
-		if present {
-			r = r.WithContext(service.WithRequestScope(r.Context(), scope))
-		}
+		r = r.WithContext(service.WithRequestScope(r.Context(), scope))
 		next(w, r)
 	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

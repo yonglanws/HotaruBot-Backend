@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -56,6 +57,10 @@ func (c *HTTPClient) Name() string { return c.name }
 func (c *HTTPClient) Configured() bool { return c.key != "" && c.base != "" }
 
 func (c *HTTPClient) get(ctx context.Context, path string, query url.Values, accept string) ([]byte, error) {
+	return c.do(ctx, http.MethodGet, path, query, accept, nil, c.maxBody)
+}
+
+func (c *HTTPClient) do(ctx context.Context, method, path string, query url.Values, accept string, payload []byte, limit int64) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, localError(c.name, err, false)
 	}
@@ -84,20 +89,31 @@ func (c *HTTPClient) get(ctx context.Context, path string, query url.Values, acc
 	if len(query) > 0 {
 		endpoint += "?" + query.Encode()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	var bodyReader io.Reader
+	if payload != nil {
+		bodyReader = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
 	if err != nil {
-		return nil, &Error{Status: 0, Code: "invalid_request", Message: err.Error(), Upstream: c.name}
+		return nil, &Error{Status: 0, Code: "invalid_request", Message: "invalid request", Upstream: c.name}
 	}
 	req.Header.Set("Authorization", "Bearer "+c.key)
 	if accept != "" {
 		req.Header.Set("Accept", accept)
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	// The semaphore or limiter may have become available just as ctx was
 	// canceled. Do not hand a known-canceled request to the transport.
 	if err := ctx.Err(); err != nil {
 		return nil, localError(c.name, err, false)
 	}
-	resp, err := c.client.Do(req)
+	// Never follow redirects from an API upstream: a redirect could change the
+	// target path or forward the application bearer credential.
+	client := *c.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, classifyTransport(ctx, c.name, err)
 	}
@@ -109,11 +125,11 @@ func (c *HTTPClient) get(ctx context.Context, path string, query url.Values, acc
 		c.rateLimited.Add(1)
 	}
 
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, c.maxBody+1))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if readErr != nil {
 		return nil, classifyTransport(ctx, c.name, readErr)
 	}
-	if int64(len(body)) > c.maxBody {
+	if int64(len(body)) > limit {
 		return nil, &Error{Status: http.StatusBadGateway, Code: "too_large", Message: "upstream response exceeds the local limit", Upstream: c.name}
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -257,7 +273,7 @@ func classifyTransport(ctx context.Context, upstreamName string, err error) *Err
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return &Error{Status: 0, Code: "timeout", Message: "upstream request timed out", Upstream: upstreamName}
 	}
-	return &Error{Status: 0, Code: "network", Message: err.Error(), Upstream: upstreamName}
+	return &Error{Status: 0, Code: "network", Message: "upstream request failed", Upstream: upstreamName}
 }
 
 func firstNonEmpty(values ...string) string {

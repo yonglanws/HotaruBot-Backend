@@ -21,6 +21,28 @@ const Version = "0.1.0"
 
 const maxRequestBytes = 1 << 20
 
+const (
+	// A history window is bounded so coverage arithmetic and SQLite range
+	// scans stay predictable; 400 days matches the planned hourly retention.
+	maxHistoryWindowSeconds     = 400 * 24 * 60 * 60
+	rawHistoryPointLimitPerRank = 5000
+	maxRawHistoryPoints         = 20000
+)
+
+func rawHistoryPointLimit(rankCount int) int {
+	if rankCount <= 0 {
+		return rawHistoryPointLimitPerRank
+	}
+	perRank := maxRawHistoryPoints / rankCount
+	if perRank < 1 {
+		perRank = 1
+	}
+	if perRank > rawHistoryPointLimitPerRank {
+		perRank = rawHistoryPointLimitPerRank
+	}
+	return perRank
+}
+
 // Server serves the ranking read API and the admin endpoints.
 type Server struct {
 	store   *Store
@@ -47,9 +69,21 @@ func NewServer(store *Store, cfg Config, logger *slog.Logger) *Server {
 	return s
 }
 
-// Handler wraps the mux with auth and request logging.
+// Handler wraps the mux with panic recovery, auth, and request logging.
 func (s *Server) Handler() http.Handler {
-	return s.withAuth(s.withLogging(s.mux))
+	return s.recoverer(s.withAuth(s.withLogging(s.mux)))
+}
+
+func (s *Server) recoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				s.logger.Error("panic in ranking HTTP handler", "method", r.Method, "path", r.URL.Path, "panic_type", fmt.Sprintf("%T", recovered))
+				writeJSONError(w, http.StatusInternalServerError, "internal", "internal server error")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) routes() {
@@ -246,6 +280,15 @@ func (s *Server) handleLine(w http.ResponseWriter, r *http.Request) {
 		response.StartAt = event.StartAt
 		response.EndAt = event.EndAt
 	}
+	targets := make(map[int]int64, len(latest))
+	for _, sample := range latest {
+		targets[sample.Rank] = sample.SampledAt - 3600
+	}
+	prevSamples, err := s.store.SamplesAtOrBeforeBatch(r.Context(), region, eventID, targets)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
 	response.Tiers = make([]LineTier, 0, len(ranks))
 	var sampledAt int64
 	for _, rank := range ranks {
@@ -263,11 +306,7 @@ func (s *Server) handleLine(w http.ResponseWriter, r *http.Request) {
 		if at > sampledAt {
 			sampledAt = at
 		}
-		previous, ok, err := s.store.SampleAtOrBefore(r.Context(), region, eventID, rank, at-3600)
-		if err != nil {
-			writeServerError(w, r, err)
-			return
-		}
+		previous, ok := prevSamples[rank]
 		if ok && previous.SampledAt < at {
 			prevScore := previous.Score
 			prevAt := previous.SampledAt
@@ -348,6 +387,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	response := HistoryResponse{Region: region, EventID: eventID, Step: step, From: from, To: to}
 	response.Series = make([]HistorySeries, 0, len(ranks))
+	rawLimit := rawHistoryPointLimit(len(ranks))
 	for _, rank := range ranks {
 		points := byRank[rank]
 		if points == nil {
@@ -355,7 +395,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		}
 		if step == "raw" {
 			var downsampled bool
-			points, downsampled = downsample(points, 5000)
+			points, downsampled = downsample(points, rawLimit)
 			response.Downsampled = response.Downsampled || downsampled
 		}
 		response.Series = append(response.Series, HistorySeries{Rank: rank, Points: points})
@@ -602,6 +642,10 @@ func parseWindow(w http.ResponseWriter, r *http.Request, event Event, known bool
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "from must be positive and earlier than to")
 		return 0, 0, false
 	}
+	if to-from > maxHistoryWindowSeconds {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "from/to window must not exceed 400 days")
+		return 0, 0, false
+	}
 	return from, to, true
 }
 
@@ -671,7 +715,11 @@ func downsample(points []HistoryPoint, limit int) ([]HistoryPoint, bool) {
 // not affect it.
 func coverageAndGaps(logs []PollLog, from, to int64) (float64, []Gap, bool) {
 	const bucket = int64(300)
-	total := (to - from + bucket - 1) / bucket
+	span := to - from
+	total := span / bucket
+	if span%bucket != 0 {
+		total++
+	}
 	if total <= 0 {
 		total = 1
 	}

@@ -26,7 +26,7 @@
 |---|---|---|
 | 指令、图鉴、图片 | 插件负责区服与语言、MasterData、Jinja、两套渲染后端和聊天投递 | 借 Haruki 的视图模型边界、Luna 的页面尺寸预算；不把 PJSK 业务字段或 Pillow 绘图栈直接搬进邦多利 |
 | 公开在线数据 | Go Cloud 负责 HTTP 契约、有界 L1、SQLite L2、同键合并、上游限速与熔断 | 取消归因、资料聚合键、冷回源和局部失败降级；不因参考项目用 Redis 就替换 SQLite |
-| 绑定、存档、组卡 | Cloud 管绑定、密文快照和任务；Haneoka Worker 在内部求解；插件展示图文 | 原子提交导入、绑定代次、所有者校验、队列接纳与取消；私有数据门槛不能只加在 Cloud 入口 |
+| 绑定、存档、组卡 | Cloud 管绑定、密文快照和任务；ournotes-deck worker 在内部求解；插件展示图文 | 原子提交导入、绑定代次、所有者校验、队列接纳与取消；私有数据门槛不能只加在 Cloud 入口 |
 | 实时榜和历史 | 旧快照路由与独立 `moenotes-ranking` 历史库各司其职；缺档不借相邻档，历史断档基于轮询 | 明确各档数据来源、采样状态与新鲜度；实时查询不能改写历史或凭空造时速 |
 
 ## 逐项证据
@@ -94,7 +94,7 @@
 | API-5 | **静态＋复现：**活动 `查卡组` 可走 Cloud 或平台直连，是读取已存在的公开卡组，不是优化。 | `internal/upstream/openplatform.go:45-48`、`internal/service/query.go:160-179`、插件 `bdon/profile.py:454-460`；查询回环命中正确路径。 |
 | API-6 | **静态＋复现：**Cloud 公告及实时概率可走平台；插件公告必须经 Cloud，而插件查卡池和模拟抽卡是 MasterData 链路。 | `internal/upstream/openplatform.go:50-62`、`internal/service/query.go:182-221`、插件 `main.py:1289-1326`、`main.py:2972-2976`。回环核实公告分栏，Cloud 不透传平台的附加概率筛选参数。 |
 | API-7 | **静态＋复现：**绑定用本地状态，存档永远只走平台。游戏 OpenAPI 没列存档不代表没有[独立存档接口](https://open-platform.bdon.moe/guides/saves.html)。 | `internal/upstream/router.go:190-198`、`internal/service/save.go:71-154`、`internal/secret/secret.go:54-86`。合成绑定、导入、库存、进度走通；正常响应不返回 `_player`，只有 AES-256-GCM 密文持久化。 |
-| API-8 | **静态＋复现：**目录及推荐队是 Cloud → Haneoka Worker，不走游戏网关。 | `internal/service/deck.go:48-102`、`internal/service/deck.go:173-238`、`worker/src/adapter.mjs:669-683`。假 Worker 验证目录缓存、导入前拒绝/导入后完成；组卡图文保留 `Team-building algorithm from Haneoka — https://haneoka.org`。 |
+| API-8 | **静态＋复现：**目录及推荐队是 Cloud → ournotes-deck worker，不走游戏网关。 | `internal/service/deck.go:48-102`、`internal/service/deck.go:173-238`、`worker/src/adapter.mjs:669-683`。假 Worker 验证目录缓存、导入前拒绝/导入后完成；组卡图文保留 `Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck`。 |
 
 ## 实际验证与限制
 

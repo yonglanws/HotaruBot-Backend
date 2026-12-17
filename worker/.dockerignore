@@ -1,4 +1,7 @@
 data/
+.engine-src/
+.engine-target/
+engine/
 test/
 node_modules/
 *.log

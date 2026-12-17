@@ -1,10 +1,12 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -60,10 +62,11 @@ func TestHTTPSaveOwnerVerifierProtocolAndCircuitBreaker(t *testing.T) {
 		AppID: "app_1", Platform: fixtureBot, Sender: "u1", Region: "tw", ProfileID: "21111111111",
 	}
 
-	var mode atomic.Int32 // 0=ok, 1=verified:false, 2=403, 3=500, 4=slow
+	var mode atomic.Int32 // 0=ok, 1=verified:false, 2=403, 3=500, 4=slow, 5=malformed save version
 	var calls atomic.Int32
 	var gotHeader, gotReqID string
 	var gotReq verifyOwnerRequest
+	saveVersion := strings.Repeat("ab", 32)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -77,6 +80,8 @@ func TestHTTPSaveOwnerVerifierProtocolAndCircuitBreaker(t *testing.T) {
 				"verified":          true,
 				"downloadAccountId": "dl-55",
 				"proofVersion":      "pv-7",
+				"saveVersion":       saveVersion,
+				"uploadedAt":        1800000000000,
 			})
 		case 1:
 			_ = json.NewEncoder(w).Encode(map[string]any{"verified": false})
@@ -87,6 +92,14 @@ func TestHTTPSaveOwnerVerifierProtocolAndCircuitBreaker(t *testing.T) {
 		case 4:
 			time.Sleep(120 * time.Millisecond)
 			w.WriteHeader(http.StatusOK)
+		case 5:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"verified":          true,
+				"downloadAccountId": "dl-55",
+				"proofVersion":      "pv-7",
+				"saveVersion":       strings.Repeat("A", 64),
+				"uploadedAt":        1,
+			})
 		}
 	}))
 	defer srv.Close()
@@ -109,7 +122,8 @@ func TestHTTPSaveOwnerVerifierProtocolAndCircuitBreaker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify ok: %v", err)
 	}
-	if grant.DownloadAccountID != "dl-55" || grant.ProofVersion != "pv-7" {
+	if grant.DownloadAccountID != "dl-55" || grant.ProofVersion != "pv-7" ||
+		grant.SaveVersion != saveVersion || grant.UploadedAt != 1800000000000 {
 		t.Fatalf("unexpected grant: %+v", grant)
 	}
 	if gotHeader != "secret-token" || gotReqID != "req-trace-123" || gotReq.ProfileID != subject.ProfileID {
@@ -117,7 +131,7 @@ func TestHTTPSaveOwnerVerifierProtocolAndCircuitBreaker(t *testing.T) {
 	}
 
 	// verified=false and 403 map to ErrProofRequired and must NOT open circuit.
-	for _, m := range []int32{1, 2, 1, 2} {
+	for _, m := range []int32{1, 2, 1, 2, 5} {
 		mode.Store(m)
 		if _, err := v.VerifySaveOwner(ctx, subject); !errors.Is(err, ErrProofRequired) {
 			t.Fatalf("mode %d returned %v, want ErrProofRequired", m, err)
@@ -143,5 +157,69 @@ func TestHTTPSaveOwnerVerifierProtocolAndCircuitBreaker(t *testing.T) {
 	}
 	if calls.Load() != beforeOpen {
 		t.Fatalf("circuit open should skip HTTP call: calls=%d before=%d", calls.Load(), beforeOpen)
+	}
+}
+
+func TestHTTPSaveOwnerVerifierMaps401And429AndIgnoresCallerDeadline(t *testing.T) {
+	subject := model.SaveOwnerSubject{
+		AppID: "app_1", Platform: fixtureBot, Sender: "u1", Region: "tw", ProfileID: "21111111111",
+	}
+	var mode atomic.Int32
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch mode.Load() {
+		case 0:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"verified": true, "downloadAccountId": "dl-1", "proofVersion": "pv-1",
+				"saveVersion": strings.Repeat("ab", 32), "uploadedAt": 1,
+			})
+		case 1:
+			w.WriteHeader(http.StatusUnauthorized)
+		case 2:
+			w.Header().Set("Retry-After", "7")
+			w.WriteHeader(http.StatusTooManyRequests)
+		case 3:
+			time.Sleep(150 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+	v, err := NewSaveOwnerVerifier(config.Config{
+		OwnerVerifierMode: "http", OwnerVerifierBase: srv.URL, OwnerVerifierToken: "token",
+		OwnerVerifierTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode.Store(1)
+	if _, err := v.VerifySaveOwner(t.Context(), subject); !errors.Is(err, ErrOwnerVerifierUnavailable) {
+		t.Fatalf("401 returned %v, want ErrOwnerVerifierUnavailable", err)
+	}
+	mode.Store(2)
+	for i := 0; i < 3; i++ {
+		_, err := v.VerifySaveOwner(t.Context(), subject)
+		var limit *OwnerVerifierRateLimitError
+		if !errors.As(err, &limit) || limit.RetryAfter != 7*time.Second {
+			t.Fatalf("429 #%d returned %v, want retry-after 7s", i, err)
+		}
+	}
+	// Rate limits and caller deadlines must not open the shared breaker.
+	mode.Store(3)
+	for i := 0; i < 4; i++ {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		_, err := v.VerifySaveOwner(ctx, subject)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("caller deadline #%d returned %v", i, err)
+		}
+	}
+	mode.Store(0)
+	before := calls.Load()
+	if _, err := v.VerifySaveOwner(t.Context(), subject); err != nil {
+		t.Fatalf("breaker opened after local rate/deadline failures: %v", err)
+	}
+	if calls.Load() != before+1 {
+		t.Fatalf("expected one live call, got %d", calls.Load()-before)
 	}
 }

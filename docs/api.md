@@ -30,11 +30,13 @@
 | `401` | Bearer Token 缺失或无效 |
 | `403` | 私有范围/属主核验未通过（`proof_required`），或管理员鉴权被禁用 |
 | `404` | 资源不存在，或已核验属主但无可用存档 |
-| `429` | 上游限流或组卡队列已满（`deck_queue_full`），可附带 `Retry-After` |
+| `429` | 上游或配对服务限流、配对发起冷却（`binding_link_rate_limited`）、属主核验配额耗尽（`owner_verifier_rate_limited`）、组卡队列已满（`deck_queue_full`）或单发送者组卡任务过多（`deck_user_limit`），可附带 `Retry-After` |
 | `499` | 调用方取消请求（`request_canceled`） |
 | `502` | 上游协议/传输失败或存档格式异常（`invalid_save`） |
-| `503` | 上游、Worker、Ranking 服务或属主核验不可用 |
-| `504` | 上游或内部请求超时（`request_timeout` / `ranking_timeout` / `save_timeout`） |
+| `503` | 上游、Worker、Ranking、配对服务（`binding_links_disabled`）或属主核验不可用 |
+| `504` | 上游或内部请求超时（`request_timeout` / `ranking_timeout` / `save_timeout` / `binding_link_timeout`） |
+
+`/v1/binding*`、`/v1/saves*`、`/v1/inventory*` 与 `/v1/deck*` 路径上的上游或内部依赖错误只返回按机器码映射的固定安全文案；原始上游错误文本仅用于内部日志（不含票据、确认码、令牌或存档内容）。
 
 ### 公开区服与 ID 规则
 
@@ -101,7 +103,7 @@
 }
 ```
 
-> `OPEN_PLATFORM_INVITE` 应设为 `https://bdon.moe/account`；留空时默认返回 Open Platform 控制台地址而非存档授权页。
+> `OPEN_PLATFORM_INVITE` 应指向 MoeNotes 账号授权页，默认 `https://bdon.moe/account`；旧模板的 `https://bdon.moe/open-platform` 会按账号页归一化。启用 `OWNER_VERIFIER_MODE=starmoe` 时该地址必须为 HTTPS 且不含查询串或片段。
 
 ---
 
@@ -117,7 +119,7 @@
 | `POST` | `/v1/ranking/events/sync` | `/v1/admin/events/import`（使用 `RANKING_ADMIN_KEY`） | — |
 
 - **`status`**：`upcoming` / `ongoing` / `ended` / `all`；`limit` 1–100（默认 20）。
-- **`step`**：`raw` / `5m` / `1h` / `1d`；`from`/`to` 接受 Unix 秒或 RFC3339。
+- **`step`**：`raw` / `5m` / `1h` / `1d`；`from`/`to` 接受 Unix 秒或 RFC3339；单次查询窗口上限 400 天。`raw` 每档最多 5000 点，所有档位合计最多 20000 点（超过时等间隔抽稀并返回 `downsampled:true`）。
 - **关键语义**：
   - `line.tiers[].missing=true` 表示暂无样本（`score: null`），不以邻近档位替代。
   - `stale=true` 条件：`now - lastSuccessAt > max(3 × interval, 180s)`。
@@ -130,63 +132,115 @@
 绑定仅作为聊天发送者的公开资料书签，**不代表存档属主已核验**。受信前端对 `bot:` 命名空间必须携带以下范围头（任一冲突或越权返回 `403 proof_required`）：
 
 ```http
-X-BDON-Platform: bot:<28位十六进制>
+X-BDON-Platform: qq                 # 数值 QQ 发送者使用稳定平台键；旧客户端仍接受 bot:<28位十六进制>
 X-BDON-Sender: <稳定非空发送者ID，不得为 default>
 X-BDON-Region: tw|jp|en|kr
 ```
 
-- **`POST /v1/bindings`**：请求体 `{"platform","platformUserId","region","profileId"}`，`region` 与范围头必须一致。会尽力查询公开 profile 补全 `playerId` / `displayName`（上游 404 拒绝创建）。同服换绑保留 `bindingId`、推进 `generation`、不继承旧存档。
+- **`POST /v1/bindings`**：请求体 `{"platform","platformUserId","region","profileId"}`，`region` 与范围头必须一致。会尽力查询公开 profile 补全 `playerId` / `displayName`（上游 404 拒绝创建）。同区同 `profileId` 幂等刷新公开元数据，保留 `bindingId`、`generation` 与已有存档快照；同区不同 `profileId` 新建槽位（受 `MAX_BINDINGS_PER_REGION` 限制），不替换旧槽位。`slotOrder` 恒为同区连续的 `1..N`（新增或解绑后自动重排），即用户槽位 `uN`。换绑需先 `DELETE /v1/bindings/{bindingId}` 再 `POST /v1/bindings`，新行不复用旧快照并需重新导入存档。
 - **`GET /v1/bindings/{platform}/{userId}`**：`X-BDON-Region` 存在时按区服过滤，省略时返回该发送者全部区服的绑定列表。
-- **`DELETE /v1/bindings/{bindingId}`**：必须同时匹配平台、发送者与区服。成功返回 `204`，并级联删除对应存档快照；不撤销 Open Platform 上的授权。
+- **`DELETE /v1/bindings/{bindingId}`**：必须同时匹配平台、发送者与区服。成功删除对应公开绑定并级联删除本地存档快照；**不撤销 Open Platform 上的授权**，但会同时作废该发送者尚未完成的配对票据和完成回执。
+
+### 4.1 私聊一次性配对（MoeNotes 选存档 → 自动绑定）
+
+仅在 `OWNER_VERIFIER_MODE=starmoe` 且配置 `OPEN_PLATFORM_CLIENT_ID`、`OPEN_PLATFORM_APP_KEY` 时启用。两个端点都要求 `Authorization: Bearer` 与**私聊专属**作用域头，**不接受也不要求 `X-BDON-Region`**：
+
+```http
+X-BDON-Platform: qq                 # 数值 QQ 发送者使用稳定平台键；旧客户端仍接受 bot:<28位十六进制>
+X-BDON-Sender: <发送者ID>
+X-BDON-Audience: private
+```
+
+响应均 `Cache-Control: no-store`；云端只落库票据 SHA-256 摘要与短期完成回执，不存储票据原文或六位确认码，也不记录它们的日志。
+
+- **`POST /v1/binding-links`**：请求体必须是空对象 `{}`。云端使用 `HMAC-SHA256(OPEN_PLATFORM_APP_KEY, clientID + "\0" + platform + "\0" + sender)` 生成稳定的 64 位小写十六进制聊天身份伪名 `subject`，不把 QQ 发送者 ID 发给 StarMoe，再请求 StarMoe 创建有效期 300 秒的一次性票据。响应：
+
+  ```json
+  {
+    "invite": "https://bdon.moe/account?invite=app_xxx#bind=<43位base64url票据>",
+    "ticket": "<同一票据>",
+    "code": "084512",
+    "expiresIn": 300
+  }
+  ```
+
+  `code` 是六位十进制字符串（保留前导零），需与邀请页分开发给用户；前端不得共享或记录链接/码。每个聊天发送者只保留一个有效票据，成功发起的新链接会替换旧票据；StarMoe 侧同一 `app+subject` 也只允许一个待确认票据。`POST /v1/binding-links` 对每个 `(platform, sender)` 在上一个票据仍为 `pending` 时施加最小发起间隔（`BINDING_LINK_COOLDOWN`，默认 30 秒）：间隔内返回 `429 binding_link_rate_limited` + `Retry-After`，不会请求 StarMoe，也不会替换当前有效票据或完成回执；上一个配对已完成或已过期时可直接发起新的配对。返回 `503 binding_links_disabled` 表示配对功能未启用或凭据不完整。账号页的手动 `saves:read` 授权不会生成一次性配对的 `save_link_proofs`，不能用于建立聊天身份与存档的绑定。
+- **`POST /v1/binding-links/status`**：请求体 `{"ticket":"<票据>"}`，仅能查询当前私聊发送者自己的票据。响应：
+
+  ```json
+  {"state":"pending"}
+  {"state":"expired"}
+  {
+    "state": "completed",
+    "results": [
+      {"region":"tw","profileId":"21119987976","slotOrder":1,"isPrimary":true,"status":"imported"},
+      {"region":"jp","profileId":"123456","slotOrder":1,"isPrimary":true,"status":"denied"},
+      {"region":"tw","profileId":"21119987977","status":"limit","isPrimary":false}
+    ]
+  }
+  ```
+
+  用户在同一 StarMoe 通行证的 MoeNotes 账号页勾选自己的已上传存档并输入确认码后，云端向 StarMoe 核验每个已选存档的归属，再自动绑定公开资料并尝试导入存档；最多 5 个存档：
+  - `imported`：绑定成功且当前存档已核验并加密导入；
+  - `bound`：绑定与归属核验成功，但自动导入暂未成功（例如存档下载临时不可用或上传存档尚未就绪），后续查询可重试导入；
+  - `limit`：该区服绑定槽位已达 `MAX_BINDINGS_PER_REGION`，未绑定；
+  - `profile_not_found`：归属核验成功，但对应公开资料不存在或未公开，未创建绑定；用户此前在 MoeNotes 上的存档授权仍然保留，需要自行撤销或在资料可用后重试；
+  - `denied`：归属核验失败或存档与核验目标不一致，未绑定；
+  - `error`：保留给执行期内部错误（当前不会持久化）。
+
+  完成回执在票据有效期内重复查询保持不变，不会重复导入；解绑或票据过期后返回 `expired`。不属于当前发送者的有效票据也返回 `expired`，不会访问上游。错误票据格式返回 `400 invalid_request`。上游不可用/限流/超时映射为 `502/503/504 binding_link_*`；发起过于频繁返回 `429 binding_link_rate_limited`（带 `Retry-After`），保留现有票据供稍后重试。同一持有人在绑定后重新上传存档时，`verify-owner` 返回的 `saveVersion` 会变化；无需重新绑定，下一次私聊查询/组卡会自动检测 stale 并重新导入。
 
 ---
 
 ## 5. 私有接口：属主核验与加密存档
 
-以下接口除 `Authorization: Bearer` 外，**必须**同时携带私聊作用域头（响应均带 `Cache-Control: no-store`）：
+以下接口除 `Authorization: Bearer` 外，**必须**同时携带作用域头（响应均带 `Cache-Control: no-store`）：
 
 ```http
-X-BDON-Platform: bot:<28位十六进制>
+X-BDON-Platform: qq                 # 数值 QQ 发送者使用稳定平台键；旧客户端仍接受 bot:<28位十六进制>
 X-BDON-Sender: <发送者ID>
 X-BDON-Region: tw|jp|en|kr    # 仅 GET /v1/deck/jobs/{jobId} 可省略
-X-BDON-Audience: private      # 群聊或非 private 一律返回 403 proof_required
+X-BDON-Audience: private      # 导入/进度/库存仅 private；save-access 与组卡接口允许 private 或 group
 ```
 
-> **重要**：所有私有接口均要求服务端配置独立属主核验器（`SaveOwnerVerifier`）。当前生产默认未接入核验器，以下接口会统一返回 `403 proof_required`。
+- **私聊专属**：`POST /v1/saves/import`、`GET /v1/inventory/{bindingId}` 要求 `X-BDON-Audience: private`；群聊或 `public` 一律返回 `403 proof_required`。
+- **组卡与资料卡可用群聊**：`GET /v1/bindings/{bindingId}/save-access`、`GET /v1/saves/progression/{bindingId}`、`POST /v1/deck/jobs`、`GET /v1/deck/jobs/{jobId}` 接受 `private` 或 `group`，但始终按 `X-BDON-Sender` 本人校验属主与快照；群聊发起不会放宽存档归属，也不会让其他群成员读取私有摘要。群聊 `progression` 仅用于发送者本人 `/查资料` 资料卡展示存档派生字段。
+
+> **重要**：所有私有接口均要求服务端配置 `SaveOwnerVerifier`。默认 `OWNER_VERIFIER_MODE=disabled` 时返回 `503 owner_verifier_unavailable`，拒绝私有存档访问；配置 `OWNER_VERIFIER_MODE=starmoe` 后，核验器调用 StarMoe `POST /api/open/v1/saves/verify-owner`，要求当前 `app+subject` 持有该游戏账号当前生命周期且仍有效的明确授权，拒绝时返回 `403 proof_required`。`subject` 由聊天平台标识与发送者 ID 经应用密钥 HMAC 得出；轮换 `OPEN_PLATFORM_APP_KEY` 会改变 `subject`，用户需重新配对。StarMoe 授权撤销、存档持有人变更或删除重传都会使旧核验失效。
 
 ### `GET /v1/bindings/{bindingId}/save-access`
 
-校验当前属主状态但不读取或下载存档，返回当前版本锁：
+校验当前属主状态但不读取或下载存档，返回当前版本锁（私聊或群聊组卡均可调用，群聊仍按发送者本人核验）：
 
 ```json
-{"bindingId":1,"region":"tw","profileId":"21119987976","generation":1,"snapshotVersion":0,"proofVersion":"example-revision"}
+{"bindingId":1,"region":"tw","profileId":"21119987976","generation":1,"snapshotVersion":2,"proofVersion":"example-revision","stale":false,"saveVersion":"<64位十六进制sha256>"}
 ```
 
-`snapshotVersion: 0` 表示当前尚无有效快照。
+`snapshotVersion: 0` 表示当前尚无有效快照。`saveVersion` 是 StarMoe `verify-owner` 返回的当前存档内容哈希（旧版核验来源不返回时省略）。同一持有人正常重新上传后授权与 `proofVersion` 不变，但 `saveVersion` 变化；此时 `stale: true` 表示本地加密快照已过期，调用方应先导入再读取（`save-access` 本身不下载）。
 
 ### `POST /v1/saves/import`
 
-请求体 `{"bindingId": 1}`。核验通过后从 Open Platform 下载 gzip 存档、核对 `_player._profileId`、AES-256-GCM 加密入库并推进 `snapshotVersion`，返回 `InventorySummary`（含 `counts`、`memberCardIds`、`topLevelKeys` 等），绝不返回 `_player` 原文。
+请求体 `{"bindingId": 1}`。核验通过后从 Open Platform 下载 gzip 存档、核对 `_player._profileId` 与 `verify-owner` 的 `downloadAccountId` 一致、核对解压后 JSON 的 SHA-256 与 `saveVersion` 一致（若核验来源返回版本）、AES-256-GCM 加密入库并推进 `snapshotVersion`，返回 `InventorySummary`（含 `counts`、`memberCardIds`、`topLevelKeys` 等），绝不返回 `_player` 原文。`save_imports.source_version` 记录本次导入对应的来源版本；版本未变时不会自动重复下载。
 
 ### `GET /v1/inventory/{bindingId}`
 
-返回当前已核验快照的 `InventorySummary`（不读取密文）；无可用快照返回 `404 not_found`。
+返回当前已核验快照的 `InventorySummary`（不读取密文）；无可用快照返回 `404 not_found`。若来源版本已变化（stale），会先自动重新下载并更新快照，再返回新摘要。
 
 ### `GET /v1/saves/progression/{bindingId}?autoImport=1&refresh=0`
 
-在内存中解密存档并提取角色经验、歌曲通关/FC/AP、高分评级与激奏进度摘要（供前端渲染 1160×688 资料卡与歌曲进度页）。`autoImport=1` 且无可用快照时自动触发导入；`refresh=1` 强制重新拉取。
+在内存中解密存档并提取角色经验、歌曲通关/FC/AP、高分评级、激奏进度与当前编队摘要（`deck`：`name`、`memberCardIds`、`supportCardIds`、`leaderMemberCardId`、`source`，供前端渲染 1160×688 资料卡、歌曲进度页及活动卡组接口不可用时的当前编队兜底）；接受私聊或群聊作用域，群聊仍按发送者本人属主核验与快照校验。`autoImport=1` 时，无可用快照**或**来源版本已变化（stale）会自动触发导入；`refresh=1` 强制重新拉取。`autoImport=0` 且快照 stale 时拒绝返回旧数据（`403 proof_required`），需更新快照后重试。
 
 ---
 
-## 6. 组卡接口（Haneoka）
+## 6. 组卡接口（ournotes-deck）
 
 ### `GET /v1/deck/catalog/{region}`
 
-代理 `haneoka-worker` 的 `/v1/catalog/{intl|jp}`（缓存 1 小时），返回 `events`、`musics`、`challengeMusics`、`memberCards`、`supportCards`、`characters`、`bands`。未配置 `HANEOKA_WORKER_URL` 时返回 `503 not_configured`。
+代理 `ournotes-deck-worker` 的 `/v1/catalog/{intl|jp}`（缓存 1 小时），返回 `events`、`musics`、`challengeMusics`、`memberCards`、`supportCards`、`characters`、`bands`。未配置 `HANEOKA_WORKER_URL`（兼容变量名，指向 ournotes-deck worker）时返回 `503 not_configured`。
 
 ### `POST /v1/deck/jobs`
 
-需要私聊作用域与当前已核验的存档快照（`snapshotVersion > 0`）：
+需要私聊或群聊（`group`）作用域与当前已核验的存档快照（`snapshotVersion > 0`）；若来源版本已变化，创建任务前会自动重新导入当前存档并固定新快照（群聊同样按发送者本人授权）。群聊结果由前端发送到群内，导入存档仍需私聊：
 
 ```json
 {
@@ -220,16 +274,24 @@ X-BDON-Audience: private      # 群聊或非 private 一律返回 403 proof_requ
 | `challenge` | 挑战曲冲榜 | `eventId` + `songId` 或 `challengeMusicId` |
 | `challengePoints` / `cp` | 每局挑战点数 | `eventId` + `songId` |
 | `challengeSkip` | 挑战 Skip（消耗 CP） | `challengeMusicId` + `consumption` |
+| `skip` | 跳过演出（可带 `metric`：`eventItems` / `challengePoints` 等） | `songId` + 对应 `metric` |
+| `freeLive` | 自由 Live（可带 `metric`） | `songId` |
+| `missionLive` | 单人 Mission（可带 `metric`） | `songId` |
+| `challengeLive` | 挑战 Live（可带 `metric`） | `challengeMusicId` |
 
-成功入队返回 `202` 与任务元信息（`status: "queued"`）；队列满返回 `429 deck_queue_full` + `Retry-After: 5`；未配置 worker 返回 `status: "unavailable"`。
+`goal` 还可带 `play`（`greatFraction` / `justFraction` / `goodFraction` / `badFraction` / `missFraction` / `missEvery` / `frameRate` / `cumulativeTiming`；带 `missEvery` 时适配层会补 `kind: "pattern"`，非撃奏场地自动丢弃 `justFraction`）、`room`（`mode` / `players` / `othersAverageScore`）、`rank` / `ranks` 与卡牌约束（`leader` / `includeMembers` / `excludeMembers` / `includeSnaps` / `excludeSnaps` / `noSnaps` / `bindings` / `minMissionMembers`）。`timeLimitMs` 范围 1000–120000。
+
+成功入队返回 `202` 与任务元信息（`status: "queued"`）；队列满返回 `429 deck_queue_full` + `Retry-After: 5`；同一发送者运行中/排队中任务达到 `DECK_MAX_PENDING_PER_USER`（默认 `4`）时返回 `429 deck_user_limit` + `Retry-After: 5`；未配置 worker 返回 `status: "unavailable"`。
 
 ### `GET /v1/deck/jobs/{jobId}`
 
-校验发送者、绑定代次、快照及证明版本一致后返回任务状态（`queued` / `running` / `done` / `failed` / `unavailable`），版本不匹配返回 `403 proof_required`。完成时 `result` 中固定携带 Haneoka 署名：
+校验发送者、绑定代次、快照及证明版本一致后返回任务状态（`queued` / `running` / `done` / `failed` / `unavailable`）；支持私聊或群聊（`group`）作用域，版本不匹配或来源存档版本已变化（stale）返回 `403 proof_required`。完成时 `result` 中固定携带 ournotes-deck 署名与引擎元数据（`engine.name` / `version` / `commit` / `source` / `wasmSha256`）：
 
 ```json
-"attribution": "Team-building algorithm from Haneoka — https://haneoka.org"
+"attribution": "Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck"
 ```
+
+`result.result` 保留证明与候选细节：`proven` / `exitReason` / `elapsedMs` / `lowerBound` / `upperBound` / `aggregation` / `goalKind` / `metric` / `levels` / `coverage` / `play`，以及 `teams[]` 的 `rank` / `rankCertified` / `power` / `score` / `payoff` / `payoffExact` / `interval` / `payoffInterval` / `bonusPercent` / `layout` / `song` / `aggregate` / `orders` / `bestOrder` / `levels` / `eventRewards`。插件据此展示“已证明最优 / 当前最优（未证明）”、上下界差距、技能发动顺序、编成差异与多曲明细；`cards` 提供每张卡的等级/卡阶/技能等级用于结果图。
 
 ---
 

@@ -20,6 +20,7 @@ type fakeProvider struct {
 	rankingJSON  []byte
 	saveGzip     []byte
 	err          error
+	saveHook     func(context.Context, string, string) ([]byte, error)
 	profileHits  int
 	saveHits     int
 	rankingHits  int
@@ -71,8 +72,11 @@ func (f *fakeProvider) ProfileCard(context.Context, string, string, int) ([]byte
 	return []byte("\x89PNG\r\n\x1a\n"), nil
 }
 
-func (f *fakeProvider) Save(context.Context, string, string) ([]byte, error) {
+func (f *fakeProvider) Save(ctx context.Context, region, accountID string) ([]byte, error) {
 	f.saveHits++
+	if f.saveHook != nil {
+		return f.saveHook(ctx, region, accountID)
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -326,7 +330,7 @@ func TestDeckJobWithWorker(t *testing.T) {
 			"_player": map[string]any{"_profileId": 21119987976, "_memberCards": []any{map[string]any{"_masterId": 1}}},
 		}),
 	}
-	worker := newFakeWorker(t, `{"status":"ok","attribution":"Team-building algorithm from Haneoka — https://haneoka.org","result":{"teams":[{"power":123}]},"player":{"_private":"fixture-internal-only"}}`)
+	worker := newFakeWorker(t, `{"status":"ok","attribution":"Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck","result":{"teams":[{"power":123}]},"player":{"_private":"fixture-internal-only"}}`)
 	defer worker.Close()
 	cfg := testConfig(t)
 	cfg.HaneokaWorkerURL = worker.URL
@@ -352,7 +356,7 @@ func TestDeckJobWithWorker(t *testing.T) {
 		}
 		if current.Status == "done" {
 			if !bytes.Contains(current.Result, []byte(`"power":123`)) ||
-				!bytes.Contains(current.Result, []byte("Team-building algorithm from Haneoka")) ||
+				!bytes.Contains(current.Result, []byte("Deck search by ournotes-deck")) ||
 				bytes.Contains(current.Result, []byte("fixture-internal-only")) {
 				t.Fatal("worker envelope lost its compact result/attribution or retained echoed inventory")
 			}
@@ -435,6 +439,9 @@ func TestSaveProgressionAutoImportAndExtract(t *testing.T) {
 	if prog.TopHighScoreRatings["100001"] != 125 || prog.SongHighScoreRatings["100001"] != 120 {
 		t.Fatalf("unexpected ratings: top=%+v song=%+v", prog.TopHighScoreRatings, prog.SongHighScoreRatings)
 	}
+	if prog.HighScores["100001"] != 900000 {
+		t.Fatalf("nested difficulty high score was dropped: %+v", prog.HighScores)
+	}
 	if len(prog.MemberCards) != 1 || prog.MemberCards[0].Awake != 2 {
 		t.Fatalf("unexpected memberCards: %+v", prog.MemberCards)
 	}
@@ -459,22 +466,103 @@ func TestProfilesCanonicalizesAccountOrder(t *testing.T) {
 	svc, _ := newTestService(t, fake)
 	ctx := context.Background()
 
-	if _, err := svc.Profiles(ctx, "tw", []string{"200", "100", "200"}); err != nil {
+	if _, err := svc.Profiles(ctx, "tw", []string{"20000000002", "20000000001", "20000000002"}); err != nil {
 		t.Fatal(err)
 	}
 	if len(fake.profileCalls) != 1 {
 		t.Fatalf("upstream calls = %d, want 1", len(fake.profileCalls))
 	}
 	got := fake.profileCalls[0]
-	if len(got) != 2 || got[0] != "100" || got[1] != "200" {
-		t.Fatalf("upstream got %v, want [100 200]", got)
+	if len(got) != 2 || got[0] != "20000000001" || got[1] != "20000000002" {
+		t.Fatalf("upstream got %v, want [20000000001 20000000002]", got)
 	}
 
 	// A reversed request must hit the same cache entry, not call upstream again.
-	if _, err := svc.Profiles(ctx, "tw", []string{"100", "200"}); err != nil {
+	if _, err := svc.Profiles(ctx, "tw", []string{"20000000001", "20000000002"}); err != nil {
 		t.Fatal(err)
 	}
 	if len(fake.profileCalls) != 1 {
 		t.Fatalf("reversed order should reuse cache, upstream calls = %d", len(fake.profileCalls))
 	}
+}
+
+func TestProfilesRejectsPathTraversalAndInvalidIDs(t *testing.T) {
+	fake := &fakeProvider{}
+	svc, _ := newTestService(t, fake)
+	ctx := context.Background()
+	for _, bad := range []string{"../../../saves/intl/21119987976", "21119987976/../x", "abc", "0"} {
+		_, err := svc.Profiles(ctx, "tw", []string{bad})
+		var validation *ValidationError
+		if !errors.As(err, &validation) || validation.Field != "accountIds" {
+			t.Fatalf("accountId %q: expected validation error, got %v", bad, err)
+		}
+	}
+	if len(fake.profileCalls) != 0 {
+		t.Fatalf("invalid ids reached upstream: %v", fake.profileCalls)
+	}
+}
+
+func TestPlayerIDRejectsDotSegments(t *testing.T) {
+	fake := &fakeProvider{}
+	svc, _ := newTestService(t, fake)
+	ctx := context.Background()
+	for _, bad := range []string{"..", ".", "a/b", "a%2Fb", "a\\b"} {
+		if _, err := svc.Favorites(ctx, "tw", bad); err == nil {
+			t.Fatalf("Favorites accepted invalid playerId %q", bad)
+		}
+		if _, err := svc.EventDeck(ctx, "tw", 42, bad); err == nil {
+			t.Fatalf("EventDeck accepted invalid playerId %q", bad)
+		}
+	}
+}
+
+func TestNormalizeProfileRejectsDoubleHash(t *testing.T) {
+	if _, _, err := normalizeProfile("tw", "##21119987976"); err == nil {
+		t.Fatal("double # must be rejected")
+	}
+	r, id, err := normalizeProfile("tw", " #21119987976 ")
+	if err != nil || r != "tw" || id != "21119987976" {
+		t.Fatalf("normalizeProfile = %q %q %v", r, id, err)
+	}
+}
+
+func TestRebindingPreservesMetadataOnTransientProfileFailure(t *testing.T) {
+	fake := &fakeProvider{profileJSON: []byte(`{"playerProfile":{"id":"player-1","profileId":"21119987976","name":"Tomori"}}`)}
+	svc, _ := newTestService(t, fake)
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	binding, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", "21119987976")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binding.PlayerID != "player-1" || binding.DisplayName != "Tomori" {
+		t.Fatalf("initial metadata missing: %+v", binding)
+	}
+	fake.err = errors.New("temporary upstream failure")
+	updated, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", "21119987976")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.PlayerID != "player-1" || updated.DisplayName != "Tomori" {
+		t.Fatalf("transient profile failure wiped metadata: %+v", updated)
+	}
+}
+
+func TestParsePlayerRejectsTrailingData(t *testing.T) {
+	raw := gzipRaw(t, []byte(`{"_player":{"_profileId":21119987976}} trailing`))
+	if _, _, err := parsePlayer(raw); !errors.Is(err, ErrSaveFormat) {
+		t.Fatalf("trailing data error=%v, want ErrSaveFormat", err)
+	}
+}
+
+func gzipRaw(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
