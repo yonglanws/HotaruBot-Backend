@@ -24,7 +24,7 @@ func (g *Gateway) Profile(ctx context.Context, region, profileID string) (json.R
 }
 
 func (g *Gateway) Profiles(ctx context.Context, region string, accountIDs []string) (json.RawMessage, error) {
-	body, err := g.get(ctx, "/v1/"+region+"/profiles/"+strings.Join(accountIDs, ","), nil, "application/json")
+	body, err := g.get(ctx, "/v1/"+region+"/profiles/"+joinEscaped(accountIDs), nil, "application/json")
 	return json.RawMessage(body), err
 }
 
@@ -71,6 +71,15 @@ func joinInts(values []int) string {
 	parts := make([]string, 0, len(values))
 	for _, v := range values {
 		parts = append(parts, strconv.Itoa(v))
+	}
+	return strings.Join(parts, ",")
+}
+
+// joinEscaped escapes each comma-separated path segment independently.
+func joinEscaped(values []string) string {
+	parts := make([]string, 0, len(values))
+	for _, v := range values {
+		parts = append(parts, url.PathEscape(v))
 	}
 	return strings.Join(parts, ",")
 }

@@ -79,6 +79,21 @@ func TestRPSRejectsInvalidValues(t *testing.T) {
 	if _, err := Load(); err == nil {
 		t.Fatal("expected an error for a negative GATEWAY_RPS")
 	}
+	for _, value := range []string{"NaN", "Inf", "+Inf", "-Inf"} {
+		baseEnv(t)
+		t.Setenv("UPSTREAM_RPS", value)
+		if _, err := Load(); err == nil {
+			t.Fatalf("expected an error for UPSTREAM_RPS=%s", value)
+		}
+	}
+}
+
+func TestNegativeDeckJobKeepRejected(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("DECK_JOB_KEEP", "-1")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected an error for a negative DECK_JOB_KEEP")
+	}
 }
 
 func TestRankingDefaultsDisabled(t *testing.T) {
@@ -127,5 +142,23 @@ func TestRankingConfig(t *testing.T) {
 	}
 	if cfg.RankingClientTimeout != 3*time.Second || cfg.RankingCacheTTLLine != 7*time.Second {
 		t.Fatalf("durations: %v/%v", cfg.RankingClientTimeout, cfg.RankingCacheTTLLine)
+	}
+}
+
+func TestCloudAPIKeyRequiredUnlessDevOverride(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("CLOUD_API_KEY", "")
+	t.Setenv("ALLOW_DEV_API_KEY", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected empty CLOUD_API_KEY without ALLOW_DEV_API_KEY to fail startup")
+	}
+
+	t.Setenv("ALLOW_DEV_API_KEY", "1")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("expected ALLOW_DEV_API_KEY=1 to permit fallback: %v", err)
+	}
+	if cfg.APIKey != "dev-key-change-me" {
+		t.Fatalf("unexpected fallback key: %q", cfg.APIKey)
 	}
 }

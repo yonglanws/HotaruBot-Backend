@@ -258,3 +258,36 @@ func TestInFlightImportRequiresCurrentBinding(t *testing.T) {
 		})
 	}
 }
+
+func TestCanonicalQQBindingUsesLegacyProofPlatform(t *testing.T) {
+	const profile = "21111111118"
+	const legacyPlatform = "bot:df317a28b36e35c7d75a79d881f0"
+	fake := &fakeProvider{
+		profileJSON: []byte(`{"playerProfile":{"id":"public-player","name":"Public"}}`),
+		saveGzip: gzipJSON(t, map[string]any{"_player": map[string]any{
+			"_profileId": 21111111118, "_name": "Save", "_memberCards": []any{},
+		}}),
+	}
+	grant := model.SaveOwnerGrant{
+		Subject: model.SaveOwnerSubject{AppID: fixtureApp, Platform: legacyPlatform,
+			Sender: "1000000001", Region: "tw", ProfileID: profile},
+		DownloadAccountID: profile, ProofVersion: "legacy-proof",
+	}
+	svc, _ := newTestService(t, fake, grant)
+	ctx := WithRequestScope(t.Context(), model.RequestScope{
+		Platform: model.CanonicalQQPlatform, Sender: "1000000001", Region: "tw", Audience: "private",
+	})
+	binding, err := svc.CreateBinding(ctx, model.CanonicalQQPlatform, "1000000001", "tw", profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.store.SetBindingProofPlatform(ctx, binding.ID, legacyPlatform); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ImportSave(ctx, binding.ID); err != nil {
+		t.Fatalf("canonical binding with legacy proof platform failed: %v", err)
+	}
+	if _, err := svc.SaveProgression(ctx, binding.ID, false, false); err != nil {
+		t.Fatalf("progression with legacy proof platform failed: %v", err)
+	}
+}

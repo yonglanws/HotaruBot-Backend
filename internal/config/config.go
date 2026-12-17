@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -81,13 +83,17 @@ type Config struct {
 	OwnerVerifierMockProofVersion string
 
 	MaxBindingsPerRegion int
+	BindingLinkCooldown  time.Duration
 
-	HaneokaWorkerURL   string
-	HaneokaWorkerToken string
-	DeckMaxConcurrent  int
-	DeckQueueSize      int
-	DeckJobTTL         time.Duration
-	DeckJobKeep        int
+	// Legacy names retained for deployment compatibility; they point at the
+	// ournotes-deck worker.
+	HaneokaWorkerURL      string
+	HaneokaWorkerToken    string
+	DeckMaxConcurrent     int
+	DeckQueueSize         int
+	DeckMaxPendingPerUser int
+	DeckJobTTL            time.Duration
+	DeckJobKeep           int
 
 	LogLevel string
 }
@@ -106,7 +112,7 @@ func Load() (Config, error) {
 		OpenPlatformBase:              strings.TrimRight(env("OPEN_PLATFORM_BASE", "https://passport.bdon.moe/api/open/v1"), "/"),
 		OpenPlatformAppKey:            env("OPEN_PLATFORM_APP_KEY", ""),
 		OpenPlatformClientID:          env("OPEN_PLATFORM_CLIENT_ID", ""),
-		OpenPlatformInvite:            env("OPEN_PLATFORM_INVITE", "https://bdon.moe/open-platform"),
+		OpenPlatformInvite:            strings.TrimRight(env("OPEN_PLATFORM_INVITE", ""), "/"),
 		UpstreamMode:                  strings.ToLower(env("UPSTREAM_MODE", "hybrid")),
 		UpstreamTimeout:               envDuration("UPSTREAM_TIMEOUT", 12*time.Second),
 		UpstreamMaxConcurrency:        envInt("UPSTREAM_MAX_CONCURRENCY", 8),
@@ -134,10 +140,12 @@ func Load() (Config, error) {
 		OwnerVerifierMockAccountID:    env("OWNER_VERIFIER_MOCK_ACCOUNT_ID", ""),
 		OwnerVerifierMockProofVersion: env("OWNER_VERIFIER_MOCK_PROOF_VERSION", "mock-v1"),
 		MaxBindingsPerRegion:          envInt("MAX_BINDINGS_PER_REGION", 5),
+		BindingLinkCooldown:           envDuration("BINDING_LINK_COOLDOWN", 30*time.Second),
 		HaneokaWorkerURL:              strings.TrimRight(env("HANEOKA_WORKER_URL", ""), "/"),
 		HaneokaWorkerToken:            env("HANEOKA_WORKER_TOKEN", ""),
 		DeckMaxConcurrent:             envInt("DECK_MAX_CONCURRENT", 2),
 		DeckQueueSize:                 envInt("DECK_QUEUE_SIZE", 0),
+		DeckMaxPendingPerUser:         envInt("DECK_MAX_PENDING_PER_USER", 4),
 		DeckJobTTL:                    envDuration("DECK_JOB_TTL", 7*24*time.Hour),
 		DeckJobKeep:                   envInt("DECK_JOB_KEEP", 20),
 		LogLevel:                      strings.ToLower(env("LOG_LEVEL", "info")),
@@ -147,11 +155,18 @@ func Load() (Config, error) {
 		cfg.DBPath = filepath.Join(cfg.DataDir, "ournotes.db")
 	}
 	if cfg.APIKey == "" {
-		cfg.APIKey = "dev-key-change-me"
-		slog.Warn("CLOUD_API_KEY is empty; using the development key", "key", cfg.APIKey)
+		if envBool("ALLOW_DEV_API_KEY", false) {
+			cfg.APIKey = "dev-key-change-me"
+			slog.Warn("CLOUD_API_KEY is empty; development fallback enabled via ALLOW_DEV_API_KEY")
+		} else {
+			return cfg, fmt.Errorf("CLOUD_API_KEY is required (set ALLOW_DEV_API_KEY=1 only for local development)")
+		}
 	}
 	if cfg.UpstreamMaxConcurrency < 1 {
 		cfg.UpstreamMaxConcurrency = 1
+	}
+	if cfg.DeckJobKeep < 0 {
+		return cfg, fmt.Errorf("DECK_JOB_KEEP must not be negative (got %d)", cfg.DeckJobKeep)
 	}
 	// Rate limits are resolved strictly: a typo must fail startup instead of
 	// silently leaving the limiter disabled.
@@ -193,10 +208,25 @@ func Load() (Config, error) {
 	if cfg.OwnerVerifierMode == "" {
 		cfg.OwnerVerifierMode = "disabled"
 	}
+	// Older deployment templates sent players to the developer console.
+	if cfg.OpenPlatformInvite == "" || cfg.OpenPlatformInvite == "https://bdon.moe/open-platform" {
+		cfg.OpenPlatformInvite = "https://bdon.moe/account"
+	}
 	switch cfg.OwnerVerifierMode {
 	case "disabled", "http", "mock":
+	case "starmoe":
+		if cfg.OpenPlatformClientID == "" {
+			return cfg, fmt.Errorf("OPEN_PLATFORM_CLIENT_ID is required for OWNER_VERIFIER_MODE=starmoe")
+		}
+		if cfg.OpenPlatformAppKey == "" || cfg.OpenPlatformBase == "" {
+			return cfg, fmt.Errorf("OPEN_PLATFORM_APP_KEY and OPEN_PLATFORM_BASE are required for OWNER_VERIFIER_MODE=starmoe")
+		}
+		u, err := url.Parse(cfg.OpenPlatformInvite)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.ContainsAny(cfg.OpenPlatformInvite, "?#") {
+			return cfg, fmt.Errorf("OPEN_PLATFORM_INVITE must be an HTTPS account page without credentials, query or fragment")
+		}
 	default:
-		return cfg, fmt.Errorf("OWNER_VERIFIER_MODE must be disabled, http or mock (got %q)", cfg.OwnerVerifierMode)
+		return cfg, fmt.Errorf("OWNER_VERIFIER_MODE must be disabled, starmoe, http or mock")
 	}
 	if cfg.OwnerVerifierMode == "http" && cfg.OwnerVerifierBase == "" {
 		return cfg, fmt.Errorf("OWNER_VERIFIER_BASE is required for OWNER_VERIFIER_MODE=http")
@@ -255,8 +285,8 @@ func overrideRPS(key string, fallback float64) (float64, error) {
 		return fallback, nil
 	}
 	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil {
-		return 0, fmt.Errorf("%s must be a number (got %q)", key, raw)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("%s must be a finite number (got %q)", key, raw)
 	}
 	if v < 0 {
 		return 0, fmt.Errorf("%s must not be negative (got %v)", key, v)

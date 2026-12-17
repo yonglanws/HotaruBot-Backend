@@ -28,7 +28,7 @@ func (o *OpenPlatform) Profile(ctx context.Context, region, profileID string) (j
 }
 
 func (o *OpenPlatform) Profiles(ctx context.Context, region string, accountIDs []string) (json.RawMessage, error) {
-	body, err := o.get(ctx, o.moenotesPath(region)+"/profiles/"+strings.Join(accountIDs, ","), nil, "application/json")
+	body, err := o.get(ctx, o.moenotesPath(region)+"/profiles/"+joinEscaped(accountIDs), nil, "application/json")
 	return json.RawMessage(body), err
 }
 

@@ -59,6 +59,8 @@ func TestLoadConfigRejectsBadValues(t *testing.T) {
 		val  string
 	}{
 		{"bad rps", "RANKING_MAX_RPS", "abc"},
+		{"nan rps", "RANKING_MAX_RPS", "NaN"},
+		{"inf rps", "RANKING_MAX_RPS", "+Inf"},
 		{"zero rps", "RANKING_MAX_RPS", "0"},
 		{"bad upstream mode", "RANKING_UPSTREAM_MODE", "direct"},
 		{"bad workers", "RANKING_SAMPLE_WORKERS", "0"},

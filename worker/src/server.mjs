@@ -14,6 +14,7 @@ const AUTH_ERRORS = {
   unknown_challenge: 400,
   challenge_song_required: 400,
   dataset_unavailable: 503,
+  unavailable: 503,
   busy: 429,
   timeout: 504,
   worker_failed: 502,
@@ -73,14 +74,35 @@ const pool = new Pool({
   size: config.concurrency,
   jobGraceMs: config.jobGraceMs,
   maxQueue: config.maxQueue,
+  maxQueueBytes: config.maxQueueBytes,
 });
 
 const meta = {};
-const metaPromise = Promise.allSettled(
-  config.datasets.map(async (line) => {
-    meta[line] = await loadMusicMeta(line, config);
-  })
-);
+const metaPromises = {};
+for (const line of config.datasets) {
+  metaPromises[line] = loadMusicMeta(line, config).then((value) => {
+    meta[line] = value;
+    return value;
+  });
+}
+const metaPromise = Promise.allSettled(Object.values(metaPromises));
+
+let shuttingDown = false;
+
+function safeTimeLimit(payload) {
+  const raw =
+    payload && typeof payload === "object" && !Array.isArray(payload)
+      ? payload.goal?.timeLimitMs
+      : undefined;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return Math.min(120_000, Math.max(1_000, Math.trunc(raw)));
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    const parsed = Number(raw.trim());
+    if (Number.isFinite(parsed)) return Math.min(120_000, Math.max(1_000, parsed));
+  }
+  return 20_000;
+}
 
 function enrichedCatalog(line) {
   const catalog = pool.catalog(line);
@@ -108,11 +130,24 @@ function enrichedCatalog(line) {
 const server = http.createServer(async (req, res) => {
   const requestId = crypto.randomUUID();
   const started = Date.now();
-  const url = new URL(req.url ?? "/", "http://localhost");
-  const path = url.pathname;
+  let path = "";
   let status = 500;
 
   try {
+    let url;
+    try {
+      url = new URL(req.url ?? "/", "http://localhost");
+    } catch {
+      status = 400;
+      writeError(res, status, "invalid_request", "invalid request target", requestId);
+      return;
+    }
+    path = url.pathname;
+    if (shuttingDown) {
+      status = 503;
+      writeError(res, status, "unavailable", "worker is shutting down", requestId);
+      return;
+    }
     if (path === "/healthz" && req.method === "GET") {
       const state = pool.status();
       status = state.ready > 0 ? 200 : 503;
@@ -148,11 +183,17 @@ const server = http.createServer(async (req, res) => {
     const catalogMatch = /^\/v1\/catalog\/([a-z]+)$/.exec(path);
     if (catalogMatch && req.method === "GET") {
       const line = catalogMatch[1];
-      await metaPromise;
+      if (!config.datasets.includes(line)) {
+        status = 404;
+        writeError(res, status, "dataset_unavailable", `dataset ${line} is not configured`, requestId);
+        return;
+      }
+      const pendingMeta = metaPromises[line];
+      if (pendingMeta) await pendingMeta.catch(() => {});
       const catalog = enrichedCatalog(line);
       if (!catalog) {
-        status = 404;
-        writeError(res, status, "dataset_unavailable", `dataset ${line} is not loaded`, requestId);
+        status = 503;
+        writeError(res, status, "dataset_unavailable", `dataset ${line} is not loaded yet`, requestId);
         return;
       }
       status = 200;
@@ -161,19 +202,24 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (path === "/v1/recommend" && req.method === "POST") {
+      const declaredLength = Number(req.headers["content-length"]);
+      if (Number.isFinite(declaredLength) && declaredLength > config.maxBodyBytes) {
+        status = 413;
+        writeError(res, status, "invalid_request", "cannot read JSON body: request body too large", requestId);
+        return;
+      }
       let payload;
+      let bodyLength = 0;
       try {
         const body = await readBody(req, config.maxBodyBytes);
+        bodyLength = body.length;
         payload = JSON.parse(body.toString("utf8"));
       } catch (error) {
         status = error.code === "too_large" ? 413 : 400;
         writeError(res, status, "invalid_request", `cannot read JSON body: ${error.message}`, requestId);
         return;
       }
-      const requested = Number(payload?.goal?.timeLimitMs ?? 20_000);
-      const timeLimitMs = Number.isFinite(requested)
-        ? Math.min(120_000, Math.max(1_000, requested))
-        : 20_000;
+      const timeLimitMs = safeTimeLimit(payload);
       const controller = new AbortController();
       const socket = req.socket;
       // IncomingMessage can close after a normal upload. Watch the response, or
@@ -184,7 +230,7 @@ const server = http.createServer(async (req, res) => {
       closeTarget.once("close", onClose);
       try {
         if (disconnected()) onClose();
-        const result = await pool.submit(payload, timeLimitMs, controller.signal);
+        const result = await pool.submit(payload, timeLimitMs, controller.signal, bodyLength);
         status = disconnected() ? 499 : 200;
         if (status === 200) writeJson(res, status, result, requestId);
       } catch (error) {
@@ -201,7 +247,7 @@ const server = http.createServer(async (req, res) => {
   } catch (error) {
     if (error instanceof PoolError) {
       status = AUTH_ERRORS[error.code] ?? 500;
-      writeError(res, status, error.code, error.message, requestId);
+      writeError(res, status, error.code, error.message, requestId, error.field ?? null);
     } else {
       status = 500;
       log("error", "request failed", { requestId, error: error?.stack || String(error) });
@@ -218,11 +264,21 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.on("close", () => {
+  void pool.close();
+});
+
+server.on("clientError", (_error, socket) => {
+  if (socket.writable) {
+    socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+  }
+});
+
 await new Promise((resolve, reject) => {
   server.once("error", reject);
   server.listen(config.listen.port, config.listen.host, resolve);
 });
-log("info", "haneoka worker listening", {
+log("info", "ournotes-deck worker listening", {
   address: `${config.listen.host}:${config.listen.port}`,
   concurrency: config.concurrency,
   dataDir: config.dataDir,
@@ -246,9 +302,17 @@ metaPromise.then((results) => {
 });
 
 async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   log("info", "shutting down", { signal });
-  server.close();
+  const serverClosed = new Promise((resolve) => server.close(() => resolve()));
+  server.closeIdleConnections?.();
   await pool.close();
+  server.closeIdleConnections?.();
+  const forceTimer = setTimeout(() => server.closeAllConnections?.(), 2000);
+  forceTimer.unref?.();
+  await serverClosed;
+  clearTimeout(forceTimer);
   process.exit(0);
 }
 process.on("SIGINT", () => shutdown("SIGINT"));

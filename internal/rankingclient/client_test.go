@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -211,5 +212,133 @@ func TestSuccessResetsTheFailureStreak(t *testing.T) {
 	}
 	if calls.Load() != 6 {
 		t.Fatalf("circuit opened despite the successful probes: %d", calls.Load())
+	}
+}
+
+func TestOversizedResponseReturnsTooLargeError(t *testing.T) {
+	oversized := strings.Repeat("a", int(maxBody)+128)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":"` + oversized + `"}`))
+	}))
+	defer server.Close()
+	client := New(server.URL, "key", "", time.Second)
+	_, err := client.Get(context.Background(), "/v1/events/tw", nil)
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) {
+		t.Fatalf("expected upstream error, got %v", err)
+	}
+	if upstreamErr.Status != http.StatusBadGateway || upstreamErr.Code != "ranking_response_too_large" {
+		t.Fatalf("unexpected error: %+v", upstreamErr)
+	}
+}
+
+func TestAdminWithoutKeyDoesNotOpenCircuit(t *testing.T) {
+	client := New("http://127.0.0.1:1", "key", "", time.Second)
+	for i := 0; i < breakerFailures+2; i++ {
+		_, err := client.PostAdmin(context.Background(), "/v1/admin/events/import", []byte(`{}`))
+		var upstreamErr *upstream.Error
+		if !errors.As(err, &upstreamErr) || upstreamErr.Code != "ranking_admin_not_configured" {
+			t.Fatalf("call %d: got %v", i+1, err)
+		}
+	}
+	if stats := client.Stats(); stats.CircuitOpen {
+		t.Fatalf("admin configuration error opened the circuit: %+v", stats)
+	}
+}
+
+func TestHalfOpenAllowsOnlyOneProbe(t *testing.T) {
+	var calls atomic.Int64
+	probeStarted := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		call := calls.Add(1)
+		if call <= breakerFailures {
+			http.Error(w, `{"error":{"code":"boom"}}`, http.StatusInternalServerError)
+			return
+		}
+		if call == breakerFailures+1 {
+			close(probeStarted)
+			<-releaseProbe
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+	client := New(server.URL, "key", "", 2*time.Second)
+	for i := 0; i < breakerFailures; i++ {
+		if _, err := client.Get(context.Background(), "/v1/events/tw", nil); err == nil {
+			t.Fatalf("failure %d unexpectedly succeeded", i+1)
+		}
+	}
+	client.mu.Lock()
+	client.openUntil = time.Now().Add(-time.Second)
+	client.mu.Unlock()
+
+	probeDone := make(chan error, 1)
+	go func() {
+		_, err := client.Get(context.Background(), "/v1/events/tw", nil)
+		probeDone <- err
+	}()
+	select {
+	case <-probeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("half-open probe did not start")
+	}
+	if _, err := client.Get(context.Background(), "/v1/events/tw", nil); err == nil {
+		t.Fatal("concurrent call bypassed the half-open probe gate")
+	}
+	close(releaseProbe)
+	if err := <-probeDone; err != nil {
+		t.Fatalf("probe failed: %v", err)
+	}
+	if _, err := client.Get(context.Background(), "/v1/events/tw", nil); err != nil {
+		t.Fatalf("circuit did not close after a successful probe: %v", err)
+	}
+	if calls.Load() != breakerFailures+2 {
+		t.Fatalf("upstream calls: %d", calls.Load())
+	}
+}
+
+func TestDefinitiveResponseResetsFailureStreak(t *testing.T) {
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch calls.Add(1) {
+		case 1, 2, 4, 5:
+			http.Error(w, `{"error":{"code":"boom"}}`, http.StatusInternalServerError)
+		case 3:
+			http.Error(w, `{"error":{"code":"event_not_found"}}`, http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	client := New(server.URL, "key", "", time.Second)
+	for i := 0; i < 5; i++ {
+		_, _ = client.Get(context.Background(), "/v1/events/tw", nil)
+	}
+	if stats := client.Stats(); stats.CircuitOpen {
+		t.Fatalf("definitive response did not reset the failure streak: %+v", stats)
+	}
+	if calls.Load() != 5 {
+		t.Fatalf("calls = %d, want 5 (breaker opened early)", calls.Load())
+	}
+}
+
+func TestRankingClientDoesNotFollowRedirects(t *testing.T) {
+	var redirected atomic.Int64
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirected.Add(1)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer target.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusFound)
+	}))
+	defer server.Close()
+	client := New(server.URL, "key", "", time.Second)
+	_, err := client.Get(context.Background(), "/v1/events/tw", nil)
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) || upstreamErr.Status != http.StatusBadGateway {
+		t.Fatalf("redirect returned %v, want mapped 502", err)
+	}
+	if redirected.Load() != 0 {
+		t.Fatalf("ranking client followed redirect and forwarded bearer: hits=%d", redirected.Load())
 	}
 }

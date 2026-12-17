@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"time"
 
 	"hotarubot-backend/ournotes-cloud/internal/model"
 	"hotarubot-backend/ournotes-cloud/internal/store"
@@ -12,6 +13,17 @@ import (
 )
 
 var ErrProofRequired = errors.New("save owner proof is required")
+
+// OwnerVerifierRateLimitError means the verifier rejected the check because
+// the upstream quota or rate limit was exhausted. It is distinct from the
+// verifier being disabled or unreachable so callers can retry later.
+type OwnerVerifierRateLimitError struct {
+	RetryAfter time.Duration
+}
+
+func (e *OwnerVerifierRateLimitError) Error() string {
+	return "save owner verifier is rate limited"
+}
 
 type requestScopeKey struct{}
 
@@ -32,7 +44,8 @@ func bindingActor(ctx context.Context, platform, sender string) (model.RequestSc
 		if !scope.Valid() || scope.Platform != platform || scope.Sender != sender {
 			return scope, true, ErrProofRequired
 		}
-	} else if strings.HasPrefix(strings.ToLower(strings.TrimSpace(platform)), "bot:") {
+	} else if strings.HasPrefix(strings.ToLower(strings.TrimSpace(platform)), "bot:") ||
+		strings.EqualFold(strings.TrimSpace(platform), model.CanonicalQQPlatform) {
 		// Headerless compatibility is limited to legacy public metadata.
 		return scope, false, ErrProofRequired
 	}
@@ -63,6 +76,9 @@ func (s *Service) UpsertBinding(ctx context.Context, platform, platformUserID, r
 	if platformUserID == "" || len(platformUserID) > 128 {
 		return model.Binding{}, false, &ValidationError{Field: "platformUserId", Message: "is required (max 128 chars)"}
 	}
+	if !model.ValidSenderID(platformUserID) {
+		return model.Binding{}, false, &ValidationError{Field: "platformUserId", Message: "is invalid"}
+	}
 	r, id, err := normalizeProfile(region, profileID)
 	if err != nil {
 		return model.Binding{}, false, err
@@ -85,11 +101,15 @@ func (s *Service) UpsertBinding(ctx context.Context, platform, platformUserID, r
 	default:
 		slog.Warn("binding created without public profile metadata", "region", r)
 	}
-	maxPerRegion := s.cfg.MaxBindingsPerRegion
-	if maxPerRegion <= 0 {
-		maxPerRegion = 5
-	}
+	maxPerRegion := s.maxBindingsPerRegion()
 	return s.store.UpsertBindingWithOptions(ctx, binding, setPrimary, maxPerRegion)
+}
+
+func (s *Service) maxBindingsPerRegion() int {
+	if s.cfg.MaxBindingsPerRegion > 0 {
+		return s.cfg.MaxBindingsPerRegion
+	}
+	return 5
 }
 
 func (s *Service) ListBindings(ctx context.Context, platform, platformUserID string) ([]model.Binding, error) {
@@ -239,15 +259,34 @@ func (s *Service) SetUserPreference(ctx context.Context, platform, platformUserI
 
 // authorizedSave is a point-in-time view; it is never cached. Version is the
 // eligible snapshot version, whereas currentVersion also counts older imports
-// that don't match this proof. Only the former may go over the wire.
+// that don't match this proof. Only the former may go over the wire. Stale
+// means the verifier reports a different save content version than the
+// eligible snapshot, so that snapshot must be refreshed before it is read.
 type authorizedSave struct {
 	snapshot       model.SaveSnapshot
 	currentVersion int64
+	stale          bool
+}
+
+func (a authorizedSave) same(other authorizedSave) bool {
+	return a.currentVersion == other.currentVersion && a.stale == other.stale && a.snapshot.Same(other.snapshot)
 }
 
 func (s *Service) authorizeSave(ctx context.Context, bindingID int64) (authorizedSave, error) {
+	return s.authorizeSaveWithScope(ctx, bindingID, false)
+}
+
+// authorizeDeckSave allows the sender's own verified save to be used by deck
+// requests from a group chat as well as private chat. Import and save summary
+// paths must keep calling authorizeSave instead.
+func (s *Service) authorizeDeckSave(ctx context.Context, bindingID int64) (authorizedSave, error) {
+	return s.authorizeSaveWithScope(ctx, bindingID, true)
+}
+
+func (s *Service) authorizeSaveWithScope(ctx context.Context, bindingID int64, allowGroup bool) (authorizedSave, error) {
 	scope, _ := requestScope(ctx)
-	if !scope.Private() || bindingID <= 0 {
+	allowed := scope.Private() || (allowGroup && scope.Deck())
+	if !allowed || bindingID <= 0 {
 		return authorizedSave{}, ErrProofRequired
 	}
 	if s.ownerVerifier == nil {
@@ -267,29 +306,43 @@ func (s *Service) authorizeSave(ctx context.Context, bindingID int64) (authorize
 	if binding.Platform != scope.Platform || binding.PlatformUserID != scope.Sender || binding.Region != scope.Region {
 		return authorizedSave{}, ErrProofRequired
 	}
-	subject := model.SaveOwnerSubject{AppID: appID, Platform: scope.Platform, Sender: scope.Sender,
-		Region: scope.Region, ProfileID: binding.ProfileID}
+	// Legacy rows migrated to the canonical "qq" platform keep the platform
+	// namespace their StarMoe proof was minted under; new pairings update
+	// ProofPlatform to the current platform.
+	proofPlatform := binding.ProofPlatform
+	if proofPlatform == "" {
+		proofPlatform = binding.Platform
+	}
+	subject := model.SaveOwnerSubject{AppID: appID, Platform: proofPlatform, Sender: binding.PlatformUserID,
+		Region: binding.Region, ProfileID: binding.ProfileID}
 	grant, err := s.ownerVerifier.VerifySaveOwner(ctx, subject)
 	if errors.Is(err, ErrProofRequired) {
 		return authorizedSave{}, ErrProofRequired
 	}
-	if errors.Is(err, context.Canceled) {
-		return authorizedSave{}, context.Canceled
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return authorizedSave{}, err
 	}
 	if err != nil {
+		var rateLimit *OwnerVerifierRateLimitError
+		if errors.As(err, &rateLimit) {
+			return authorizedSave{}, rateLimit
+		}
 		return authorizedSave{}, ErrOwnerVerifierUnavailable
 	}
 	if grant.Subject != subject || !validDownloadAccount(grant.DownloadAccountID) ||
-		grant.ProofVersion == "" || len(grant.ProofVersion) > 128 || strings.TrimSpace(grant.ProofVersion) != grant.ProofVersion {
+		grant.ProofVersion == "" || len(grant.ProofVersion) > 128 || strings.TrimSpace(grant.ProofVersion) != grant.ProofVersion ||
+		!validSaveVersion(grant.SaveVersion) || grant.UploadedAt < 0 {
 		return authorizedSave{}, ErrProofRequired
 	}
 	snapshot := model.SaveSnapshot{BindingID: binding.ID, Generation: binding.Generation, Grant: grant}
-	current, eligible, err := s.store.SaveVersions(ctx, snapshot)
+	current, eligible, sourceVersion, err := s.store.SaveVersions(ctx, snapshot)
 	if err != nil {
 		return authorizedSave{}, hideStalePrivate(err)
 	}
 	snapshot.Version = eligible
-	return authorizedSave{snapshot: snapshot, currentVersion: current}, nil
+	snapshot.SourceVersion = sourceVersion
+	stale := eligible > 0 && grant.SaveVersion != "" && sourceVersion != grant.SaveVersion
+	return authorizedSave{snapshot: snapshot, currentVersion: current, stale: stale}, nil
 }
 
 func validDownloadAccount(id string) bool {
@@ -313,22 +366,31 @@ func hideStalePrivate(err error) error {
 }
 
 func (s *Service) checkCurrentSnapshot(ctx context.Context, expected model.SaveSnapshot) error {
-	current, err := s.authorizeSave(ctx, expected.BindingID)
+	return s.checkCurrentSnapshotWithScope(ctx, expected, false)
+}
+
+func (s *Service) checkCurrentSnapshotForDeck(ctx context.Context, expected model.SaveSnapshot) error {
+	return s.checkCurrentSnapshotWithScope(ctx, expected, true)
+}
+
+func (s *Service) checkCurrentSnapshotWithScope(ctx context.Context, expected model.SaveSnapshot, allowGroup bool) error {
+	current, err := s.authorizeSaveWithScope(ctx, expected.BindingID, allowGroup)
 	if err != nil {
 		return err
 	}
-	if current.snapshot != expected {
+	if current.stale || !current.snapshot.Same(expected) {
 		return ErrProofRequired
 	}
 	return nil
 }
 
 func (s *Service) SaveAccess(ctx context.Context, bindingID int64) (model.SaveAccess, error) {
-	state, err := s.authorizeSave(ctx, bindingID)
+	state, err := s.authorizeDeckSave(ctx, bindingID)
 	if err != nil {
 		return model.SaveAccess{}, err
 	}
 	snapshot := state.snapshot
 	return model.SaveAccess{BindingID: bindingID, Region: snapshot.Grant.Subject.Region,
-		ProfileID: snapshot.Grant.Subject.ProfileID, SaveRevision: snapshot.Revision()}, nil
+		ProfileID: snapshot.Grant.Subject.ProfileID, SaveRevision: snapshot.Revision(),
+		Stale: state.stale, SaveVersion: snapshot.Grant.SaveVersion}, nil
 }

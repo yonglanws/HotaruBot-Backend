@@ -135,12 +135,13 @@ async def check_http(settings):
             expected = {
                 "bindingId": binding_id, "region": region, "profileId": profile_id,
                 "generation": 1, "snapshotVersion": snapshot_version, "proofVersion": revision,
+                "stale": False,
             }
             assert await scoped("GET", access_path) == expected
             if has_owner_client:
                 parsed = await cloud.save_access(binding_id, actor=actor, region=region)
                 assert parsed.matches(expected)
-            return expected
+            return {key: value for key, value in expected.items() if key != "stale"}
 
         await check_access(0)
         await expect_error(scoped("GET", access_path, private=False), 403, "proof_required")
@@ -194,9 +195,16 @@ async def check_http(settings):
         await expect_error(anonymous.profile("tw", profile_id), 401, "unauthorized")
         profile = await cloud.profile("tw", profile_id)
         assert (profile.player_id, profile.rank_exp) == ("contract-player", 321)
-        binding = await cloud.create_binding("qq", "contract-user", "TW", profile_id)
+        from astrbot_plugin_bdon.bdon.owner import Actor
+
+        canonical_actor = Actor("qq", "contract-user", True)
+        binding = await cloud.create_binding(
+            "qq", "contract-user", "TW", profile_id, actor=canonical_actor
+        )
         binding_id = binding["id"]
-        assert (await cloud.list_bindings("qq", "contract-user"))[0]["id"] == binding_id
+        assert (
+            await cloud.list_bindings("qq", "contract-user", actor=canonical_actor)
+        )[0]["id"] == binding_id
         await expect_error(cloud.import_save(binding_id), 403, "proof_required")
         await expect_error(cloud.save_progression(binding_id, auto_import=True), 403, "proof_required")
         await check_private(profile_id)

@@ -74,6 +74,12 @@ type Profile struct {
 	FavoriteMemberCard FavoriteMemberCard `json:"favoriteMemberCard"`
 }
 
+// CanonicalQQPlatform is the stable platform key for QQ senders identified by
+// their QQ number. It intentionally ignores which AstrBot adapter instance
+// (aiocqhttp / qq_official) delivered the message, matching Haruki's
+// "qq" + platform_user_id identity.
+const CanonicalQQPlatform = "qq"
+
 // RequestScope is asserted by the authenticated application, not by the save owner verifier.
 type RequestScope struct {
 	Platform string
@@ -82,18 +88,54 @@ type RequestScope struct {
 	Audience string
 }
 
-func (s RequestScope) Valid() bool {
-	if len(s.Platform) != 32 || !strings.HasPrefix(s.Platform, "bot:") ||
-		s.Sender == "" || s.Sender == "default" || len(s.Sender) > 128 || !utf8.ValidString(s.Sender) || strings.TrimSpace(s.Sender) != s.Sender {
+func validScopePlatform(platform string) bool {
+	if platform == CanonicalQQPlatform {
+		return true
+	}
+	if len(platform) != 32 || !strings.HasPrefix(platform, "bot:") {
 		return false
 	}
-	if _, err := hex.DecodeString(s.Platform[4:]); err != nil {
+	_, err := hex.DecodeString(platform[4:])
+	return err == nil
+}
+
+// ValidSenderID checks a chat-platform sender identifier. It rejects values
+// that could change the path of a URL built from the sender (dot segments and
+// separators) while allowing normal numeric, openid, and hashed IDs.
+func ValidSenderID(value string) bool {
+	if value == "" || value == "default" || len(value) > 128 || !utf8.ValidString(value) || strings.TrimSpace(value) != value {
 		return false
 	}
-	for _, r := range s.Sender {
+	if value == "." || value == ".." || strings.ContainsAny(value, "/\\") {
+		return false
+	}
+	for _, r := range value {
 		if unicode.IsControl(r) || r == ',' {
 			return false
 		}
+	}
+	return true
+}
+
+// ValidPlayerID checks an opaque upstream player identifier used as one URL
+// path segment. It rejects dot segments, separators, and percent signs so the
+// value cannot change the target path on an upstream server or proxy.
+func ValidPlayerID(value string) bool {
+	if value == "" || len(value) > 128 || value == "." || value == ".." || strings.Contains(value, "..") {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			r == '-' || r == '_' || r == '.' || r == '~') {
+			return false
+		}
+	}
+	return true
+}
+
+func (s RequestScope) Valid() bool {
+	if !validScopePlatform(s.Platform) || !ValidSenderID(s.Sender) {
+		return false
 	}
 	region, ok := NormalizeRegion(s.Region)
 	return s.Region == "" || ok && s.Region == region
@@ -101,6 +143,20 @@ func (s RequestScope) Valid() bool {
 
 func (s RequestScope) Private() bool {
 	return s.Valid() && s.Region != "" && s.Audience == "private"
+}
+
+// DeckLookup reports whether a scope may look up deck jobs for its sender.
+// Deck jobs are allowed from both private and group chats because they only
+// expose the sender's own verified save through the deck result.
+func (s RequestScope) DeckLookup() bool {
+	return s.Valid() && (s.Audience == "private" || s.Audience == "group")
+}
+
+// Deck reports whether a scope may access deck endpoints that also require a
+// concrete region. Group scope is limited to these deck paths; importing and
+// reading private save summaries still require Private().
+func (s RequestScope) Deck() bool {
+	return s.DeckLookup() && s.Region != ""
 }
 
 // Binding maps one chat-platform user to one game profile in one region.
@@ -118,6 +174,11 @@ type Binding struct {
 	IsPrimary      bool      `json:"isPrimary"`
 	CreatedAt      time.Time `json:"createdAt"`
 	Generation     int64     `json:"generation"`
+	// ProofPlatform is the platform value used to derive the StarMoe owner
+	// subject when this binding's save proof was minted. Legacy rows migrated
+	// from adapter-hashed namespaces keep their old value so existing proofs
+	// remain valid; empty means Platform.
+	ProofPlatform string `json:"-"`
 }
 
 // DeleteBindingResult reports the outcome of unbinding and any automatic
@@ -149,6 +210,18 @@ type SaveOwnerGrant struct {
 	Subject           SaveOwnerSubject
 	DownloadAccountID string
 	ProofVersion      string
+	// SaveVersion is the verifier's current content hash for the save. Empty
+	// means the verifier does not report versions (legacy/mock modes).
+	SaveVersion string
+	// UploadedAt is when the save content last changed (Unix milliseconds).
+	UploadedAt int64
+}
+
+// SameIdentity compares the authorization-relevant grant fields. UploadedAt is
+// diagnostic metadata and must not invalidate an otherwise identical proof.
+func (g SaveOwnerGrant) SameIdentity(other SaveOwnerGrant) bool {
+	return g.Subject == other.Subject && g.DownloadAccountID == other.DownloadAccountID &&
+		g.ProofVersion == other.ProofVersion && g.SaveVersion == other.SaveVersion
 }
 
 // SaveSnapshot pins a verified owner and an eligible snapshot, if one exists.
@@ -158,6 +231,16 @@ type SaveSnapshot struct {
 	Generation int64
 	Grant      SaveOwnerGrant
 	Version    int64
+	// SourceVersion is the source_version stored with the selected snapshot.
+	SourceVersion string
+}
+
+// Same compares the snapshot selector while treating the diagnostic UploadedAt
+// field as non-identity metadata.
+func (s SaveSnapshot) Same(other SaveSnapshot) bool {
+	return s.BindingID == other.BindingID && s.Generation == other.Generation &&
+		s.Version == other.Version && s.SourceVersion == other.SourceVersion &&
+		s.Grant.SameIdentity(other.Grant)
 }
 
 type SaveRevision struct {
@@ -175,6 +258,11 @@ type SaveAccess struct {
 	Region    string `json:"region"`
 	ProfileID string `json:"profileId"`
 	SaveRevision
+	// Stale is true when the verifier reports a different save version than
+	// the stored snapshot. Callers must refresh before reading stale data.
+	Stale bool `json:"stale"`
+	// SaveVersion is the verifier's current content hash when reported.
+	SaveVersion string `json:"saveVersion,omitempty"`
 }
 
 // InventorySummary is the small derived view of a save. The raw player JSON
@@ -210,6 +298,17 @@ type OwnedCardProgress struct {
 	Rank     int   `json:"rank"`
 }
 
+// DeckProgress is one saved deck from the player's own save, used as a
+// fallback when the public event-deck API is unavailable. It never contains
+// raw save rows beyond the selected card master IDs.
+type DeckProgress struct {
+	Name               string  `json:"name,omitempty"`
+	MemberCardIDs      []int64 `json:"memberCardIds,omitempty"`
+	SupportCardIDs     []int64 `json:"supportCardIds,omitempty"`
+	LeaderMemberCardID int64   `json:"leaderMemberCardId,omitempty"`
+	Source             string  `json:"source,omitempty"`
+}
+
 // SaveProgression is the extracted progression summary from an encrypted save,
 // used to render player profile cards and song progress without returning raw _player.
 type SaveProgression struct {
@@ -231,6 +330,7 @@ type SaveProgression struct {
 	ArenaLP              map[string]int64    `json:"arenaLp"`
 	ArenaPresent         bool                `json:"arenaPresent"`
 	MissionStageCounts   map[string]int      `json:"missionStageCounts"`
+	Deck                 *DeckProgress       `json:"deck,omitempty"`
 }
 
 // DeckJobRef excludes every private result/status field. It is used to locate
@@ -273,9 +373,10 @@ func NormalizeRegion(region string) (string, bool) {
 }
 
 // ValidateProfileID checks only the digit shape. Whether the player exists or
-// is public is decided by the upstream 404.
+// is public is decided by the upstream 404. The value must already be trimmed
+// and stripped of any leading '#' by the caller.
 func ValidateProfileID(region, value string) bool {
-	id := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(value), "#"))
+	id := value
 	if id == "" || strings.HasPrefix(id, "0") {
 		return false
 	}

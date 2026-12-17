@@ -435,3 +435,108 @@ func (b *blockedCacheWrite) CacheSet(ctx context.Context, key string, payload []
 		return b.fakeBackend.CacheSet(ctx, key, payload, contentType, ttl)
 	}
 }
+
+type blockingSetBackend struct {
+	*fakeBackend
+	first   sync.Once
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingSetBackend) CacheSet(ctx context.Context, key string, payload []byte, contentType string, ttl time.Duration) error {
+	block := false
+	b.first.Do(func() {
+		block = true
+		close(b.started)
+	})
+	if block {
+		<-b.release
+	}
+	return b.fakeBackend.CacheSet(ctx, key, payload, contentType, ttl)
+}
+
+func TestPurgePrefixInvalidatesPublishingFlight(t *testing.T) {
+	ctx := context.Background()
+	backend := &blockingSetBackend{
+		fakeBackend: newFakeBackend(),
+		started:     make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	c := New(backend)
+	var loads atomic.Int32
+	loader := func(context.Context) ([]byte, error) {
+		if loads.Add(1) == 1 {
+			return []byte(`{"generation":"old"}`), nil
+		}
+		return []byte(`{"generation":"new"}`), nil
+	}
+	firstCh := make(chan string, 1)
+	go func() {
+		payload, err := c.FetchJSON(ctx, "profile:tw:1", time.Minute, loader)
+		if err != nil {
+			firstCh <- "err:" + err.Error()
+			return
+		}
+		firstCh <- string(payload)
+	}()
+	<-backend.started
+
+	purgeDone := make(chan error, 1)
+	go func() {
+		_, err := c.PurgePrefix(ctx, "profile:")
+		purgeDone <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		c.flightMu.Lock()
+		_, still := c.flights["profile:tw:1"]
+		c.flightMu.Unlock()
+		if !still {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("purge did not invalidate the publishing flight")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	secondCh := make(chan string, 1)
+	go func() {
+		payload, err := c.FetchJSON(ctx, "profile:tw:1", time.Minute, loader)
+		if err != nil {
+			secondCh <- "err:" + err.Error()
+			return
+		}
+		secondCh <- string(payload)
+	}()
+	select {
+	case got := <-secondCh:
+		if got != `{"generation":"new"}` {
+			t.Fatalf("new caller after purge got %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("new caller joined the invalidated publishing flight")
+	}
+
+	close(backend.release)
+	select {
+	case got := <-firstCh:
+		if got != `{"generation":"new"}` {
+			t.Fatalf("waiter on invalidated flight got %q, want fresh result", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first waiter did not settle")
+	}
+	select {
+	case err := <-purgeDone:
+		if err != nil {
+			t.Fatalf("purge: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("purge waited forever on publishing flight")
+	}
+	payload, _, _, ok, _ := backend.CacheGet(ctx, "profile:tw:1")
+	if ok && string(payload) == `{"generation":"old"}` {
+		t.Fatal("purged flight repopulated stale L2 data")
+	}
+}

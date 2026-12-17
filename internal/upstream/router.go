@@ -204,6 +204,34 @@ func (r *Router) Save(ctx context.Context, saveServer, accountID string) ([]byte
 	})
 }
 
+// Like Save, all pairing and proof requests are Open Platform only.
+func (r *Router) StartSaveLink(ctx context.Context, clientID, subject string) (SaveLinkStart, error) {
+	if !r.OpenConfigured() {
+		return SaveLinkStart{}, notConfigured("openplatform")
+	}
+	return callTracked(ctx, &r.openStats, nil, func() (SaveLinkStart, error) {
+		return r.open.StartSaveLink(ctx, clientID, subject)
+	})
+}
+
+func (r *Router) SaveLinkStatus(ctx context.Context, clientID, subject, ticket string) (SaveLinkStatus, error) {
+	if !r.OpenConfigured() {
+		return SaveLinkStatus{}, notConfigured("openplatform")
+	}
+	return callTracked(ctx, &r.openStats, nil, func() (SaveLinkStatus, error) {
+		return r.open.SaveLinkStatus(ctx, clientID, subject, ticket)
+	})
+}
+
+func (r *Router) VerifySaveOwner(ctx context.Context, clientID, subject, region, profileID string) (SaveOwnerProof, error) {
+	if !r.OpenConfigured() {
+		return SaveOwnerProof{}, notConfigured("openplatform")
+	}
+	return callTracked(ctx, &r.openStats, nil, func() (SaveOwnerProof, error) {
+		return r.open.VerifySaveOwner(ctx, clientID, subject, region, profileID)
+	})
+}
+
 func notConfigured(mode string) *Error {
 	return &Error{Status: http.StatusServiceUnavailable, Code: "not_configured", Message: "no upstream is configured for mode " + mode, Upstream: "router"}
 }

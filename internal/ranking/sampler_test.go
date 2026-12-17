@@ -3,6 +3,7 @@ package ranking
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -255,5 +256,53 @@ func TestNextInterval(t *testing.T) {
 				t.Fatalf("got %v, want %v", got, test.want)
 			}
 		})
+	}
+}
+
+func TestSampleEventLogsWriteFailureAsError(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	provider := &fakeRankingProvider{responses: [][]byte{rankingJSON(map[int]int64{1: 100})}}
+	sampler := testSampler(store, provider, clock)
+	event := Event{Region: "tw", EventID: 42, StartAt: clock.Unix() - 100, EndAt: clock.Unix() + 3600}
+	if _, err := store.writeDB.Exec(`DROP TABLE ranking_samples`); err != nil {
+		t.Fatal(err)
+	}
+	if err := sampler.SampleEvent(context.Background(), event); err == nil {
+		t.Fatal("expected sample persistence to fail")
+	}
+	var result, code string
+	if err := store.readDB.QueryRow(`SELECT result, error_code FROM ranking_poll_log LIMIT 1`).Scan(&result, &code); err != nil {
+		t.Fatal(err)
+	}
+	if result != "error" || code != "write_samples" {
+		t.Fatalf("write failure poll log = %q/%q, want error/write_samples", result, code)
+	}
+	if got := countPollLogs(t, store, "ok"); got != 0 {
+		t.Fatalf("failed write was logged as ok: %d", got)
+	}
+}
+
+func TestFetchHonorsRetryAfter(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	provider := &fakeRankingProvider{errs: []error{
+		&upstream.Error{Status: 429, Code: "rate_limited", Message: "slow down", RetryAfter: time.Hour},
+	}}
+	sampler := NewSampler(store, provider, SamplerConfig{
+		Tiers: []int{1}, MaxRetries: 1, RetryBase: time.Nanosecond, MaxRPS: 1000, JitterRatio: 0,
+	}, discardLogger())
+	sampler.now = clock.Now
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	err := sampler.SampleEvent(ctx, Event{Region: "tw", EventID: 42, StartAt: clock.Unix() - 100, EndAt: clock.Unix() + 3600})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SampleEvent = %v, want context deadline while honoring Retry-After", err)
+	}
+	provider.mu.Lock()
+	calls := provider.calls
+	provider.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("retried %d times instead of honoring Retry-After", calls)
 	}
 }

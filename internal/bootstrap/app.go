@@ -41,12 +41,20 @@ func New(cfg config.Config, version string) (*App, error) {
 		_ = st.Close()
 		return nil, fmt.Errorf("save encryption: %w", err)
 	}
+	st.SetSummaryCipher(box)
+	if migrated, err := st.EncryptPlaintextSummaries(context.Background()); err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("encrypt legacy save summaries: %w", err)
+	} else if migrated > 0 {
+		slog.Info("encrypted legacy save summaries", "count", migrated)
+	}
 
-	gateway := upstream.NewGateway(cfg.MoenotesAPIBase, cfg.MoenotesAPIKey, int(cfg.UpstreamTimeout.Seconds()), cfg.UpstreamMaxConcurrency, cfg.GatewayRPS)
-	open := upstream.NewOpenPlatform(cfg.OpenPlatformBase, cfg.OpenPlatformAppKey, int(cfg.UpstreamTimeout.Seconds()), cfg.UpstreamMaxConcurrency, cfg.OpenPlatformRPS)
+	timeoutSeconds := int((cfg.UpstreamTimeout + time.Second - 1) / time.Second)
+	gateway := upstream.NewGateway(cfg.MoenotesAPIBase, cfg.MoenotesAPIKey, timeoutSeconds, cfg.UpstreamMaxConcurrency, cfg.GatewayRPS)
+	open := upstream.NewOpenPlatform(cfg.OpenPlatformBase, cfg.OpenPlatformAppKey, timeoutSeconds, cfg.UpstreamMaxConcurrency, cfg.OpenPlatformRPS)
 	router := upstream.NewRouter(cfg.UpstreamMode, gateway, open)
 
-	verifier, err := service.NewSaveOwnerVerifier(cfg)
+	verifier, err := service.NewSaveOwnerVerifier(cfg, router)
 	if err != nil {
 		_ = st.Close()
 		return nil, fmt.Errorf("save owner verifier: %w", err)
@@ -133,6 +141,9 @@ func (a *App) maintenanceLoop(ctx context.Context) {
 		case <-ticker.C:
 			ticks++
 			purgeCtx, purgeCancel := context.WithTimeout(ctx, 30*time.Second)
+			if err := a.store.PurgeBindingLinks(purgeCtx); err != nil {
+				slog.Warn("expired binding link purge failed")
+			}
 			deleted, err := a.service.PurgeExpired(purgeCtx)
 			purgeCancel()
 			if err != nil {

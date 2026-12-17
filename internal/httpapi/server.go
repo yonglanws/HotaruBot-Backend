@@ -58,20 +58,22 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /v1/ranking/events/{region}/{eventID}/history", s.auth(http.HandlerFunc(s.handleRankingHistory)))
 	s.mux.Handle("POST /v1/ranking/events/sync", s.auth(http.HandlerFunc(s.handleRankingSync)))
 
+	s.mux.Handle("POST /v1/binding-links", s.bdonScope(s.handleStartBindingLink, bindingLinkScope))
+	s.mux.Handle("POST /v1/binding-links/status", s.bdonScope(s.handleBindingLinkStatus, bindingLinkScope))
 	s.mux.Handle("POST /v1/bindings", s.bdonScope(s.handleCreateBinding, metadataScope))
 	s.mux.Handle("GET /v1/bindings/{platform}/{userID}", s.bdonScope(s.handleListBindings, metadataScope))
 	s.mux.Handle("PATCH /v1/bindings/{bindingID}/primary", s.bdonScope(s.handleSetPrimaryBinding, metadataScope))
 	s.mux.Handle("DELETE /v1/bindings/{bindingID}", s.bdonScope(s.handleDeleteBinding, metadataScope))
-	s.mux.Handle("GET /v1/bindings/{bindingID}/save-access", s.bdonScope(s.handleSaveAccess, privateScope))
+	s.mux.Handle("GET /v1/bindings/{bindingID}/save-access", s.bdonScope(s.handleSaveAccess, deckScope))
 	s.mux.Handle("GET /v1/preferences/{platform}/{userID}", s.bdonScope(s.handleGetUserPreference, metadataScope))
 	s.mux.Handle("PUT /v1/preferences/{platform}/{userID}", s.bdonScope(s.handleSetUserPreference, metadataScope))
 
 	s.mux.Handle("POST /v1/saves/import", s.bdonScope(s.handleImportSave, privateScope))
-	s.mux.Handle("GET /v1/saves/progression/{bindingID}", s.bdonScope(s.handleSaveProgression, privateScope))
+	s.mux.Handle("GET /v1/saves/progression/{bindingID}", s.bdonScope(s.handleSaveProgression, deckScope))
 	s.mux.Handle("GET /v1/inventory/{bindingID}", s.bdonScope(s.handleInventory, privateScope))
 
-	s.mux.Handle("POST /v1/deck/jobs", s.bdonScope(s.handleCreateDeckJob, privateScope))
-	s.mux.Handle("GET /v1/deck/jobs/{jobID}", s.bdonScope(s.handleDeckJob, privateJobLookup))
+	s.mux.Handle("POST /v1/deck/jobs", s.bdonScope(s.handleCreateDeckJob, deckScope))
+	s.mux.Handle("GET /v1/deck/jobs/{jobID}", s.bdonScope(s.handleDeckJob, deckJobLookup))
 	s.mux.Handle("GET /v1/deck/catalog/{region}", s.auth(http.HandlerFunc(s.handleDeckCatalog)))
 
 	s.mux.Handle("GET /v1/admin/status", s.adminAuth(http.HandlerFunc(s.handleAdminStatus)))

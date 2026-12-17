@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, getEventListeners } from "node:events";
 import http from "node:http";
+import net from "node:net";
 import { syncBuiltinESMExports } from "node:module";
 import test, { after } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,6 +12,7 @@ import { Pool } from "../src/pool.mjs";
 const threads = [];
 
 class FakeWorker extends EventEmitter {
+  static readyTemplate = { type: "ready" };
   posted = [];
   running = false;
   terminations = 0;
@@ -18,7 +20,7 @@ class FakeWorker extends EventEmitter {
   constructor() {
     super();
     threads.push(this);
-    queueMicrotask(() => this.emit("message", { type: "ready" }));
+    queueMicrotask(() => this.emit("message", structuredClone(FakeWorker.readyTemplate)));
   }
 
   postMessage({ payload }) {
@@ -205,13 +207,13 @@ async function startServer(t) {
   }
 
   const status = async () => (await send("/v1/status").response).body;
-  return { send, status, received, thread: threads.at(-1) };
+  return { send, status, received, thread: threads.at(-1), server, token };
 }
 
 async function waitFor(check, description) {
-  for (let attempt = 0; attempt < 200; attempt++) {
+  for (let attempt = 0; attempt < 500; attempt++) {
     if (await check()) return;
-    await delay(5);
+    await delay(10);
   }
   assert.fail(`timed out waiting for ${description}`);
 }
@@ -258,4 +260,221 @@ test("HTTP disconnect does not terminate active work or write a late response", 
   assert.equal(res.listenerCount("close"), 0);
   assert.equal((await status()).busy, 0);
   assert.equal(thread.terminations, 0);
+});
+
+test("pool startup settled count ignores post-ready crashes and transient respawn stays available", { timeout: 5_000 }, async (t) => {
+  const pool = new Pool({ size: 2, jobGraceMs: 0, maxQueue: 2 });
+  t.after(async () => {
+    await pool.close();
+  });
+  const [slot0Worker, slot1Worker] = threads.slice(-2);
+
+  // Crash slot0 before slot1 ever sends ready; readyPromise must remain pending.
+  slot0Worker.emit("exit", 1);
+  let readyResolved = false;
+  pool.readyPromise.then(() => {
+    readyResolved = true;
+  });
+  await delay(20);
+  assert.equal(readyResolved, false, "crash respawn must not resolve readyPromise early");
+  assert.equal(pool.settled, 1, "only slot1 has settled initially");
+
+  // During the 1s respawn window, slot0 has restartTimer active;
+  // crash slot1 so both slots are transiently dead with restartTimer active, and verify submit() queues.
+  slot1Worker.emit("exit", 1);
+  const queuedDuringRespawn = pool.submit({ id: "during-respawn" }, 20_000);
+  assert.equal(pool.status().queued, 1);
+
+  // Respawn occurs after ~1s; FakeWorker emits ready, readyPromise resolves, and the queued job runs cleanly.
+  await waitFor(() => threads.at(-1) !== slot1Worker && threads.at(-1)?.running, "respawned worker picks up queued job");
+  assert.equal(pool.settled, 2);
+  await pool.readyPromise;
+  threads.at(-1).finish({ id: "respawned-ok" });
+  assert.deepEqual(await queuedDuringRespawn, { id: "respawned-ok" });
+});
+
+test("fatal initialization terminates the worker thread", async (t) => {
+  const { pool, thread } = makePool(t);
+  const startup = pool.readyPromise.catch((error) => error);
+  thread.emit("message", { type: "fatal", message: "synthetic initialization failure" });
+  assert.equal((await startup).code, "unavailable");
+  assert.equal(thread.terminations, 1);
+});
+
+test("exhausted startup failures reject readyPromise", async (t) => {
+  const pool = new Pool({ size: 1, jobGraceMs: 0, maxQueue: 1 });
+  t.after(async () => {
+    await pool.close();
+  });
+  const slot = pool.slots[0];
+  for (let i = 0; i < 4; i++) {
+    if (slot.restartTimer) {
+      clearTimeout(slot.restartTimer);
+      slot.restartTimer = null;
+    }
+    pool.onWorkerFailure(slot, new Error("crash"));
+  }
+  const error = await pool.readyPromise.catch((err) => err);
+  assert.equal(error.code, "unavailable");
+  assert.equal(pool.settled, 1);
+});
+
+test("validation error field is preserved from worker to caller", async (t) => {
+  const { pool, thread } = makePool(t);
+  await pool.readyPromise;
+  const pending = submit(pool, "bad-field").catch((error) => error);
+  assert.deepEqual(thread.posted, ["bad-field"]);
+  thread.emit("message", {
+    type: "error",
+    code: "invalid_request",
+    field: "goal.kind",
+    message: "goal.kind is invalid",
+  });
+  const error = await pending;
+  assert.equal(error.code, "invalid_request");
+  assert.equal(error.field, "goal.kind");
+});
+
+test("malformed request target returns 400 without crashing the server", { timeout: 5_000 }, async (t) => {
+  const { server, token, status } = await startServer(t);
+  const raw = await new Promise((resolve, reject) => {
+    const socket = net.connect(server.address().port, "127.0.0.1", () => {
+      socket.write(`GET // HTTP/1.1
+
+Host: 127.0.0.1
+
+Authorization: Bearer ${token}
+
+Connection: close
+
+
+
+`);
+    });
+    const chunks = [];
+    socket.on("data", (chunk) => chunks.push(chunk));
+    socket.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    socket.on("error", reject);
+  });
+  assert.match(raw, /^HTTP\/1\.1 400 /);
+  assert.equal((await status()).ok, true);
+});
+
+test("dead worker pool maps unavailable to 503", { timeout: 5_000 }, async (t) => {
+  const { send, thread } = await startServer(t);
+  thread.emit("message", { type: "fatal", message: "synthetic initialization failure" });
+  const response = await send("/v1/recommend", { region: "tw" }).response;
+  assert.equal(response.status, 503);
+  assert.equal(response.body.error.code, "unavailable");
+});
+
+test("queued jobs expire at their submission deadline", async (t) => {
+  const { pool, thread } = makePool(t, 2);
+  await pool.readyPromise;
+  const active = submit(pool, "active");
+  const queued = submit(pool, "queued").catch((error) => error);
+  assert.equal(pool.status().queued, 1);
+  pool.queue[0].deadline = Date.now() - 1;
+  thread.finish("first result");
+  assert.equal(await active, "first result");
+  const error = await queued;
+  assert.equal(error.code, "timeout");
+  assert.deepEqual(thread.posted, ["active"]);
+});
+
+test("queue byte budget rejects oversized queued work and releases bytes", async (t) => {
+  const pool = new Pool({ size: 1, jobGraceMs: 0, maxQueue: 4, maxQueueBytes: 10 });
+  const thread = threads.at(-1);
+  t.after(async () => {
+    while (thread.running) thread.finish({});
+    await pool.close();
+  });
+  await pool.readyPromise;
+  const active = pool.submit({ id: "active" }, 20_000);
+  const queued = pool.submit({ id: "queued" }, 20_000, undefined, 8);
+  await assert.rejects(pool.submit({ id: "too-big" }, 20_000, undefined, 5), {
+    code: "busy",
+  });
+  assert.equal(pool.status().queuedBytes, 8);
+  thread.finish("first");
+  await active;
+  thread.finish("second");
+  assert.equal(await queued, "second");
+  assert.equal(pool.status().queuedBytes, 0);
+});
+
+test("post-ready fatal failures reject assigned work and retry the slot", { timeout: 5_000 }, async (t) => {
+  const { pool, thread } = makePool(t);
+  await pool.readyPromise;
+  const before = threads.length;
+  const active = submit(pool, "active").catch((error) => error);
+  thread.emit("message", { type: "fatal", message: "transient initialization failure" });
+  const error = await active;
+  assert.equal(error.code, "worker_failed");
+  assert.equal(pool.slots[0].dead, true);
+  await assert.rejects(submit(pool, "during-restart"), { code: "unavailable" });
+  await waitFor(() => threads.length > before && pool.status().ready === 1, "slot restart");
+  const nextWorker = threads.at(-1);
+  const pending = submit(pool, "after-restart");
+  nextWorker.finish("recovered");
+  assert.equal(await pending, "recovered");
+});
+
+test("postMessage failures reject the job instead of crashing the pool", async (t) => {
+  const { pool, thread } = makePool(t);
+  await pool.readyPromise;
+  thread.postMessage = () => {
+    throw new Error("synthetic postMessage failure");
+  };
+  const error = await submit(pool, "job").catch((caught) => caught);
+  assert.equal(error.code, "worker_failed");
+  assert.equal(pool.status().busy, 0);
+  assert.equal(pool.slots[0].dead, true);
+});
+
+test("Worker constructor failures are contained", async (t) => {
+  const saved = workerThreads.Worker;
+  t.after(() => {
+    workerThreads.Worker = saved;
+    syncBuiltinESMExports();
+  });
+  workerThreads.Worker = class {
+    constructor() {
+      throw new Error("synthetic spawn failure");
+    }
+  };
+  syncBuiltinESMExports();
+  const pool = new Pool({ size: 1, jobGraceMs: 0, maxQueue: 1 });
+  t.after(async () => {
+    await pool.close();
+  });
+  assert.equal(pool.slots[0].dead, true);
+  assert.match(pool.slots[0].fatal, /spawn failure/);
+});
+
+test("slots with a different dataset generation are drained and recycled", async (t) => {
+  const oldTemplate = FakeWorker.readyTemplate;
+  const catalogA = { events: [{ id: 1 }] };
+  const catalogB = { events: [{ id: 2 }] };
+  FakeWorker.readyTemplate = {
+    type: "ready",
+    datasets: { intl: { sha256: "a".repeat(64), catalog: catalogA } },
+  };
+  const pool = new Pool({ size: 2, jobGraceMs: 0, maxQueue: 2 });
+  t.after(async () => {
+    FakeWorker.readyTemplate = oldTemplate;
+    await pool.close();
+  });
+  await waitFor(() => pool.status().ready === 2, "initial slots");
+  assert.deepEqual(pool.catalog("intl"), catalogA);
+  const [, secondWorker] = threads.slice(-2);
+  FakeWorker.readyTemplate = {
+    type: "ready",
+    datasets: { intl: { sha256: "b".repeat(64), catalog: catalogB } },
+  };
+  secondWorker.emit("message", structuredClone(FakeWorker.readyTemplate));
+  assert.deepEqual(pool.catalog("intl"), catalogB);
+  assert.equal(pool.slots[0].stale || !pool.slots[0].ready, true);
+  await waitFor(() => pool.status().ready === 2, "both slots on the new generation");
+  assert.deepEqual(pool.catalog("intl"), catalogB);
 });

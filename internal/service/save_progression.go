@@ -12,7 +12,8 @@ import (
 var (
 	songListKeys    = []string{"_liveMusics", "_liveMusicResults", "_liveResults", "_musicClearInfos", "_musicResults"}
 	songSubListKeys = []string{"_difficulties", "_results", "_scores"}
-	songIDKeys      = []string{"_liveMusicId", "_musicId", "_masterId", "_id"}
+	songIDKeys      = []string{"_liveMusicId", "_mLiveMusicId", "_musicId", "_masterId", "_id"}
+	difficultyNames = []string{"easy", "normal", "hard", "expert"}
 	difficultyKeys  = []string{"_difficulty", "_liveDifficulty"}
 	ratingKeys      = []string{"_highScoreRating", "_highScoreRate", "_musicRate", "_songRate"}
 	highScoreKeys   = []string{"_highScore", "highScore", "_highScoreOnEasy", "_highScoreEasy", "_highScoreOnNormal", "_highScoreNormal", "_highScoreOnHard", "_highScoreHard", "_highScoreOnExpert", "_highScoreExpert"}
@@ -37,7 +38,95 @@ func buildSaveProgression(player map[string]any, summary model.InventorySummary)
 		ArenaLP:              arenaLP,
 		ArenaPresent:         hasArenaBlock(player),
 		MissionStageCounts:   extractMissionStageCounts(player),
+		Deck:                 extractDeckProgress(player),
 	}
+}
+
+func extractDeckProgress(player map[string]any) *model.DeckProgress {
+	rowToDeck := func(row map[string]any, source string) *model.DeckProgress {
+		if row == nil {
+			return nil
+		}
+		memberIDs := int64List(row["_memberCardIDs"])
+		supportIDs := int64List(row["_supportCardIDs"])
+		if len(memberIDs) == 0 {
+			return nil
+		}
+		hasMember := false
+		for _, id := range memberIDs {
+			if id > 0 {
+				hasMember = true
+				break
+			}
+		}
+		if !hasMember {
+			return nil
+		}
+		// Keep five slots so card order and the center leader line up with the
+		// game deck layout; missing supports stay zero.
+		for len(memberIDs) < 5 {
+			memberIDs = append(memberIDs, 0)
+		}
+		for len(supportIDs) < 5 {
+			supportIDs = append(supportIDs, 0)
+		}
+		if len(memberIDs) > 5 {
+			memberIDs = memberIDs[:5]
+		}
+		if len(supportIDs) > 5 {
+			supportIDs = supportIDs[:5]
+		}
+		leader := scalarInt64(row["_leaderMemberCardId"])
+		if leader <= 0 && source == "last_live" {
+			leader = scalarInt64(player["_lastLiveDeckLeaderMemberCardId"])
+		}
+		if leader <= 0 && len(memberIDs) > 2 {
+			leader = memberIDs[2]
+		}
+		return &model.DeckProgress{
+			Name:               strings.TrimSpace(scalarString(row["_name"])),
+			MemberCardIDs:      memberIDs,
+			SupportCardIDs:     supportIDs,
+			LeaderMemberCardID: leader,
+			Source:             source,
+		}
+	}
+	if last, ok := player["_lastLiveDeck"].(map[string]any); ok {
+		if deck := rowToDeck(last, "last_live"); deck != nil {
+			return deck
+		}
+	}
+	decks, _ := player["_decks"].([]any)
+	var first *model.DeckProgress
+	for _, item := range decks {
+		row, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		deck := rowToDeck(row, "main")
+		if deck == nil {
+			continue
+		}
+		if scalarInt64(row["_id"]) == 1 {
+			return deck
+		}
+		if first == nil {
+			first = deck
+		}
+	}
+	return first
+}
+
+func int64List(value any) []int64 {
+	items, ok := value.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]int64, 0, len(items))
+	for _, item := range items {
+		out = append(out, scalarInt64(item))
+	}
+	return out
 }
 
 func firstPresent(row map[string]any, keys ...string) any {
@@ -106,6 +195,23 @@ func resolveDifficulty(raw any, index int) string {
 			return resolveDifficultyInt(index)
 		}
 		return ""
+	}
+}
+
+// clearedStatusRank maps the game's LiveClearedStatus enum onto the compact
+// 0..3 scale used by the bot.  Failure (5) is not cleared; 15 is an assisted
+// Full Combo and counts as cleared, matching the official site extractor.
+func clearedStatusRank(raw any) int {
+	n := scalarInt64(raw)
+	switch {
+	case n >= 30:
+		return 3
+	case n >= 20:
+		return 2
+	case n >= 10:
+		return 1
+	default:
+		return 0
 	}
 }
 
@@ -189,6 +295,17 @@ func extractSongProgress(player map[string]any) []model.SongProgressEntry {
 			if songID <= 0 {
 				continue
 			}
+			// The live save stores one row per song with a status field for
+			// each difficulty (for example _expertClearedStatus: 10/15/20/30).
+			for _, diff := range difficultyNames {
+				raw := firstPresent(row,
+					"_"+diff+"ClearedStatus", diff+"ClearedStatus",
+					"_"+diff+"ClearStatus", diff+"ClearStatus")
+				if raw == nil {
+					continue
+				}
+				put(songID, diff, clearedStatusRank(raw))
+			}
 			var subList []any
 			for _, subKey := range songSubListKeys {
 				if candidate, ok := row[subKey].([]any); ok {
@@ -205,6 +322,13 @@ func extractSongProgress(player map[string]any) []model.SongProgressEntry {
 					diff := resolveDifficulty(firstPresent(subRow, difficultyKeys...), idx)
 					if diff != "" {
 						put(songID, diff, songRowStatus(subRow))
+					}
+					for _, name := range difficultyNames {
+						raw := firstPresent(subRow,
+							"_"+name+"ClearedStatus", name+"ClearedStatus")
+						if raw != nil {
+							put(songID, name, clearedStatusRank(raw))
+						}
 					}
 				}
 			} else {
@@ -234,6 +358,20 @@ func extractSongProgress(player map[string]any) []model.SongProgressEntry {
 
 func extractHighScores(player map[string]any) map[string]int64 {
 	out := make(map[string]int64)
+	consider := func(songID int64, row map[string]any) {
+		var best int64
+		for _, k := range highScoreKeys {
+			if v := scalarInt64(row[k]); v > best {
+				best = v
+			}
+		}
+		if best > 0 {
+			sk := strconv.FormatInt(songID, 10)
+			if best > out[sk] {
+				out[sk] = best
+			}
+		}
+	}
 	for _, listKey := range songListKeys {
 		entries, ok := player[listKey].([]any)
 		if !ok {
@@ -248,16 +386,16 @@ func extractHighScores(player map[string]any) map[string]int64 {
 			if songID <= 0 {
 				continue
 			}
-			var best int64
-			for _, k := range highScoreKeys {
-				if v := scalarInt64(row[k]); v > best {
-					best = v
+			consider(songID, row)
+			for _, subKey := range songSubListKeys {
+				subList, ok := row[subKey].([]any)
+				if !ok {
+					continue
 				}
-			}
-			if best > 0 {
-				sk := strconv.FormatInt(songID, 10)
-				if best > out[sk] {
-					out[sk] = best
+				for _, subItem := range subList {
+					if subRow, ok := subItem.(map[string]any); ok {
+						consider(songID, subRow)
+					}
 				}
 			}
 		}

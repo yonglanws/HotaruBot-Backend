@@ -41,10 +41,13 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     networks: [internal]
 
-  # Haneoka WASM deck solver. Downloads and verifies the engine + deck data on
-  # first start; needs outbound HTTPS only, never a public inbound port.
+  # ournotes-deck WASM deck solver. Downloads and verifies the pinned engine +
+  # deck data on first start; needs outbound HTTPS only, never a public inbound
+  # port. Service name haneoka-worker is kept for existing deployments.
   haneoka-worker:
     build:
       context: ../worker
@@ -55,6 +58,11 @@ services:
       WORKER_TOKEN: ${HANEOKA_WORKER_TOKEN:?set HANEOKA_WORKER_TOKEN in deploy/.env}
       WORKER_CONCURRENCY: ${HANEOKA_WORKER_CONCURRENCY:-2}
       WORKER_DATASETS: ${HANEOKA_WORKER_DATASETS:-intl,jp}
+      # Optional override; empty uses https://bdon.moe/ournotes-deck-engine/runtime.json
+      OURNOTES_DECK_RUNTIME_URL: ${OURNOTES_DECK_RUNTIME_URL:-}
+      # Optional local dataset directories (worker/scripts/build-live-dataset.mjs)
+      MUSIC_DATA_INTL: ${MUSIC_DATA_INTL:-}
+      MUSIC_DATA_JP: ${MUSIC_DATA_JP:-}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     ports:
       - "127.0.0.1:8082:8082"

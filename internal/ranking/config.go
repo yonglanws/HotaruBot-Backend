@@ -3,6 +3,7 @@ package ranking
 import (
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -159,8 +160,8 @@ func LoadConfig() (Config, error) {
 // (nil, reason, false) when the selected mode has no usable credentials so
 // the process can still serve already-imported history read-only.
 func NewSamplerProvider(cfg Config) (RankingProvider, string, bool) {
-	timeout := int(cfg.Timeout.Seconds())
-	if cfg.Timeout > 0 && timeout < 1 {
+	timeout := int((cfg.Timeout + time.Second - 1) / time.Second)
+	if timeout < 1 {
 		timeout = 1
 	}
 	gateway := upstream.NewGateway(cfg.GatewayBase, cfg.GatewayKey, timeout, cfg.SampleWorkers, 0)
@@ -243,8 +244,8 @@ func envFloat(key string, fallback float64) (float64, error) {
 		return fallback, nil
 	}
 	value, err := strconv.ParseFloat(raw, 64)
-	if err != nil {
-		return 0, fmt.Errorf("%s must be a number", key)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, fmt.Errorf("%s must be a finite number", key)
 	}
 	return value, nil
 }

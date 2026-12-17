@@ -92,8 +92,9 @@ type cacheFlight struct {
 
 	// Guarded by Cache.flightMu. Once a fill is accepted, it keeps ownership
 	// of the key through publication, even if its last waiter leaves.
-	waiters    map[*loadWaiter]struct{}
-	publishing bool
+	waiters     map[*loadWaiter]struct{}
+	publishing  bool
+	invalidated bool
 
 	// Closing done publishes the outcome to all remaining waiters.
 	done       chan struct{}
@@ -241,6 +242,9 @@ func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaul
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
+	if c.flightInvalidated(f) {
+		return c.fetch(ctx, key, ttl, defaultContentType, loader)
+	}
 	select {
 	case <-f.done:
 		// Keep panics in the caller's recovery path, not a background goroutine.
@@ -251,6 +255,12 @@ func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaul
 	default:
 		return nil, "", f.ctx.Err()
 	}
+}
+
+func (c *Cache) flightInvalidated(f *cacheFlight) bool {
+	c.flightMu.Lock()
+	defer c.flightMu.Unlock()
+	return f.invalidated
 }
 
 func (c *Cache) leaveFlight(key string, f *cacheFlight, waiter *loadWaiter) {
@@ -436,7 +446,7 @@ func (c *Cache) removeElement(elem *list.Element) {
 	c.lru.Remove(elem)
 }
 
-func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
+func (c *Cache) purgeMemoryPrefix(prefix string) {
 	c.mu.Lock()
 	for k, elem := range c.items {
 		if strings.HasPrefix(k, prefix) {
@@ -451,6 +461,32 @@ func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
 		}
 	}
 	c.negMu.Unlock()
+}
+
+func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
+	c.purgeMemoryPrefix(prefix)
+	// Invalidate every in-flight load for this prefix. Publishing flights are
+	// removed from the map (so new callers cannot join them), marked invalidated
+	// (so waiters retry instead of returning pre-purge data), and waited on
+	// before the final cache clear so a late L2/L1 write cannot survive purge.
+	c.flightMu.Lock()
+	var publishing []chan struct{}
+	for k, f := range c.flights {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		f.invalidated = true
+		delete(c.flights, k)
+		if f.publishing {
+			publishing = append(publishing, f.done)
+		}
+		f.cancel()
+	}
+	c.flightMu.Unlock()
+	for _, done := range publishing {
+		<-done
+	}
+	c.purgeMemoryPrefix(prefix)
 	return c.store.CacheDeletePrefix(ctx, prefix)
 }
 

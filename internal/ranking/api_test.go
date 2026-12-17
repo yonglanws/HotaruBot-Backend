@@ -392,3 +392,41 @@ func TestRanksLimitInQuery(t *testing.T) {
 		t.Fatalf("status %d", rec.Code)
 	}
 }
+
+func TestHandlerRecoversFromPanic(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	srv := testServer(t, store, clock)
+	srv.mux.HandleFunc("GET /v1/panic-test", func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	})
+	rec := request(t, srv.Handler(), http.MethodGet, "/v1/panic-test", "", "api-key")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on panic, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"internal"`) {
+		t.Fatalf("expected structured internal JSON error, got %s", rec.Body.String())
+	}
+}
+
+func TestRawHistoryPointLimitCapsTotalPoints(t *testing.T) {
+	if got := rawHistoryPointLimit(1); got != 5000 {
+		t.Fatalf("single rank limit = %d", got)
+	}
+	if got := rawHistoryPointLimit(3); got != 5000 {
+		t.Fatalf("three rank limit = %d", got)
+	}
+	if got := rawHistoryPointLimit(100); got != 200 {
+		t.Fatalf("100 rank limit = %d, want 200 (<= 20000 total)", got)
+	}
+}
+
+func TestHistoryRejectsUnboundedWindow(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	path := "/v1/events/tw/42/history?ranks=1&step=raw&from=1&to=9223372036854775807"
+	rec := request(t, testServer(t, store, clock).Handler(), http.MethodGet, path, "", "api-key")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unbounded window status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}

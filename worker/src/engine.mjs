@@ -8,16 +8,19 @@ import {
   compactResult,
   serverLine,
 } from "./adapter.mjs";
+import { OURNOTES_DECK_REPOSITORY } from "./engine-pin.mjs";
 
-function log(level, message, fields = {}) {
+function log(config, level, message, fields = {}) {
   const order = { debug: 10, info: 20, warn: 30, error: 40 };
-  if ((order[level] ?? 20) < (order[process.env.LOG_LEVEL || "info"] ?? 20)) return;
-  console.log(JSON.stringify({ time: new Date().toISOString(), level, message, ...fields }));
+  if ((order[level] ?? 20) < (order[config.logLevel] ?? 20)) return;
+  const line = JSON.stringify({ time: new Date().toISOString(), level, message, ...fields });
+  if (level === "error") console.error(line);
+  else console.log(line);
 }
 
-// createEngine loads the verified WASM runtime and every configured dataset,
-// then exposes a synchronous recommend() that the thread pool calls one job at
-// a time.
+// createEngine loads the verified ournotes-deck WASM runtime and every configured
+// dataset, then exposes a synchronous recommend() that the thread pool calls one
+// job at a time.
 export async function createEngine(config) {
   const runtime = await loadRuntime(config);
   const datasets = {};
@@ -28,16 +31,31 @@ export async function createEngine(config) {
   for (const line of config.datasets) {
     try {
       const dataset = await loadDataset(line, config);
+      const catalog = buildCatalog(dataset.data);
       datasets[line] = dataset;
-      catalogs[line] = buildCatalog(dataset.data);
+      catalogs[line] = catalog;
     } catch (error) {
+      delete datasets[line];
+      delete catalogs[line];
       datasetErrors[line] = error.message;
-      log("error", "dataset load failed", { line, error: error.message });
+      log(config, "error", "dataset load failed", { line, error: error.message });
     }
   }
   if (Object.keys(datasets).length === 0) {
     throw new Error("no deck dataset could be loaded");
   }
+
+  const model = runtime.descriptor.model ?? {};
+  const engineMeta = {
+    engineName: model.name ?? "ournotes-deck",
+    engineVersion: model.version ?? null,
+    engineSource: model.source ?? OURNOTES_DECK_REPOSITORY,
+    commit: model.commit ?? null,
+    patchSha256: model.patchSha256 ?? null,
+    wasmBindgen: model.wasmBindgen ?? null,
+    jsSha256: runtime.jsSha256,
+    wasmSha256: runtime.wasmSha256,
+  };
 
   function datasetReason(line) {
     if (datasetErrors[line]) return datasetErrors[line];
@@ -56,7 +74,7 @@ export async function createEngine(config) {
       solvers[line] = new runtime.module.DeckSolver(datasets[line].bytes, {
         datasetId: datasets[line].datasetId,
       });
-      log("info", "solver created", { line, datasetId: datasets[line].datasetId });
+      log(config, "info", "solver created", { line, datasetId: datasets[line].datasetId });
     }
     return solvers[line];
   }
@@ -88,8 +106,7 @@ export async function createEngine(config) {
       line,
       region: dataset.region,
       datasetId: dataset.datasetId,
-      commit: runtime.descriptor.model?.commit ?? null,
-      patchSha256: runtime.descriptor.model?.patchSha256 ?? null,
+      ...engineMeta,
       venue: built.venue,
       cards,
     });
@@ -113,9 +130,14 @@ export async function createEngine(config) {
       ),
       datasetErrors,
       engine: {
-        commit: runtime.descriptor.model?.commit ?? null,
-        patchSha256: runtime.descriptor.model?.patchSha256 ?? null,
-        wasmSha256: runtime.wasmSha256,
+        name: engineMeta.engineName,
+        version: engineMeta.engineVersion,
+        source: engineMeta.engineSource,
+        commit: engineMeta.commit,
+        patchSha256: engineMeta.patchSha256,
+        wasmBindgen: engineMeta.wasmBindgen,
+        jsSha256: engineMeta.jsSha256,
+        wasmSha256: engineMeta.wasmSha256,
       },
     };
   }

@@ -42,6 +42,7 @@ type Client struct {
 	mu        sync.Mutex
 	failures  int
 	openUntil time.Time
+	halfOpen  bool
 
 	requests     atomic.Uint64
 	errors       atomic.Uint64
@@ -80,7 +81,12 @@ func New(base, key, adminKey string, timeout time.Duration) *Client {
 		base:     strings.TrimRight(strings.TrimSpace(base), "/"),
 		key:      strings.TrimSpace(key),
 		adminKey: strings.TrimSpace(adminKey),
-		http:     &http.Client{Timeout: timeout},
+		http: &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
@@ -105,7 +111,8 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	if !c.Configured() {
 		return nil, ErrDisabled
 	}
-	if !c.allow() {
+	probe, allowed := c.allow()
+	if !allowed {
 		c.circuitSkips.Add(1)
 		return nil, &upstream.Error{
 			Status:   http.StatusServiceUnavailable,
@@ -117,13 +124,22 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	c.requests.Add(1)
 	payload, err := c.call(ctx, method, path, query, body, admin)
 	if localErr := ctx.Err(); localErr != nil {
+		if probe {
+			c.releaseProbe()
+		}
 		return nil, localErr
 	}
 	if err != nil {
 		c.errors.Add(1)
 	}
-	c.record(err)
+	c.record(err, probe)
 	return payload, err
+}
+
+func (c *Client) releaseProbe() {
+	c.mu.Lock()
+	c.halfOpen = false
+	c.mu.Unlock()
 }
 
 func (c *Client) call(ctx context.Context, method, path string, query url.Values, body []byte, admin bool) (json.RawMessage, error) {
@@ -149,7 +165,7 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 	}
 	request, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
-		return nil, &upstream.Error{Status: 0, Code: "ranking_unreachable", Message: err.Error(), Upstream: upstreamName}
+		return nil, &upstream.Error{Status: 0, Code: "ranking_unreachable", Message: "ranking request failed", Upstream: upstreamName}
 	}
 	request.Header.Set("Authorization", "Bearer "+key)
 	request.Header.Set("Accept", "application/json")
@@ -161,9 +177,17 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 		return nil, classifyTransport(err)
 	}
 	defer func() { _ = response.Body.Close() }()
-	payload, readErr := io.ReadAll(io.LimitReader(response.Body, maxBody))
+	payload, readErr := io.ReadAll(io.LimitReader(response.Body, maxBody+1))
 	if readErr != nil {
 		return nil, classifyTransport(readErr)
+	}
+	if int64(len(payload)) > maxBody {
+		return nil, &upstream.Error{
+			Status:   http.StatusBadGateway,
+			Code:     "ranking_response_too_large",
+			Message:  "ranking response exceeded size limit",
+			Upstream: upstreamName,
+		}
 	}
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		if len(payload) == 0 {
@@ -182,7 +206,7 @@ func classifyTransport(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
 		return &upstream.Error{Status: http.StatusGatewayTimeout, Code: "ranking_timeout", Message: "ranking request timed out", Upstream: upstreamName}
 	}
-	return &upstream.Error{Status: 0, Code: "ranking_unreachable", Message: truncate(err.Error(), 240), Upstream: upstreamName}
+	return &upstream.Error{Status: 0, Code: "ranking_unreachable", Message: "ranking request failed", Upstream: upstreamName}
 }
 
 func errorFrom(response *http.Response, payload []byte) error {
@@ -252,23 +276,28 @@ func parseRetryAfter(raw string) time.Duration {
 	return 0
 }
 
-func (c *Client) allow() bool {
+func (c *Client) allow() (probe bool, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.openUntil.IsZero() {
-		return true
+		return false, true
 	}
 	if time.Now().Before(c.openUntil) {
-		return false
+		return false, false
 	}
-	// Half-open: let one probe through. A second failure re-opens the circuit.
-	c.openUntil = time.Time{}
-	return true
+	if c.halfOpen {
+		return false, false
+	}
+	c.halfOpen = true
+	return true, true
 }
 
-func (c *Client) record(err error) {
+func (c *Client) record(err error, probe bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if probe {
+		c.halfOpen = false
+	}
 	if err == nil {
 		c.failures = 0
 		c.openUntil = time.Time{}
@@ -278,17 +307,27 @@ func (c *Client) record(err error) {
 	if !errors.As(err, &upstreamErr) {
 		return
 	}
+	// Local configuration/credential checks never reached the ranking service.
+	if upstreamErr.Code == "ranking_admin_not_configured" {
+		return
+	}
 	switch upstreamErr.Status {
 	case 0, http.StatusTooManyRequests, http.StatusInternalServerError,
 		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 	default:
+		// A definitive response from the service proves reachability and
+		// resets the consecutive failure streak.
+		c.failures = 0
+		if probe {
+			c.openUntil = time.Time{}
+		}
 		return
 	}
 	if upstreamErr.Code == "request_canceled" {
 		return
 	}
 	c.failures++
-	if c.failures >= breakerFailures {
+	if probe || c.failures >= breakerFailures {
 		c.openUntil = time.Now().Add(breakerCooldown)
 		c.failures = 0
 	}
