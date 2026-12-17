@@ -1,9 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const MAX_DOWNLOAD = 64 << 20;
+const HEX64 = /^[0-9a-f]{64}$/i;
 
 export function sha256(bytes) {
   return crypto.createHash("sha256").update(bytes).digest("hex");
@@ -24,7 +25,34 @@ function log(config, level, message, fields = {}) {
   else console.log(line);
 }
 
-async function download(url, config, { expectBytes, expectSha256 } = {}) {
+function verifyBytes(url, bytes, { expectBytes, expectSha256 } = {}) {
+  if (bytes.length > MAX_DOWNLOAD) {
+    throw new RuntimeError("integrity", `${url}: body exceeds 64 MiB`);
+  }
+  if (expectBytes !== undefined && bytes.length !== expectBytes) {
+    throw new RuntimeError("integrity", `${url}: expected ${expectBytes} bytes, got ${bytes.length}`);
+  }
+  if (expectSha256 !== undefined) {
+    const actual = sha256(bytes);
+    if (actual !== expectSha256.toLowerCase()) {
+      throw new RuntimeError("integrity", `${url}: sha256 ${actual} != ${expectSha256}`);
+    }
+  }
+  return bytes;
+}
+
+async function download(url, config, options = {}) {
+  // Local bundles built by scripts/build-ournotes-engine.mjs use file:// URLs.
+  // They still pass through the same size/SHA-256 verification as downloads.
+  if (url.startsWith("file:")) {
+    let bytes;
+    try {
+      bytes = await fs.readFile(fileURLToPath(url));
+    } catch (error) {
+      throw new RuntimeError("network", `${url}: ${error?.message || "cannot read file"}`);
+    }
+    return verifyBytes(url, bytes, options);
+  }
   let lastError;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
@@ -39,19 +67,7 @@ async function download(url, config, { expectBytes, expectSha256 } = {}) {
         throw new RuntimeError("network", `${url}: HTTP ${response.status}`);
       }
       const bytes = Buffer.from(await response.arrayBuffer());
-      if (bytes.length > MAX_DOWNLOAD) {
-        throw new RuntimeError("integrity", `${url}: body exceeds 64 MiB`);
-      }
-      if (expectBytes !== undefined && bytes.length !== expectBytes) {
-        throw new RuntimeError("integrity", `${url}: expected ${expectBytes} bytes, got ${bytes.length}`);
-      }
-      if (expectSha256 !== undefined) {
-        const actual = sha256(bytes);
-        if (actual !== expectSha256.toLowerCase()) {
-          throw new RuntimeError("integrity", `${url}: sha256 ${actual} != ${expectSha256}`);
-        }
-      }
-      return bytes;
+      return verifyBytes(url, bytes, options);
     } catch (error) {
       lastError = error;
       if (error instanceof RuntimeError && error.code === "integrity") throw error;
@@ -93,18 +109,34 @@ async function cachedFile(file, config, url, { bytes, sha256: hash }) {
   return downloaded;
 }
 
+function validateRuntimeDescriptor(url, descriptor) {
+  if (!descriptor || typeof descriptor !== "object") {
+    throw new RuntimeError("format", `${url}: runtime descriptor must be an object`);
+  }
+  for (const key of ["js", "wasm"]) {
+    const entry = descriptor[key];
+    if (!entry || typeof entry.url !== "string" || !entry.url) {
+      throw new RuntimeError("format", `${url}: missing ${key}.url entry`);
+    }
+    if (!Number.isSafeInteger(entry.bytes) || entry.bytes < 1) {
+      throw new RuntimeError("format", `${url}: ${key}.bytes must be a positive integer`);
+    }
+    if (typeof entry.sha256 !== "string" || !HEX64.test(entry.sha256)) {
+      throw new RuntimeError("format", `${url}: ${key}.sha256 must be a 64-character hex digest`);
+    }
+  }
+}
+
 export async function loadRuntime(config) {
   const descriptorUrl = config.runtimeUrl;
   const descriptor = await readJson(descriptorUrl, config);
-  if (!descriptor?.js?.url || !descriptor?.wasm?.url) {
-    throw new RuntimeError("format", `${descriptorUrl}: missing js/wasm entries`);
-  }
+  validateRuntimeDescriptor(descriptorUrl, descriptor);
   const resolve = (entry) => new URL(entry.url, descriptorUrl).href;
   const jsUrl = resolve(descriptor.js);
   const wasmUrl = resolve(descriptor.wasm);
   const runtimeDir = path.join(config.dataDir, "runtime");
   const jsFile = path.join(runtimeDir, `solver-${descriptor.js.sha256}.mjs`);
-  const wasmFile = path.join(runtimeDir, `team-engine-${descriptor.wasm.sha256}.wasm`);
+  const wasmFile = path.join(runtimeDir, `ournotes-deck-${descriptor.wasm.sha256}.wasm`);
 
   const [solverBytes, wasmBytes] = await Promise.all([
     cachedFile(jsFile, config, jsUrl, descriptor.js),
@@ -114,9 +146,13 @@ export async function loadRuntime(config) {
   const module = await import(`${pathToFileURL(jsFile).href}?v=${descriptor.js.sha256}`);
   await module.default({ module_or_path: wasmBytes });
 
-  log(config, "info", "Haneoka engine loaded", {
-    commit: descriptor.model?.commit,
-    patch: descriptor.model?.patchSha256,
+  const model = descriptor.model ?? {};
+  log(config, "info", "ournotes-deck engine loaded", {
+    name: model.name ?? "ournotes-deck",
+    version: model.version ?? null,
+    source: model.source ?? null,
+    commit: model.commit ?? null,
+    wasmBindgen: model.wasmBindgen ?? null,
     wasm: descriptor.wasm.sha256,
   });
   return {

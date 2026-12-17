@@ -1458,7 +1458,7 @@ GOTOOLCHAIN=local ./.toolchain/go/bin/go.exe build -trimpath -ldflags="-s -w" -o
 
 ### 7.2 compose
 
-追加到 `deploy/docker-compose.yml`（【规划】片段；当前 compose 只有 `moenotes-api`/`cloud`/`haneoka-worker`，见 `deploy/docker-compose.yml:6,21,48`）：
+追加到 `deploy/docker-compose.yml`（【规划】片段；当前 compose 只有 `moenotes-api`/`cloud`/`haneoka-worker`（ournotes-deck worker），见 `deploy/docker-compose.yml:6,21,48`）：
 
 ```yaml
   moenotes-ranking:

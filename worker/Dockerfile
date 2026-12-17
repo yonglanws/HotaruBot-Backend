@@ -1,7 +1,7 @@
 FROM node:24-alpine
 
 WORKDIR /app
-COPY package.json NOTICE ./
+COPY package.json NOTICE LICENSE-MIT LICENSE-APACHE ./
 COPY src ./src
 
 RUN mkdir -p /data && chown -R node:node /data /app

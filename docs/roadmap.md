@@ -31,7 +31,7 @@
 | 架构 | **4 / 5** | 分层、缓存、队列、熔断都已成型，降级语义清楚；扣分在单实例假设。客户端限速已在 Now 阶段补上（§2.5 N-02）。 | L1 LRU + L2 SQLite + singleflight（`internal/cache/cache.go:119-252`）；有界组卡队列（`internal/service/deck.go:88-102`）；熔断与回退（`internal/upstream/circuit.go:8-11`、`internal/upstream/router.go:104-127`）；`Gateway`/`OpenPlatform` 构造时 limiter 传 `0`（`internal/upstream/gateway.go:18`、`internal/upstream/openplatform.go:18`）；单实例说明见 `docs/architecture.md:204`。 |
 | 功能 | **3 / 5** | 查询主干齐，真正的差距在数据链路：榜线只有快照、无历史/预测/订阅；绑定每个区服一条，缺列表/切换 UI。 | 29 个指令 kind、195 个触发词（Now 阶段后；对标归档 §1.1 记的是 27/181 的审计基线）；矩阵 11 条完全一致、8 条被标为需别名（其中 `活动`/`榜线` 已有，`个人信息`/`打歌进度`/`卡牌列表`/`查bpm` 已落地，实际剩余别名缺口 3 条：`sk线`/`挑战组卡`/`长草组卡`）、52 条需新实现、39 条不适用（§4.8）；榜线 `GET /v1/event/{region}/{eventID}/ranking` 只透传当前快照，TTL 30 秒（`docs/api.md:59-62`、`internal/config/config.go:81`）；SQLite 只有四张表（`internal/store/store.go:92-138`）；当时的 README 状态清单把历史榜线、订阅推送/管理后台/压测列为未完成。 |
 | 绘图 | **2 / 5** | 能出图、模板多、测试在涨，但每页背 1.55 MB 字体、插件侧无结果缓存。Now 阶段已修掉图标重复、列表无上限与事件循环阻塞（见 §2.5）。 | 22 个模板、144 个插件测试；`res/noto-subset.b64.txt` 1,553,080 B，每页注入；`LIST_ITEM_LIMIT = 40` 已加（原先 2000 项 → 70.3 MiB HTML）；20 卡页 762 KiB → 128 KiB（渲染审计归档 §0、§3、§2.5）。 |
-| 运维 | **2.5 / 5** | 探针、状态、compose、CI 都有；缺指标导出、告警、压测，备份仍是手工步骤。 | `GET /healthz`、`GET /readyz`（`internal/httpapi/handlers.go:15-26`）；`/v1/status` 暴露缓存/队列/上游计数（`internal/service/service.go:102-115`）；compose 有 `moenotes-api`/`cloud`/`haneoka-worker`（`deploy/docker-compose.yml:6,21,48`）；CI 两个 job（`.github/workflows/ci.yml:11-38`）；备份清单在 `docs/deployment.md:212-217`；本次未发现 Prometheus 导出或告警配置。 |
+| 运维 | **2.5 / 5** | 探针、状态、compose、CI 都有；缺指标导出、告警、压测，备份仍是手工步骤。 | `GET /healthz`、`GET /readyz`（`internal/httpapi/handlers.go:15-26`）；`/v1/status` 暴露缓存/队列/上游计数（`internal/service/service.go:102-115`）；compose 有 `moenotes-api`/`cloud`/`haneoka-worker`（ournotes-deck worker）（`deploy/docker-compose.yml:6,21,48`）；CI 两个 job（`.github/workflows/ci.yml:11-38`）；备份清单在 `docs/deployment.md:212-217`；本次未发现 Prometheus 导出或告警配置。 |
 | 兼容 | **3 / 5** | 11 条 Haruki 指令完全一致；Now 阶段补齐了别名、榜线参数与每指令 help，剩余差距是事件选择器与输出形态（图）。 | 对标归档 §4.8、§5.3；插件已有 `REGIONS`/`REGION_ALIASES` 与 `cn/tw/hk` 脚本差异（`bdon/constants.py:101-160`）；P0 差距清单见 §6.1。 |
 
 ### 1.3 一句话判断
@@ -207,7 +207,7 @@ Now 验收不包含榜线历史、事件选择器、渲染缓存和指标；这�
   进行中的活动，没有进行中时取最近的未开始活动，再退到最近结束的活动。
 - 覆盖：`查榜`、`榜线历史`、`查卡组`、`查活动`、`组卡` 及其变体共用同一区服日历规则；
   显式 ID 保留原有写法。越界或日历缺失时明确报错，不会把选择器当活动 ID 或歌曲 ID。
-- 输出与帮助：榜线图优先、文本兜底；组卡保留文本兜底与 Haneoka 署名。
+- 输出与帮助：榜线图优先、文本兜底；组卡保留文本兜底与 ournotes-deck 署名。
   `bdon/help.py`、`help.html`、插件 README 与 `DECK_USAGE` 都补充了写法。
 - 验收：`tests/test_event_selector.py` 用固定时钟回归各指令和异常分支，
   `tests/test_help.py` 与 `tests/test_commands.py` 覆盖帮助和别名。§4.1 的 8 条清单已
@@ -492,7 +492,7 @@ X-08 在此之外提供 Prometheus 文本指标：
 |---|---|---|
 | 上游 | 单账号约 1 req/s；10k 注册/2k DAU 估算峰值上游 0.24–0.48 QPS | `architecture.md` 容量模型 |
 | 榜线采样 | 默认 0.25 rps 独立令牌桶；gateway-only；与 cloud 共用账号时仍竞争额度 | 榜线服务设计归档 §2.5、§8.4 R3 |
-| 组卡 | cloud 并发不大于 worker 的 `HANEOKA_WORKER_CONCURRENCY`（worker 内部读 `WORKER_CONCURRENCY`），让突发在 cloud 排队 | `deployment.md`、`worker/src/config.mjs` |
+| 组卡 | cloud 并发不大于 worker 的 `HANEOKA_WORKER_CONCURRENCY`（兼容变量名）（worker 内部读 `WORKER_CONCURRENCY`），让突发在 cloud 排队 | `deployment.md`、`worker/src/config.mjs` |
 | 渲染 | 本地结果 LRU；全局并发队列等改动留到有部署指标后 | 渲染审计归档 §5.2/§5.3 |
 
 **压测**：已记录本地 [2× 入口峰值](capacity-test.md) 的延迟、错误、429、队列与缓存命中。
@@ -500,7 +500,7 @@ X-08 在此之外提供 Prometheus 文本指标：
 
 ### 6.5 CI
 
-`.github/workflows/ci.yml` 保留 `go-cloud`（vet、格式、race）与 `haneoka-worker`（Node 22）。
+`.github/workflows/ci.yml` 保留 `go-cloud`（vet、格式、race）与 `deck-worker`（Node 22）。
 `bash scripts/check.sh` 不跑插件或 race；告警有独立测试工作流。可选的跨仓库
 `Plugin contract` 手动工作流固定审阅过的插件 SHA；未公开的提交用本地脚本验证，
 前置条件见 [`deployment.md`](deployment.md#11-跨仓库契约验证)。
@@ -552,7 +552,7 @@ X-08 在此之外提供 Prometheus 文本指标：
 8. **不照抄 Haruki 的 SSE/多 bot 选举/Noise 协议**；AstrBot 侧用定时任务 + `event.send`。
 9. **不照搬 Haruki 的区服枚举**：Haruki 的 `cn` 是国服，邦多利的 `cn/tw/hk` 是同一服务器的不同脚本（对标归档 §5.5）。
 10. **不在云端仓库改插件代码**；插件改动在插件仓库单独提交（插件独立仓库）。
-11. **不删 Haneoka 署名**：任何组卡结果都必须保留 `Team-building algorithm from Haneoka — https://haneoka.org`（Haneoka 署名要求）。
+11. **不删 ournotes-deck 署名**：任何组卡结果都必须保留 `Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck` 与 `engine` 来源元数据。
 
 ---
 
@@ -564,7 +564,7 @@ X-08 在此之外提供 Prometheus 文本指标：
 |---|---|---|---|---|---|---|
 | **R-01** | 上游限流/429，突发查询把配额打满 | 高 | 高 | `moenotes-api` 单账号约 1 req/s（`docs/architecture.md:167-175`）；cloud 无客户端限速（`internal/upstream/gateway.go:18` 传 0） | 客户端令牌桶；账号池；缓存/singleflight；采样令牌桶 0.25 rps（共用账号时给查询留余量）；429 率告警；压测 | N-02、X-01、X-08 |
 | **R-02** | 存档合规/隐私：明文、密钥丢失、外部渲染泄露 | 中 | 高 | 明文只在内存（`internal/service/save.go:168-184`）；`save.key` 丢失不可解密（`docs/deployment.md:212-217`）；整页资料卡发往外部 t2i（渲染审计归档 R-15） | 继续 AES-256-GCM + 内存解析；备份 key 与 DB 成对；外部渲染最小化发送/告知/白名单；输出打码；日志脱敏 | 持续、L-03、X-07 |
-| **R-03** | Haneoka AGPL-3.0-only + §7(b) 署名遗漏 | 低 | 高 | 引擎许可与署名义务（`worker/NOTICE:1-25`、`worker/README.md:153-161`）；署名固定文本（`worker/src/adapter.mjs:4`） | 结果原样保留 `attribution`；图片/文本都展示；改结果结构时加测试；NOTICE 不删 | 持续、N-06、X-04 |
+| **R-03** | ournotes-deck 许可证/署名遗漏 | 低 | 中 | 引擎为 MIT OR Apache-2.0；许可证与署名说明（`worker/NOTICE`、`worker/LICENSE-*`）；固定文本（`worker/src/engine-pin.mjs`） | 结果原样保留 `attribution`；图片/文本都展示；改结果结构时加测试；NOTICE 不删 | 持续、N-06、X-04 |
 | **R-04** | 预测准确率低，用户不信任 | 高 | 中 | 无历史/无回测（榜线服务设计归档 §5.5）；外部源是否覆盖邦多利未验证（对标归档 §6.4.2） | 先采样 3 个完整活动；回测门禁；区间/置信度/免责声明；默认关闭；结束前 1 小时拒绝 | L-01 |
 | **R-05** | 单点：cloud/SQLite/t2i/worker/上游账号 | 中 | 高 | 单实例说明（`docs/architecture.md:204`）；SQLite 单写者；t2i 不在本仓库；worker 可选 | 探针/告警；备份/恢复演练；降级链；有界队列；多实例前置条件满足后再扩 | 持续、L-04、L-05 |
 | **R-06** | 渲染超时/413/页面过大 | 中 | 中 | 列表无上限 70.3 MiB；t2i `MAX_HTML_BYTES` 32 MiB（渲染审计归档 §0） | 列表上限 40；体积预算；超时回退；信号量；缓存 | N-07、X-07 |

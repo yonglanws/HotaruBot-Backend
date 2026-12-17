@@ -15,7 +15,7 @@ HotaruBot-Backend 是《BanG Dream! Our Notes》（邦多利）的“Go 云端 +
 | 部分 | 位置 | 技术 | 职责 |
 |---|---|---|---|
 | `ournotes-cloud` | **本仓库** | Go 1.27、标准库 `net/http`、`modernc.org/sqlite` | API、缓存、绑定、存档导入、组卡队列；只绑内网 |
-| `haneoka-worker` | 本仓库 `worker/` | Node.js >= 22、`worker_threads`、WASM | 组卡搜索；可选，未配置时组卡返回 `unavailable` |
+| `ournotes-deck-worker` | 本仓库 `worker/` | Node.js >= 22、`worker_threads`、WASM | 加载 StarMoe-org/ournotes-deck 执行组卡搜索；可选，未配置时组卡返回 `unavailable`（Compose 服务名 `haneoka-worker` 与 `HANEOKA_WORKER_*` 变量为兼容既有部署保留） |
 | `astrbot_plugin_bdon` | 独立 git 仓库（本机 checkout 见 §3.1 的 `$PLUGIN`） | Python、AstrBot Star、Jinja2 | 指令解析、MasterData、图片渲染、聊天投递 |
 | `moenotes-api` | 不在本仓库 | 自建游戏协议网关 | 实时玩家资料、榜线、卡池、公告；单账号约 1 req/s |
 | StarMoe Open Platform | 外部服务（bdon.moe） | HTTP API | 存档下载（`saves:read`）+ 查询兜底 |
@@ -28,7 +28,7 @@ HotaruBot-Backend 是《BanG Dream! Our Notes》（邦多利）的“Go 云端 +
   Open Platform（`moenotes_client_secret`），但榜线/公告/组卡/导入存档仍需要 cloud。
 - 插件是独立仓库、独立版本（插件仓库 `metadata.yaml` 当前 `v1.12.0`）。**不要在本仓库里改插件代码，也不要把插件复制进来。**
 - 云端不产出任何像素：榜线/公告/卡组是原始 JSON，名片图来自上游，组卡结果图由插件渲染。
-- `worker/` 的引擎与数据集不随仓库分发，运行时从 `bdon.moe` / `storage.bdon.moe` 下载并校验。
+- `worker/` 的引擎与数据集不随仓库分发，默认从 `bdon.moe/ournotes-deck-engine/runtime.json` 与 `storage.bdon.moe` 下载并校验；也可用 `worker/scripts/build-ournotes-engine.mjs` 构建固定 commit 的本地引擎包（`file://` 清单）。
 
 ```text
 QQ / OneBot
@@ -41,7 +41,7 @@ ournotes-cloud（本仓库）
   ├─ L1 内存 LRU + L2 SQLite + singleflight
   ├─ 上游 Router → moenotes-api / StarMoe Open Platform
   ├─ SQLite：bindings / save_imports / cache / deck_jobs
-  └─ 有界队列 → haneoka-worker（Node + WASM）
+  └─ 有界队列 → ournotes-deck-worker（Node + WASM）
 ```
 
 ---
@@ -64,10 +64,10 @@ HotaruBot/
 │   ├── secret/secret.go           # 存档 AES-256-GCM
 │   ├── upstream/                  # httpclient / gateway / openplatform / router / circuit
 │   └── model/model.go             # 领域模型、region 与 profile ID 规则
-├── worker/                        # Haneoka worker（Node，无 npm 依赖）
-│   ├── src/{server,pool,thread,engine,runtime,adapter,catalog,config}.mjs
-│   ├── scripts/smoke.mjs
-│   └── test/{adapter,runtime}.test.mjs
+├── worker/                        # ournotes-deck worker（Node，无 npm 依赖）
+│   ├── src/{server,pool,thread,engine,runtime,adapter,catalog,config,engine-pin}.mjs
+│   ├── scripts/{smoke,build-ournotes-engine,benchmark}.mjs
+│   └── test/{adapter,cancellation,runtime}.test.mjs
 ├── deploy/                        # docker-compose、.env.example、ranking.env.example、moenotes-api 配置模板
 ├── docs/                          # api / architecture / deployment / 对标、设计、审计
 ├── scripts/                       # check.sh、build.sh、dev.sh
@@ -81,7 +81,7 @@ HotaruBot/
 | `internal/config` | 全部配置来自环境变量，`.env` 先加载；校验 `UPSTREAM_MODE` 与必填密钥 | `config.Load`（`internal/config/config.go:62`） |
 | `internal/httpapi` | 路由、Bearer/Admin 鉴权、JSON 错误映射、请求日志、panic 恢复 | `httpapi.New`（`internal/httpapi/server.go:16`） |
 | `internal/service` | 参数校验、region 归一化、缓存键、上游调用、存档导入/派生、组卡任务与 worker 池 | `service.New`（`internal/service/service.go:66`） |
-| `internal/store` | SQLite 读写池、四张表、按领域拆分的 CRUD | `store.Open`（`internal/store/store.go:28`） |
+| `internal/store` | SQLite 读写池、绑定/存档/缓存/组卡/配对表、按领域拆分的 CRUD | `store.Open`（`internal/store/store.go:28`） |
 | `internal/cache` | L1 LRU（512 条 / 单条 2 MiB / 总 64 MiB）+ L2 SQLite + 按 key singleflight | `Cache.FetchJSON`（`internal/cache/cache.go:125`） |
 | `internal/ranking` | 榜线历史：独立 SQLite（5 张 P0 表）、gateway 采样器、`events`/`line`/`history`/`health` API | `ranking.Open`、`NewSampler`、`NewServer`（`internal/ranking/store.go`、`sampler.go`、`api.go`） |
 | `internal/rankingclient` | cloud → ranking 的 JSON 客户端：Bearer、超时→504、错误归一、3 次失败/30s 熔断 | `rankingclient.New`、`Client.Get`、`Client.PostAdmin`（`internal/rankingclient/client.go`） |
@@ -148,7 +148,7 @@ bash scripts/dev.sh       # go run ./cmd/ournotes-cloud
 `.github/workflows/ci.yml` 有两个 job：
 
 - `go-cloud`：`go vet ./...` → `gofmt -l .`（有输出即失败）→ `go test -race -count=1 ./...`。
-- `haneoka-worker`：Node 22，`working-directory: worker`，`node --test "test/*.test.mjs"`。
+- `deck-worker`：Node 22，`working-directory: worker`，`node --test "test/*.test.mjs"`。
 
 ### 3.3 worker 与插件
 
@@ -168,7 +168,7 @@ python -m pytest tests -q
 
 - `go test ./...`：全部包通过（`cmd/`、`internal/bootstrap`、`internal/config`、`internal/model` 无测试文件）。
 - `go vet ./...`、`go fmt ./...`、`go build ./...`：通过，`go fmt` 未改动文件。
-- `bash scripts/check.sh`：输出 `all checks passed`；其中 worker `24` 项通过。
+- `bash scripts/check.sh`：输出 `all checks passed`；其中 worker `34` 项通过。
 - 插件 `python -m pytest tests -q`：本次复核时 `432 passed`（测试数随插件工作树变化，以实际输出为准）。
 - `go test -race` 在**本机 Windows** 失败：`-race requires cgo; enable cgo by setting CGO_ENABLED=1`
   （本机没有可用的 C 工具链）。`-race` 只在 Linux CI 上跑，见 §7。
@@ -218,7 +218,8 @@ python -m pytest tests -q
   `max(16, DECK_MAX_CONCURRENT*8)`（`internal/service/service.go:66-84`）。
 - `DECK_MAX_CONCURRENT` 个 `deckWorker` 消费队列（`internal/service/service.go:87-90`）。
 - 入队用非阻塞 `select`；队列满时把任务标记为 `failed`，并返回
-  `429 deck_queue_full` + `Retry-After: 5`（`internal/service/deck.go:88-102`）。
+  `429 deck_queue_full` + `Retry-After: 5`。同一发送者运行中/排队中任务达到
+  `DECK_MAX_PENDING_PER_USER`（默认 4）时，提前返回 `429 deck_user_limit` + `Retry-After: 5`。
 - 每个任务 10 分钟上限（`internal/service/deck.go:162`）；worker 调用超时 180 秒
   （`internal/service/service.go:82`）。
 - 进程重启时 `FailStaleDeckJobs` 把遗留的 `queued/running` 关闭为 `failed`
@@ -274,6 +275,15 @@ python -m pytest tests -q
 - 缓存键是 `ranking:events|line|history:...`，`ranks` 先排序去重；TTL 来自
   `RANKING_CACHE_TTL_*`。改配置同步 `deploy/.env.example`、`deploy/ranking.env.example`
   与 `docs/deployment.md`；改 API 同步 `docs/api.md` 与 `docs/ranking-service.md`。
+- **个人激奏排行**：`GET /v1/arena/{region}/{seasonID}/player/{profileID}?bandId=&window=` 由
+  `internal/service/arena_lookup.go` + `internal/upstream/haneoka.go` 实现；Haneoka 公开
+  game-records API（`ARENA_LOOKUP_BASE`，默认 `https://haneoka.org`，置空关闭）按公开
+  `profileId` 定位本人行并读取附近窗口，归一化为公开 Arena 榜兼容的 `ranking` 条目；
+  **不调用私有 `ArenaMyRank`、不读存档、不需要游戏账号**，缓存键
+  `arena-player:<region>:<season>:<band>:<profile>:<window>`、TTL `CACHE_TTL_EVENT`。
+  错误固定映射为 `arena_player_not_found` / `arena_lookup_disabled` /
+  `arena_lookup_unavailable` / `arena_lookup_invalid_response`，不透传上游错误正文。
+  改配置同步 `deploy/.env.example` 与 `docs/deployment.md`；改 API 同步 `docs/api.md`。
 
 ### 4.5 存档 AES-256-GCM 与明文生命周期
 
@@ -287,8 +297,18 @@ python -m pytest tests -q
   （8 MiB gzip / 32 MiB JSON 上限）→ 生成摘要 → 把 `_player` 重新序列化后加密
   → 写 `save_imports.player_blob`（`internal/service/save.go:22-26`、`:32-69`、`:71-114`、
   `internal/store/store.go:104-113`）。
+- 版本化自动同步：`verify-owner` 返回当前 `saveVersion`（上传 JSON 的 SHA-256）与
+  `uploadedAt`；`save_imports` 的 `source_version` / `source_uploaded_at` 记录快照来源版本。
+  下载内容解压后的 SHA-256 必须等于 `saveVersion`。`authorizeSave` 比较当前版本与快照来源
+  版本并标记 stale；`save-access` 只报告 `stale`，`inventory` / `progression(autoImport=1)`
+  / 组卡创建在 stale 时经 singleflight 自动重新下载、加密并 CAS 更新；读取路径与旧组卡任务
+  拒绝 stale；版本一致时不重复下载。
 - 对外只返回 `InventorySummary` 或 `SaveProgression`，从不返回 `_player`
   （`internal/model/model.go:86-102`、`internal/service/save.go:116-154`）。
+- 身份：数值 QQ 发送者使用规范平台键 `qq`（`model.CanonicalQQPlatform`）+ QQ 号，跨 AstrBot 适配器实例/`get_self_id()` 变化保持稳定；旧 `bot:<28位hex>` 平台仍被 `RequestScope.Valid()` 接受。schema v6 把旧适配器哈希下同 QQ 的绑定/偏好合并去重到 `qq`，`bindings.proof_platform` 保留旧证明 subject 平台，重新配对成功后更新。
+- 作用域：`save-access`、`progression` 与 `/v1/deck/*` 允许 `X-BDON-Audience: private|group`（群聊仍按发送者本人属主核验与快照校验；群聊 `progression` 仅用于本人 `/查资料` 资料卡）；`import`/`inventory` 与私聊配对 `/v1/binding-links*` 只允许 `private`（配对不接受 `X-BDON-Region`）；`internal/httpapi/middleware.go` 的 `bindingLinkScope`/`deckScope`/`deckJobLookup` 与 `internal/service/binding.go` 的 `authorizeDeckSave`。
+- 私聊配对：`POST /v1/binding-links` 与 `/status` 仅在 `OWNER_VERIFIER_MODE=starmoe` 且配置开放平台 Client ID/Secret 时启用；同一发送者在上一个票据仍为 `pending` 时受 `BINDING_LINK_COOLDOWN`（默认 30s）限制，间隔内返回 `429 binding_link_rate_limited` + `Retry-After` 且不请求上游、不替换当前票据/回执；配对已完成或已过期时可直接发起下一次配对。云端用 `HMAC-SHA256(OPEN_PLATFORM_APP_KEY, clientID + "\0" + platform + "\0" + sender)` 生成 `subject`，只把 64 位十六进制伪名发给 StarMoe，不传原始发送者 ID。`binding_links` 表仅保存票据 SHA-256 摘要、完成回执和发起时间戳；票据/六位确认码绝不写日志。**先核验归属、再下载存档**，同一票据重复查询复用完成回执；导入已验证的存档时复用本次请求刚取得的 grant（`importApprovedSave`），不重复调用 `verify-owner`；解绑会原子清理该发送者的票据/回执，防止延迟状态轮询恢复已解绑绑定。配置 `OWNER_VERIFIER_MODE=starmoe` 时 `OPEN_PLATFORM_INVITE` 必须是 HTTPS 账号页且不含凭据/查询串/片段；旧模板 `https://bdon.moe/open-platform` 自动归一化为 `https://bdon.moe/account`。轮换 `OPEN_PLATFORM_APP_KEY` 会改变 `subject`，用户需重新配对。账号页手动 `saves:read` 授权不产生 `save_link_proofs`，不能用于建立聊天身份绑定。
+- 槽位序号：同一发送者同一区服的 `slot_order` 在插入/删除事务内重排为连续的 `1..N`，恒等于用户槽位 `u1..uN`；首绑或主号被删时由剩余最小 `slot_order` 递补主号。同区同 `profileId` 是幂等元数据刷新（保留 ID/generation/存档），不同 `profileId` 新建槽位；换绑必须先 DELETE 再 POST。
 - 组卡需要 `_player` 时，`playerObject` 从库里解密到内存，再随请求体发给 worker
   （`internal/service/save.go:167-184`、`internal/service/deck.go:166-183`）。
 - 日志里不要出现存档内容、账号、Bearer、密钥；只记录 `request_id`、`upstream`、
@@ -296,16 +316,23 @@ python -m pytest tests -q
 - 备份：部署机上的 `deploy/data/cloud/ournotes.db` 与 `deploy/data/cloud/save.key` 必须一起备份，
   丢 key 等于已存存档不可解密（`docs/deployment.md:204-209`）。
 
-### 4.6 Haneoka 署名
+### 4.6 ournotes-deck 引擎、许可与署名
 
-- 引擎是 **AGPL-3.0-only + section 7(b) 署名**；本仓库不重新分发 WASM，worker 启动时下载并
-  校验 `sha256`/字节数（`worker/README.md:127-134`、`worker/NOTICE:19-21`）；许可与署名条款
-  见 `worker/README.md:153-161`。
-- 固定署名文本：`Team-building algorithm from Haneoka — https://haneoka.org`
-  （`worker/src/adapter.mjs:4`、`worker/NOTICE:1-24`）。
-- worker 在成功结果里返回 `attribution`；cloud 原样存进 `result`；插件在图片和文本里都保留
-  （插件仓库 `bdon/deck.py:135`、`bdon/deck.py:1236-1237`、`bdon/deck.py:1296`）。
-- **任何展示组卡结果的界面都必须保留这行署名**；改结果结构时不要把它删掉。
+- 引擎是 **StarMoe-org/ournotes-deck**（`wasm/recommend`），固定 commit 见
+  `worker/src/engine-pin.mjs`（当前 `9b175a041b995f3856d7c76bd87228f63f0c5052`，
+  `feat/moenotes-search-port` 分支，版本 `0.0.12`）；采用 **MIT OR Apache-2.0** 双许可。
+- 本仓库不提交 WASM 二进制；worker 启动时按 `OURNOTES_DECK_RUNTIME_URL`（默认
+  `https://bdon.moe/ournotes-deck-engine/runtime.json`）下载并校验 `js`/`wasm` 的 bytes 与
+  sha256，数据集同样校验（`worker/src/runtime.mjs`）。本地可用
+  `node scripts/build-ournotes-engine.mjs` 构建并用 `file://` 清单加载。
+- 线上 `storage.bdon.moe` 的 `deck-data` 快照可能落后于当前引擎：`9b175a04` 需要 1.3.1 的 `MasterArenaLeagueRegulation` / `MasterTryMusic` / `MasterTryMission` 表与新卡；旧快照会让 `/v1/recommend` 返回 `502 engine_error`。生产用 `node scripts/build-live-dataset.mjs --out engine/dataset` 合并 MoeNotes 实时 MasterData/chart overlay，并以 `MUSIC_DATA_INTL` / `MUSIC_DATA_JP` 指向 `file:///app/engine/dataset/{intl,jp}`。
+- 固定署名文本：`Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck`
+  （`worker/src/engine-pin.mjs`、`worker/src/adapter.mjs`、`worker/NOTICE`）。
+- worker 在结果里返回 `attribution` 与 `engine`（`name` / `version` / `commit` / `source` /
+  `wasmSha256`）；cloud 原样存进 `result`；插件在图片和文本里都保留
+  （插件仓库 `bdon/deck.py` 的 `DECK_ATTRIBUTION` / `_deck_attribution`）。
+- 上游许可证文本在 `worker/LICENSE-MIT` 与 `worker/LICENSE-APACHE`；改结果结构时不要删掉署名与
+  `engine` 元数据。
 
 ### 4.7 region 归一化与 ID
 
@@ -327,7 +354,7 @@ python -m pytest tests -q
   （`internal/store/store.go:35-39`）。
 - `:memory:` 或 `mode=memory` 时读池与写池是**同一个** `*sql.DB`（单池），因为内存库按连接
   隔离，开第二个池会看到空库（`internal/store/store.go:28-58`）。
-- 四张表：`bindings`、`save_imports`、`cache`、`deck_jobs`；`save_imports` 对 `bindings`
+- 表：`bindings`、`save_imports`、`cache`、`deck_jobs`、`binding_links`（另有 `user_preferences`）；`save_imports` 对 `bindings`
   有 `ON DELETE CASCADE`（`internal/store/store.go:91-141`）。
 - 业务测试通常用 `t.TempDir()` 下的文件库；`internal/store/memory_regression_test.go` 单独
   覆盖 `:memory:` 与 `mode=memory`，验证共用连接池并能读回写入的绑定。改 `Open` 的内存库路径时
@@ -336,13 +363,16 @@ python -m pytest tests -q
 ### 4.9 错误映射与探针
 
 - `writeError` 的映射：`ValidationError` → 400 `invalid_request`；`store.ErrNotFound` → 404；
-  `ErrSaveFormat` → 502 `invalid_save`；`upstream.Error` 按状态映射（404/429/503/504，其余 502）；
-  未知错误 → 500 `internal server error`，细节只进日志（`internal/httpapi/errors.go:23-65`）。
+  `ErrSaveFormat` → 502 `invalid_save`；`OwnerVerifierRateLimitError` → 429
+  `owner_verifier_rate_limited` + `Retry-After`；`upstream.Error` 按状态映射（404/429/503/504，其余 502）；
+  未知错误 → 500 `internal server error`，细节只进日志（`internal/httpapi/errors.go`）。
 - `GET /healthz` 不碰数据库，固定 `{"status":"ok"}`。
 - `GET /readyz` 只 `Ping` SQLite；失败返回 503 `{"error":{"code":"not_ready","message":"database is not ready"}}`，
   **不把底层错误文本返回给调用方**（`internal/httpapi/handlers.go:15-26`）。
-- 上游错误消息会透传给调用方（`upstreamErr.Message`），因此上游客户端不能把密钥、请求头或
-  存档内容拼进错误消息。
+- 绑定/存档/库存/组卡路径（`/v1/binding*`、`/v1/saves*`、`/v1/inventory*`、`/v1/deck*`）
+  的上游错误只返回按状态/机器码映射的固定安全文案（`safeUpstreamMessage`），不返回
+  `upstreamErr.Message`；其他公开查询路径仍会透传 `upstreamErr.Message`。因此上游客户端
+  不能把密钥、请求头或存档内容拼进错误消息。
 
 ---
 
@@ -450,9 +480,8 @@ python -m pytest tests -q
 - `deploy/.env` 已被 `.gitignore` 忽略（`.gitignore:12`）；`.gitignore` 还忽略了
   `deploy/data/`、`deploy/accounts/` 和 `deploy/moenotes-api/config.toml`（部署时从
   `deploy/moenotes-api/config.example.toml` 复制），这些都不应提交。
-- `config.Load` 在 `CLOUD_API_KEY` 为空时会退化为开发密钥并打 warning
-  （`internal/config/config.go:98-101`）；**这只用于本地开发**，生产必须显式设置。
-  这条 warning 会把开发密钥的值写进日志，生产日志里出现它就说明配置缺失，应立即补齐并轮换。
+- `config.Load` 在 `CLOUD_API_KEY` 为空时默认 fail-closed 拒绝启动
+  （`internal/config/config.go`）；仅在显式设置 `ALLOW_DEV_API_KEY=1` 时才允许使用本地开发回退密钥并打 warning（不再记录密钥值）。生产必须显式设置 `CLOUD_API_KEY`。
 - 不要在 `docs/`、`README.md`、测试夹具里写任何真实 key；示例用 `change-me` 或 `$VAR`。
 - **密钥泄露处置**：一旦密钥出现在聊天、日志、截图、issue 或提交里，视为已泄露：
   1. 到签发方吊销并重新签发——`OPEN_PLATFORM_APP_KEY` 在 bdon.moe/open-platform；
@@ -474,13 +503,11 @@ python -m pytest tests -q
 
 - 允许记录：`request_id`、`upstream` 名、HTTP 状态、机器码、计数、耗时。
 - 禁止记录：`Authorization`、任何 key/token、存档 `_player` 内容、账号密码、完整请求体。
-- **已知例外**：`config.Load` 在 `CLOUD_API_KEY` 为空时会把开发密钥的值写进 warning
-  （`internal/config/config.go:98-101`）。这条日志只应出现在本地开发；生产看到它说明
-  `CLOUD_API_KEY` 没配，必须立即补齐并轮换。除这条开发密钥外，任何 key/token 都不得进日志。
+- `config.Load` 已移除开发密钥明文日志；任何 key/token 均不得写入日志。
 - `httpapi` 的请求日志只记方法/路径/状态/耗时/request_id（`internal/httpapi/middleware.go:45-57`）；
   新增日志沿用这个粒度。
-- 上游错误消息会进入响应（`internal/httpapi/errors.go:59-60`），所以上游客户端拼错误时不能带
-  敏感信息；不确定时用固定消息 + 日志里的 `cause`。
+- 公开查询路径的上游错误消息仍可能进入响应；绑定/存档/组卡路径已改为固定安全文案。
+  上游客户端拼错误时一律不能带敏感信息；不确定时用固定消息 + 日志里的 `cause`。
 
 ### 6.3 探针与错误响应
 
@@ -492,7 +519,7 @@ python -m pytest tests -q
 
 ### 6.4 存档与隐私
 
-- 明文 `_player` 只在内存；落库是密文；API 只返回摘要/派生。
+- 明文 `_player` 只在内存；落库是密文；API 只返回摘要/派生。组卡结果可在群聊展示（公开可见）；群聊 `查资料` 可展示发送者本人绑定的存档派生资料卡字段（`progression`），但导入与库存仍仅私聊。
 - 解绑只删 `bindings` 行（`ON DELETE CASCADE` 会带走 `save_imports`），不会调用上游撤销授权；
   用户要在 bdon.moe 账号页撤销（插件 README 也这样说明）。
 - 测试里不要用真实存档；用构造的最小 JSON 或测试夹具。
@@ -625,12 +652,13 @@ race，需要先装 MinGW/GCC 并设 `CGO_ENABLED=1`，但项目不要求这样�
 | [`docs/deployment.md`](docs/deployment.md) | 自建网关、开放平台、compose、本机开发、备份/升级 |
 | [`deploy/moenotes-api/README.md`](deploy/moenotes-api/README.md) | 自建 `moenotes-api` 的配置与账号 |
 | [`worker/README.md`](worker/README.md) | worker 接口、`goal.kind`、环境变量、许可与署名 |
-| [`worker/NOTICE`](worker/NOTICE) | Haneoka 引擎的许可与署名义务 |
+| [`worker/NOTICE`](worker/NOTICE) | ournotes-deck 引擎的许可、来源与署名说明 |
+| [`docs/worker-benchmark.md`](docs/worker-benchmark.md) | 组卡引擎性能测试、旧 Haneoka 对比口径与替换标注 |
 | [`docs/comparison-haruki.md`](docs/comparison-haruki.md) | 与 Haruki/lunabot/moebot 的对标分析 |
 | [`docs/ranking-service.md`](docs/ranking-service.md) | `moenotes-ranking` 榜线服务设计（P0 已落地，P1/P2 仍为设计） |
 | [`docs/rendering.md`](docs/rendering.md) | 插件渲染系统审计与优化建议 |
 | [`docs/roadmap.md`](docs/roadmap.md) | Now/Next/Later 路线图、里程碑、验收标准与风险 |
-| [`LICENSE`](LICENSE) | 本仓库 MIT；Haneoka 引擎另行遵守 AGPL-3.0-only |
+| [`LICENSE`](LICENSE) | 本仓库 MIT；ournotes-deck 引擎另行遵守 MIT OR Apache-2.0（`worker/LICENSE-*`） |
 
 插件仓库的协作说明在
 `$PLUGIN/AGENTS.md`；插件的人类文档在

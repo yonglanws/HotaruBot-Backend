@@ -82,8 +82,8 @@ PRAGMA user_version = 2;`
 	defer st.Close()
 
 	var userVersion int
-	if err := st.DB().QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVersion); err != nil || userVersion != 3 {
-		t.Fatalf("user_version=%d err=%v, want 3", userVersion, err)
+	if err := st.DB().QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVersion); err != nil || userVersion != 6 {
+		t.Fatalf("user_version=%d err=%v, want 6", userVersion, err)
 	}
 	rows, err := st.DB().QueryContext(ctx, `PRAGMA foreign_key_check`)
 	if err != nil {
@@ -91,9 +91,16 @@ PRAGMA user_version = 2;`
 	}
 	if rows.Next() {
 		_ = rows.Close()
-		t.Fatal("foreign_key_check reported violations after v3 migration")
+		t.Fatal("foreign_key_check reported violations after v4 migration")
 	}
 	_ = rows.Close()
+
+	var sourceVersion string
+	var sourceUploadedAt int64
+	if err := st.DB().QueryRowContext(ctx, `SELECT source_version, source_uploaded_at FROM save_imports WHERE binding_id=7`).
+		Scan(&sourceVersion, &sourceUploadedAt); err != nil || sourceVersion != "" || sourceUploadedAt != 0 {
+		t.Fatalf("source version migration: %q/%d err=%v", sourceVersion, sourceUploadedAt, err)
+	}
 
 	got, err := st.GetBinding(ctx, 7)
 	if err != nil {
@@ -222,6 +229,80 @@ func TestMultiAccountBindingsIdempotencyAndPromotion(t *testing.T) {
 	promotedID, err = st.DeleteBindingWithPromotion(ctx, b1.ID, &scope)
 	if err != nil || promotedID != 0 {
 		t.Fatalf("delete last b1: promotedID=%d err=%v", promotedID, err)
+	}
+}
+
+func TestBindingSlotsStayDenseAfterDeleteAndInsert(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	const bot = "bot:0123456789abcdef0123456789ab"
+	const sender = "dense-user"
+	scope := model.RequestScope{Platform: bot, Sender: sender, Region: "tw", Audience: "private"}
+	bind := func(profile string) model.Binding {
+		t.Helper()
+		b, created, err := st.UpsertBindingWithOptions(ctx, model.Binding{
+			Platform: bot, PlatformUserID: sender, Region: "tw", ProfileID: profile,
+		}, false, 5)
+		if err != nil || !created {
+			t.Fatalf("bind %s: created=%v err=%v", profile, created, err)
+		}
+		return b
+	}
+	b1, b2, b3 := bind("21111111111"), bind("22222222222"), bind("23333333333")
+	if b1.SlotOrder != 1 || b2.SlotOrder != 2 || b3.SlotOrder != 3 {
+		t.Fatalf("initial slots = %d/%d/%d, want 1/2/3", b1.SlotOrder, b2.SlotOrder, b3.SlotOrder)
+	}
+
+	// Deleting the middle slot must collapse the remaining slots to 1..2.
+	if promoted, err := st.DeleteBindingWithPromotion(ctx, b2.ID, &scope); err != nil || promoted != 0 {
+		t.Fatalf("delete middle: promoted=%d err=%v", promoted, err)
+	}
+	rows, err := st.ListBindingsByRegion(ctx, bot, sender, "tw")
+	if err != nil || len(rows) != 2 || rows[0].ID != b1.ID || rows[0].SlotOrder != 1 || rows[1].ID != b3.ID || rows[1].SlotOrder != 2 {
+		t.Fatalf("after middle delete: %+v err=%v", rows, err)
+	}
+
+	// The next binding gets the contiguous next slot and primary promotion keeps order.
+	b4 := bind("24444444444")
+	if b4.SlotOrder != 3 {
+		t.Fatalf("new binding slot=%d, want 3", b4.SlotOrder)
+	}
+	promoted, err := st.DeleteBindingWithPromotion(ctx, b1.ID, &scope)
+	if err != nil || promoted != b3.ID {
+		t.Fatalf("delete primary: promoted=%d want=%d err=%v", promoted, b3.ID, err)
+	}
+	rows, err = st.ListBindingsByRegion(ctx, bot, sender, "tw")
+	if err != nil || len(rows) != 2 || rows[0].ID != b3.ID || rows[0].SlotOrder != 1 || !rows[0].IsPrimary ||
+		rows[1].ID != b4.ID || rows[1].SlotOrder != 2 || rows[1].IsPrimary {
+		t.Fatalf("after primary delete: %+v err=%v", rows, err)
+	}
+
+	// Legacy sparse values are normalized in place by the migration helper.
+	if _, err := st.DB().ExecContext(ctx, `UPDATE bindings SET slot_order=7 WHERE id=?`, b4.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().ExecContext(ctx, `UPDATE bindings SET slot_order=3 WHERE id=?`, b3.ID); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := st.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := normalizeAllBindingSlots(ctx, tx); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = st.ListBindingsByRegion(ctx, bot, sender, "tw")
+	if err != nil || len(rows) != 2 || rows[0].ID != b3.ID || rows[0].SlotOrder != 1 || rows[1].ID != b4.ID || rows[1].SlotOrder != 2 {
+		t.Fatalf("normalized slots: %+v err=%v", rows, err)
 	}
 }
 

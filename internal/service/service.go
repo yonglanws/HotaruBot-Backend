@@ -26,7 +26,15 @@ type Store interface {
 	Ping(ctx context.Context) error
 	UpsertBinding(ctx context.Context, b model.Binding) (model.Binding, error)
 	UpsertBindingWithOptions(ctx context.Context, b model.Binding, setPrimary bool, maxPerRegion int) (model.Binding, bool, error)
+	BeginBindingLink(ctx context.Context, scope model.RequestScope, digest string, expires time.Time) error
+	BindingLinkStartedAt(ctx context.Context, scope model.RequestScope) (time.Time, error)
+	BindingLinkLast(ctx context.Context, scope model.RequestScope) (string, time.Time, error)
+	BindingLink(ctx context.Context, scope model.RequestScope, digest string) (model.BindingLink, error)
+	UpsertLinkedBinding(ctx context.Context, b model.Binding, maxPerRegion int, digest string) (model.Binding, error)
+	FinishBindingLink(ctx context.Context, scope model.RequestScope, digest string, results []model.BindingLinkResult) error
+	ExpireBindingLink(ctx context.Context, scope model.RequestScope, digest string) error
 	GetBinding(ctx context.Context, id int64) (model.Binding, error)
+	SetBindingProofPlatform(ctx context.Context, id int64, platform string) error
 	GetBindingByUser(ctx context.Context, platform, userID, region string) (model.Binding, error)
 	ListBindings(ctx context.Context, platform, userID string) ([]model.Binding, error)
 	ListBindingsByRegion(ctx context.Context, platform, userID, region string) ([]model.Binding, error)
@@ -36,7 +44,7 @@ type Store interface {
 	DeleteBindingWithPromotion(ctx context.Context, id int64, scope *model.RequestScope) (int64, error)
 	GetUserPreference(ctx context.Context, platform, userID string) (model.UserPreference, error)
 	UpsertUserPreference(ctx context.Context, pref model.UserPreference) (model.UserPreference, error)
-	SaveVersions(ctx context.Context, snapshot model.SaveSnapshot) (current, eligible int64, err error)
+	SaveVersions(ctx context.Context, snapshot model.SaveSnapshot) (current, eligible int64, sourceVersion string, err error)
 	UpsertSaveImport(ctx context.Context, snapshot model.SaveSnapshot, expectedVersion int64, playerBlob []byte, summary model.InventorySummary) (int64, error)
 	GetSaveSummary(ctx context.Context, snapshot model.SaveSnapshot) (model.InventorySummary, error)
 	GetSaveImport(ctx context.Context, snapshot model.SaveSnapshot) (playerBlob []byte, summary model.InventorySummary, err error)
@@ -47,6 +55,7 @@ type Store interface {
 	SaveDeckResult(ctx context.Context, id string, snapshot model.SaveSnapshot, result json.RawMessage) error
 	FailStaleDeckJobs(ctx context.Context, message string) (int64, error)
 	PurgeDeckJobs(ctx context.Context, before time.Time, keep int) (int64, error)
+	CountActiveDeckJobsForUser(ctx context.Context, platform, userID string) (int, error)
 	LookupDeckJob(ctx context.Context, id string, scope model.RequestScope) (model.DeckJobRef, error)
 	GetDeckJob(ctx context.Context, id string, snapshot model.SaveSnapshot) (model.DeckJob, error)
 }
@@ -58,23 +67,27 @@ type deckTask struct {
 }
 
 type Service struct {
-	cfg           config.Config
-	store         Store
-	cache         *cache.Cache
-	box           *secret.Box
-	upstream      upstream.Provider
-	ranking       *rankingclient.Client
-	worker        *http.Client
-	deckQueue     chan deckTask
-	deckActive    atomic.Int64
-	deckFailed    atomic.Uint64
-	deckRuns      atomic.Uint64
-	deckRunTime   atomic.Uint64
-	deckCtx       context.Context
-	deckCancel    context.CancelFunc
-	deckWG        sync.WaitGroup
-	importGroup   singleflight.Group
-	ownerVerifier SaveOwnerVerifier
+	cfg               config.Config
+	store             Store
+	cache             *cache.Cache
+	box               *secret.Box
+	upstream          upstream.Provider
+	arenaLookup       ArenaLookup
+	ranking           *rankingclient.Client
+	worker            *http.Client
+	deckQueue         chan deckTask
+	deckActive        atomic.Int64
+	deckFailed        atomic.Uint64
+	deckRuns          atomic.Uint64
+	deckRunTime       atomic.Uint64
+	deckCtx           context.Context
+	deckCancel        context.CancelFunc
+	deckWG            sync.WaitGroup
+	importGroup       singleflight.Group
+	linkGroup         singleflight.Group
+	bindingLinkLocks  keyedLocker
+	deckAdmissionLock keyedLocker
+	ownerVerifier     SaveOwnerVerifier
 }
 
 // SaveOwnerVerifier checks current, independently established ownership. It
@@ -142,6 +155,7 @@ type Status struct {
 	GatewayConfigured      bool                 `json:"gatewayConfigured"`
 	OpenPlatformConfigured bool                 `json:"openPlatformConfigured"`
 	HaneokaConfigured      bool                 `json:"haneokaConfigured"`
+	ArenaLookupConfigured  bool                 `json:"arenaLookupConfigured"`
 	RankingConfigured      bool                 `json:"rankingConfigured"`
 	OwnerVerifierMode      string               `json:"ownerVerifierMode,omitempty"`
 	CacheEntries           int                  `json:"cacheEntries"`
@@ -176,8 +190,8 @@ func (s *Service) OpenPlatformInvite() (clientID, invite string, err error) {
 		}
 	}
 	base := strings.TrimRight(strings.TrimSpace(s.cfg.OpenPlatformInvite), "/")
-	if base == "" {
-		base = "https://bdon.moe/open-platform"
+	if base == "" || base == "https://bdon.moe/open-platform" {
+		base = "https://bdon.moe/account"
 	}
 	return clientID, base + "?invite=" + url.QueryEscape(clientID), nil
 }
@@ -193,17 +207,18 @@ func (s *Service) PurgePrefix(ctx context.Context, prefix string) (int64, error)
 // RuntimeStatus reports in-process counters without depending on SQLite.
 func (s *Service) RuntimeStatus() Status {
 	status := Status{
-		UpstreamMode:      s.cfg.UpstreamMode,
-		HaneokaConfigured: s.cfg.HaneokaWorkerURL != "",
-		RankingConfigured: s.ranking != nil,
-		OwnerVerifierMode: s.cfg.OwnerVerifierMode,
-		DeckQueueDepth:    len(s.deckQueue),
-		DeckQueueCap:      cap(s.deckQueue),
-		DeckActive:        s.deckActive.Load(),
-		DeckFailed:        s.deckFailed.Load(),
-		DeckRuns:          s.deckRuns.Load(),
-		DeckRunSeconds:    float64(s.deckRunTime.Load()) / float64(time.Second),
-		Cache:             s.cache.Stats(),
+		UpstreamMode:          s.cfg.UpstreamMode,
+		HaneokaConfigured:     s.cfg.HaneokaWorkerURL != "",
+		ArenaLookupConfigured: s.arenaLookup != nil,
+		RankingConfigured:     s.ranking != nil,
+		OwnerVerifierMode:     s.cfg.OwnerVerifierMode,
+		DeckQueueDepth:        len(s.deckQueue),
+		DeckQueueCap:          cap(s.deckQueue),
+		DeckActive:            s.deckActive.Load(),
+		DeckFailed:            s.deckFailed.Load(),
+		DeckRuns:              s.deckRuns.Load(),
+		DeckRunSeconds:        float64(s.deckRunTime.Load()) / float64(time.Second),
+		Cache:                 s.cache.Stats(),
 	}
 	if s.ranking != nil {
 		stats := s.ranking.Stats()

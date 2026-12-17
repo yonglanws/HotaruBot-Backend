@@ -139,6 +139,16 @@ CREATE TABLE IF NOT EXISTS deck_jobs (
 );
 CREATE INDEX IF NOT EXISTS deck_jobs_binding ON deck_jobs(binding_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS deck_jobs_created_at ON deck_jobs(created_at);
+CREATE TABLE IF NOT EXISTS binding_links (
+  ticket_hash TEXT PRIMARY KEY,
+  platform TEXT NOT NULL,
+  platform_user_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','completed','expired')),
+  results_json TEXT NOT NULL DEFAULT '',
+  UNIQUE(platform, platform_user_id)
+);
+CREATE INDEX IF NOT EXISTS binding_links_expiry ON binding_links(expires_at);
 `
 	var preVersion int
 	if err := s.writeDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&preVersion); err != nil {
@@ -238,6 +248,45 @@ CREATE TABLE IF NOT EXISTS user_preferences (
 PRAGMA user_version=3;`
 		if _, err := tx.ExecContext(ctx, multiAccountBindings); err != nil {
 			return fmt.Errorf("migrate multi-account bindings: %w", err)
+		}
+	}
+	if version < 4 {
+		// The source version records which upstream save content a snapshot
+		// was imported from. Existing rows keep an empty version and are
+		// refreshed on the next verified access.
+		const sourceVersionColumns = `
+ALTER TABLE save_imports ADD COLUMN source_version TEXT NOT NULL DEFAULT '';
+ALTER TABLE save_imports ADD COLUMN source_uploaded_at INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version=4;`
+		if _, err := tx.ExecContext(ctx, sourceVersionColumns); err != nil {
+			return fmt.Errorf("migrate save source versions: %w", err)
+		}
+	}
+	if version < 5 {
+		// slot_order is the user-visible slot number, so collapse any gaps
+		// left by older deletions; started_at backs the pairing start cooldown.
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE binding_links ADD COLUMN started_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("migrate binding link cooldown: %w", err)
+		}
+		if err := normalizeAllBindingSlots(ctx, tx); err != nil {
+			return fmt.Errorf("normalize binding slots: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `PRAGMA user_version=5`); err != nil {
+			return fmt.Errorf("bump schema version: %w", err)
+		}
+	}
+	if version < 6 {
+		// Canonical QQ identity: numeric QQ senders share platform "qq" across
+		// all adapter instances. proof_platform preserves the subject namespace
+		// that existing StarMoe save proofs were minted under.
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE bindings ADD COLUMN proof_platform TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add binding proof platform: %w", err)
+		}
+		if err := migrateLegacyQQIdentity(ctx, tx); err != nil {
+			return fmt.Errorf("migrate legacy QQ identity: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `PRAGMA user_version=6`); err != nil {
+			return fmt.Errorf("bump schema version: %w", err)
 		}
 	}
 	if err := tx.Commit(); err != nil {

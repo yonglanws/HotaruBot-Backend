@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -468,6 +469,56 @@ func (s *Store) SampleAtOrBefore(ctx context.Context, region string, eventID int
 		return Sample{}, false, err
 	}
 	return sample, true, nil
+}
+
+// SamplesAtOrBeforeBatch returns the newest sample per rank at or before its
+// per-rank cutoff timestamp in a single query.
+func (s *Store) SamplesAtOrBeforeBatch(ctx context.Context, region string, eventID int64, targets map[int]int64) (map[int]Sample, error) {
+	out := make(map[int]Sample, len(targets))
+	if len(targets) == 0 {
+		return out, nil
+	}
+	ranks := make([]int, 0, len(targets))
+	for rank := range targets {
+		ranks = append(ranks, rank)
+	}
+	sort.Ints(ranks)
+
+	var values strings.Builder
+	args := make([]any, 0, len(ranks)*2+2)
+	for i, rank := range ranks {
+		if i > 0 {
+			values.WriteByte(',')
+		}
+		values.WriteString("(?,?)")
+		args = append(args, rank, targets[rank])
+	}
+	args = append(args, region, eventID)
+
+	query := `WITH targets(rank, cutoff) AS (VALUES ` + values.String() + `)
+	SELECT rank, score, sampled_at, source, anomaly FROM (
+		SELECT s.rank, s.score, s.sampled_at, s.source, s.anomaly,
+		       ROW_NUMBER() OVER (PARTITION BY s.rank ORDER BY s.sampled_at DESC, s.id DESC) AS rn
+		FROM ranking_samples s
+		JOIN targets t ON s.rank = t.rank
+		WHERE s.region = ? AND s.event_id = ? AND s.sampled_at <= t.cutoff
+	) WHERE rn = 1`
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var sample Sample
+		sample.Region = region
+		sample.EventID = eventID
+		if err := rows.Scan(&sample.Rank, &sample.Score, &sample.SampledAt,
+			&sample.Source, &sample.Anomaly); err != nil {
+			return nil, err
+		}
+		out[sample.Rank] = sample
+	}
+	return out, rows.Err()
 }
 
 // MaxSampleAt returns the newest sample time for an event, or 0.

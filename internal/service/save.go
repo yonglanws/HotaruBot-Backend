@@ -31,44 +31,55 @@ const (
 var ErrSaveFormat = errors.New("save format is not valid")
 
 // extractPlayer decompresses one gzip save and returns its _player object.
-// Numbers are decoded as json.Number so 19-digit ids survive the round trip.
 func extractPlayer(raw []byte) (map[string]any, error) {
+	player, _, err := parsePlayer(raw)
+	return player, err
+}
+
+// parsePlayer decompresses one gzip save and returns its _player object together
+// with the SHA-256 of the exact decompressed JSON. StarMoe names a save by the
+// hash of that JSON, so the digest lets us verify the downloaded content
+// against verify-owner's saveVersion. Numbers are decoded as json.Number so
+// 19-digit ids survive the round trip.
+func parsePlayer(raw []byte) (map[string]any, string, error) {
 	if len(raw) == 0 {
-		return nil, fmt.Errorf("%w: empty body", ErrSaveFormat)
+		return nil, "", fmt.Errorf("%w: empty body", ErrSaveFormat)
 	}
 	if len(raw) > maxSaveGzipBytes {
-		return nil, fmt.Errorf("%w: gzip body exceeds 8 MiB", ErrSaveFormat)
+		return nil, "", fmt.Errorf("%w: gzip body exceeds 8 MiB", ErrSaveFormat)
 	}
 	reader, err := gzip.NewReader(bytes.NewReader(raw))
 	if err != nil {
-		return nil, fmt.Errorf("%w: not gzip", ErrSaveFormat)
+		return nil, "", fmt.Errorf("%w: not gzip", ErrSaveFormat)
 	}
 	defer reader.Close()
 	decoded, err := io.ReadAll(io.LimitReader(reader, maxSaveJSONBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("%w: cannot decompress", ErrSaveFormat)
+		return nil, "", fmt.Errorf("%w: cannot decompress", ErrSaveFormat)
 	}
 	if len(decoded) > maxSaveJSONBytes {
-		return nil, fmt.Errorf("%w: JSON exceeds 32 MiB", ErrSaveFormat)
+		return nil, "", fmt.Errorf("%w: JSON exceeds 32 MiB", ErrSaveFormat)
 	}
+	sum := sha256.Sum256(decoded)
+	digest := hex.EncodeToString(sum[:])
 
 	decoder := json.NewDecoder(bytes.NewReader(decoded))
 	decoder.UseNumber()
 	var root map[string]any
 	if err := decoder.Decode(&root); err != nil {
-		return nil, fmt.Errorf("%w: not a JSON object", ErrSaveFormat)
+		return nil, "", fmt.Errorf("%w: not a JSON object", ErrSaveFormat)
 	}
 	if player, ok := root["_player"].(map[string]any); ok {
-		return player, nil
+		return player, digest, nil
 	}
 	// The Open Platform stores the _player object itself; some exports wrap it.
 	if _, ok := root["_characters"]; ok {
-		return root, nil
+		return root, digest, nil
 	}
 	if _, ok := root["_memberCards"]; ok {
-		return root, nil
+		return root, digest, nil
 	}
-	return nil, fmt.Errorf("%w: missing _player", ErrSaveFormat)
+	return nil, "", fmt.Errorf("%w: missing _player", ErrSaveFormat)
 }
 
 func (s *Service) ImportSave(ctx context.Context, bindingID int64) (model.InventorySummary, error) {
@@ -76,7 +87,7 @@ func (s *Service) ImportSave(ctx context.Context, bindingID int64) (model.Invent
 	if err != nil {
 		return model.InventorySummary{}, err
 	}
-	snapshot, err := s.importSaveSingleflight(ctx, state)
+	snapshot, err := s.importSaveSingleflight(ctx, state, false)
 	if err != nil {
 		return model.InventorySummary{}, err
 	}
@@ -85,21 +96,26 @@ func (s *Service) ImportSave(ctx context.Context, bindingID int64) (model.Invent
 
 func (s *Service) downloadSave(ctx context.Context, snapshot model.SaveSnapshot) ([]byte, model.InventorySummary, error) {
 	grant := snapshot.Grant
-	region, profileID := grant.Subject.Region, grant.Subject.ProfileID
-	saveServer := model.SaveServer(region)
-	raw, err := s.upstream.Save(ctx, saveServer, grant.DownloadAccountID)
+	raw, err := s.upstream.Save(ctx, model.SaveServer(grant.Subject.Region), grant.DownloadAccountID)
 	if err != nil {
 		return nil, model.InventorySummary{}, privateDependencyError(err, "save", http.StatusBadGateway)
 	}
-	player, err := extractPlayer(raw)
+	player, digest, err := parsePlayer(raw)
 	if err != nil {
 		return nil, model.InventorySummary{}, err
 	}
+	return s.encryptSave(snapshot, player, digest)
+}
+
+func (s *Service) encryptSave(snapshot model.SaveSnapshot, player map[string]any, digest string) ([]byte, model.InventorySummary, error) {
+	grant := snapshot.Grant
 	if saveAccountID(player["_profileId"]) != grant.DownloadAccountID {
 		return nil, model.InventorySummary{}, fmt.Errorf("%w: downloaded account does not match verified target", ErrSaveFormat)
 	}
-	sum := sha256.Sum256(raw)
-	summary := summarizePlayer(player, region, profileID, saveServer, hex.EncodeToString(sum[:]), time.Now().UTC())
+	if grant.SaveVersion != "" && digest != grant.SaveVersion {
+		return nil, model.InventorySummary{}, fmt.Errorf("%w: downloaded save does not match verified version", ErrProofRequired)
+	}
+	summary := summarizePlayer(player, grant.Subject.Region, grant.Subject.ProfileID, model.SaveServer(grant.Subject.Region), digest, time.Now().UTC())
 	plain, err := json.Marshal(player)
 	if err != nil {
 		return nil, model.InventorySummary{}, err
@@ -108,10 +124,53 @@ func (s *Service) downloadSave(ctx context.Context, snapshot model.SaveSnapshot)
 	return encrypted, summary, err
 }
 
+// importApprovedSave persists a save whose owner was just verified by the
+// pairing flow. The caller already holds a fresh grant from the same request,
+// so this only checks the local binding/grant identity and performs the CAS
+// import instead of re-running verify-owner several more times.
+func (s *Service) importApprovedSave(ctx context.Context, binding model.Binding, raw []byte, grant model.SaveOwnerGrant) error {
+	if binding.ID <= 0 || binding.Generation <= 0 ||
+		binding.Region != grant.Subject.Region || binding.ProfileID != grant.Subject.ProfileID ||
+		binding.Platform != grant.Subject.Platform || binding.PlatformUserID != grant.Subject.Sender ||
+		grant.Subject.AppID == "" || grant.DownloadAccountID == "" || grant.ProofVersion == "" {
+		return ErrProofRequired
+	}
+	snapshot := model.SaveSnapshot{BindingID: binding.ID, Generation: binding.Generation, Grant: grant}
+	current, eligible, sourceVersion, err := s.store.SaveVersions(ctx, snapshot)
+	if err != nil {
+		return hideStalePrivate(err)
+	}
+	snapshot.Version = eligible
+	snapshot.SourceVersion = sourceVersion
+	stale := eligible > 0 && grant.SaveVersion != "" && sourceVersion != grant.SaveVersion
+	if eligible > 0 && !stale {
+		return nil
+	}
+	player, digest, err := parsePlayer(raw)
+	if err != nil {
+		return err
+	}
+	blob, summary, err := s.encryptSave(snapshot, player, digest)
+	if err != nil {
+		return err
+	}
+	_, err = s.store.UpsertSaveImport(ctx, snapshot, current, blob, summary)
+	return hideStalePrivate(err)
+}
+
 func (s *Service) Inventory(ctx context.Context, bindingID int64) (model.InventorySummary, error) {
 	state, err := s.authorizeSave(ctx, bindingID)
 	if err != nil {
 		return model.InventorySummary{}, err
+	}
+	if state.stale {
+		state.snapshot, err = s.importSaveSingleflight(ctx, state, false)
+		if err != nil {
+			return model.InventorySummary{}, err
+		}
+		if err := s.checkCurrentSnapshot(ctx, state.snapshot); err != nil {
+			return model.InventorySummary{}, err
+		}
 	}
 	if state.snapshot.Version == 0 {
 		return model.InventorySummary{}, store.ErrNotFound
@@ -133,20 +192,26 @@ func (s *Service) readInventory(ctx context.Context, snapshot model.SaveSnapshot
 }
 
 func (s *Service) SaveProgression(ctx context.Context, bindingID int64, refresh, autoImport bool) (model.SaveProgression, error) {
-	state, err := s.authorizeSave(ctx, bindingID)
+	// Group scope is allowed here only so a sender's own /查资料 profile card
+	// can render save-derived bands/ranks/song progress; import and inventory
+	// remain private-only.
+	state, err := s.authorizeDeckSave(ctx, bindingID)
 	if err != nil {
 		return model.SaveProgression{}, err
 	}
 	snapshot := state.snapshot
-	if refresh || autoImport && snapshot.Version == 0 {
-		snapshot, err = s.importSaveSingleflight(ctx, state)
+	if refresh || autoImport && (snapshot.Version == 0 || state.stale) {
+		snapshot, err = s.importSaveSingleflight(ctx, state, true)
 		if err != nil {
 			return model.SaveProgression{}, err
 		}
 		// An import waiter must also authorize the actual version before any BLOB read.
-		if err := s.checkCurrentSnapshot(ctx, snapshot); err != nil {
+		if err := s.checkCurrentSnapshotWithScope(ctx, snapshot, true); err != nil {
 			return model.SaveProgression{}, err
 		}
+	} else if state.stale {
+		// Never serve a snapshot already known to be outdated.
+		return model.SaveProgression{}, ErrProofRequired
 	}
 	if snapshot.Version == 0 {
 		return model.SaveProgression{}, store.ErrNotFound
@@ -156,7 +221,7 @@ func (s *Service) SaveProgression(ctx context.Context, bindingID int64, refresh,
 		return model.SaveProgression{}, err
 	}
 	progression := buildSaveProgression(player, summary)
-	if err := s.checkCurrentSnapshot(ctx, snapshot); err != nil {
+	if err := s.checkCurrentSnapshotWithScope(ctx, snapshot, true); err != nil {
 		return model.SaveProgression{}, err
 	}
 	progression.BindingID = snapshot.BindingID
@@ -164,41 +229,58 @@ func (s *Service) SaveProgression(ctx context.Context, bindingID int64, refresh,
 	return progression, nil
 }
 
-func (s *Service) importSaveSingleflight(ctx context.Context, state authorizedSave) (model.SaveSnapshot, error) {
+func (s *Service) importSaveSingleflight(ctx context.Context, state authorizedSave, allowGroup bool) (model.SaveSnapshot, error) {
 	snapshot := state.snapshot
 	// Binding ID fixes the actor and region. Separate flights even if a new
 	// proof or another successful import arrived while a download was in flight.
-	key := fmt.Sprintf("import:%d:%d:%d:%q:%q:%q", snapshot.BindingID, snapshot.Generation, state.currentVersion,
-		snapshot.Grant.Subject.AppID, snapshot.Grant.DownloadAccountID, snapshot.Grant.ProofVersion)
-	check := func() error {
-		current, err := s.authorizeSave(ctx, snapshot.BindingID)
+	key := fmt.Sprintf("import:%d:%d:%d:%q:%q:%q:%q", snapshot.BindingID, snapshot.Generation, state.currentVersion,
+		snapshot.Grant.Subject.AppID, snapshot.Grant.DownloadAccountID, snapshot.Grant.ProofVersion, snapshot.Grant.SaveVersion)
+	flightCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	if scope, ok := requestScope(ctx); ok {
+		flightCtx = WithRequestScope(flightCtx, scope)
+	}
+	if reqID := requestIDFromContext(ctx); reqID != "" {
+		flightCtx = WithRequestID(flightCtx, reqID)
+	}
+	check := func(checkCtx context.Context) error {
+		current, err := s.authorizeSaveWithScope(checkCtx, snapshot.BindingID, allowGroup)
 		if err != nil {
 			return err
 		}
-		if current != state {
+		if !current.same(state) {
 			return ErrProofRequired
 		}
 		return nil
 	}
-	v, err, _ := s.importGroup.Do(key, func() (any, error) {
-		if err := check(); err != nil {
+	ch := s.importGroup.DoChan(key, func() (any, error) {
+		defer cancel()
+		if err := check(flightCtx); err != nil {
 			return nil, err
 		}
-		blob, summary, downloadErr := s.downloadSave(ctx, snapshot)
+		blob, summary, downloadErr := s.downloadSave(flightCtx, snapshot)
 		// Recheck even on a failed download before returning information about it.
-		if err := check(); err != nil {
+		if err := check(flightCtx); err != nil {
 			return nil, err
 		}
 		if downloadErr != nil {
 			return nil, downloadErr
 		}
-		version, err := s.store.UpsertSaveImport(ctx, snapshot, state.currentVersion, blob, summary)
+		version, err := s.store.UpsertSaveImport(flightCtx, snapshot, state.currentVersion, blob, summary)
 		return version, hideStalePrivate(err)
 	})
-	if err != nil {
-		return model.SaveSnapshot{}, err
+	var resVal any
+	var resErr error
+	select {
+	case <-ctx.Done():
+		return model.SaveSnapshot{}, ctx.Err()
+	case res := <-ch:
+		resVal, resErr = res.Val, res.Err
 	}
-	snapshot.Version = v.(int64)
+	if resErr != nil {
+		return model.SaveSnapshot{}, resErr
+	}
+	snapshot.Version = resVal.(int64)
+	snapshot.SourceVersion = snapshot.Grant.SaveVersion
 	return snapshot, nil
 }
 

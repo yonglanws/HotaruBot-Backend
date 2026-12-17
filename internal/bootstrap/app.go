@@ -46,13 +46,16 @@ func New(cfg config.Config, version string) (*App, error) {
 	open := upstream.NewOpenPlatform(cfg.OpenPlatformBase, cfg.OpenPlatformAppKey, int(cfg.UpstreamTimeout.Seconds()), cfg.UpstreamMaxConcurrency, cfg.OpenPlatformRPS)
 	router := upstream.NewRouter(cfg.UpstreamMode, gateway, open)
 
-	verifier, err := service.NewSaveOwnerVerifier(cfg)
+	verifier, err := service.NewSaveOwnerVerifier(cfg, router)
 	if err != nil {
 		_ = st.Close()
 		return nil, fmt.Errorf("save owner verifier: %w", err)
 	}
 
 	svc := service.NewWithSaveOwnerVerifier(cfg, st, cache.New(st), box, router, verifier)
+	if cfg.ArenaLookupBase != "" {
+		svc.SetArenaLookup(upstream.NewHaneoka(cfg.ArenaLookupBase, cfg.ArenaLookupTimeout))
+	}
 	if stale, err := svc.FailStaleDeckJobs(context.Background()); err != nil {
 		slog.Warn("failed to close stale deck jobs", "error", err)
 	} else if stale > 0 {
@@ -103,6 +106,7 @@ func (a *App) Run(ctx context.Context) error {
 			"gateway_configured", a.router.GatewayConfigured(),
 			"open_platform_configured", a.router.OpenConfigured(),
 			"haneoka_configured", a.cfg.HaneokaWorkerURL != "",
+			"arena_lookup_configured", a.cfg.ArenaLookupBase != "",
 			"owner_verifier_mode", a.cfg.OwnerVerifierMode,
 		)
 		if err := a.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -133,6 +137,9 @@ func (a *App) maintenanceLoop(ctx context.Context) {
 		case <-ticker.C:
 			ticks++
 			purgeCtx, purgeCancel := context.WithTimeout(ctx, 30*time.Second)
+			if err := a.store.PurgeBindingLinks(purgeCtx); err != nil {
+				slog.Warn("expired binding link purge failed")
+			}
 			deleted, err := a.service.PurgeExpired(purgeCtx)
 			purgeCancel()
 			if err != nil {

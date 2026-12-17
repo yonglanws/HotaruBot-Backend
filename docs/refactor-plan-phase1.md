@@ -3,7 +3,7 @@
 > 状态：**阶段 1 契约已锁定（零源码改动，等待新会话按 Group C → Group B / Group A 执行阶段 2）**  
 > 生成时间：2026-12-10  
 > 调研对象：
-> - 当前项目：`HotaruBot`（`ournotes-cloud` / `moenotes-ranking` / `haneoka-worker`）与 `astrbot_plugin_bdon`
+> - 当前项目：`HotaruBot`（`ournotes-cloud` / `moenotes-ranking` / `ournotes-deck-worker`）与 `astrbot_plugin_bdon`
 > - 参考项目：`StarMoe-org/moenotes`、`StarMoe-org/moebot-sekai`、`StarMoe-org/lunabot`
 
 ---
@@ -19,10 +19,10 @@
 | Bot 交互与渲染前端 | `astrbot_plugin_bdon` | Python 3.12、AstrBot Star、Jinja2、Pillow、aiohttp | 指令路由、MasterData 同步与检索、HTML 组装与 t2i 截图、图片 LRU 缓存 | `main.py`、`bdon/render.py`、`bdon/models.py`、`bdon/templates/`（3 个共享模板 + 20 个页面模板） |
 | 后端业务与网关 | `HotaruBot` (`ournotes-cloud`) | Go 1.27、`net/http`、SQLite (`modernc.org/sqlite`) | 上游混合路由（`moenotes-api` + Open Platform）+ 熔断/RPS 限速、两级 TTL 缓存 + `singleflight`、绑定表、AES-256-GCM 加密存档、有界组卡队列 | `cmd/ournotes-cloud/main.go`、`internal/bootstrap/app.go`、`internal/httpapi/server.go`、`internal/service/`、`internal/store/store.go` |
 | 榜线采样微服务 | `HotaruBot` (`moenotes-ranking`) | Go 1.27、独立 `ranking.db` | 定时采集 `moenotes-api` 榜线、变动+心跳采样、供 cloud `/v1/ranking/*` 代理 | `cmd/moenotes-ranking/main.go`、`internal/ranking/`、`internal/rankingclient/client.go` |
-| 组卡算子服务 | `HotaruBot/worker` (`haneoka-worker`) | Node.js >=22、`worker_threads`、WASM | 加载从 `bdon.moe` 下载并校验 SHA-256 的 Haneoka WASM 引擎执行组卡计算 | `worker/src/server.mjs`、`internal/service/deck.go` |
+| 组卡算子服务 | `HotaruBot/worker` (`ournotes-deck-worker`，服务名 `haneoka-worker`) | Node.js >=22、`worker_threads`、WASM | 加载并校验 StarMoe-org/ournotes-deck WASM 引擎（默认从 `bdon.moe/ournotes-deck-engine/runtime.json`）执行组卡计算 | `worker/src/server.mjs`、`internal/service/deck.go` |
 
 **前后端连接机制（实测源码路径）**：
-1. **鉴权与作用域**：前端 `bdon/cloud.py` 通过 `Authorization: Bearer <CLOUD_API_KEY>` 调用 `ournotes-cloud`；涉及个人绑定/存档/组卡的请求由 `bdon/owner.py:Actor.headers` 注入 `X-BDON-Platform`、`X-BDON-Sender`、`X-BDON-Audience`（`public`/`private`）、`X-BDON-Region`，后端 `internal/httpapi/middleware.go:bdonScope` 强制校验并将请求标记 `Cache-Control: no-store`。
+1. **鉴权与作用域**：前端 `bdon/cloud.py` 通过 `Authorization: Bearer <CLOUD_API_KEY>` 调用 `ournotes-cloud`；涉及个人绑定/存档/组卡的请求由 `bdon/owner.py:Actor.headers` 注入 `X-BDON-Platform`、`X-BDON-Sender`、`X-BDON-Audience`（`public`/`private`/`group`）、`X-BDON-Region`，后端 `internal/httpapi/middleware.go:bdonScope` 强制校验并将请求标记 `Cache-Control: no-store`。
 2. **双模式与回退**：未配置 `cloud_base` 时，资料/编队/进度查询直接走 Open Platform（`bdon/profile.py:DEFAULT_API_BASE`）；配置了 `cloud_base` 时，实时榜线/榜线历史采用 `main.py:_ranking_line_or_snapshot` 的 **2s 超时预算自动降级**策略（`ranking` 超时/5xx 即切回 `/v1/event/{region}/{eventID}/ranking`）。
 3. **当前已识别关键缺口**：
    - **渲染素材不完整**：`astrbot_plugin_bdon/res/icons/` 仅包含 `CardType-*`、`RarityIcon_{R,SR,SSR,BD}`、`SP_CardRarityIcon_{R,SR,SSR}`；**缺少全套卡框（`FrameMemberThum_*` / `FrameSquare_*` / `FrameSupportThum_*`）、觉醒/突破等级标（`CardRank0..5` / `SupportCardRank0..5`）以及 `SP_CardRarityIcon_EX`**。
@@ -188,7 +188,7 @@
 | **API 聚合、鉴权与加密状态** | `ournotes-cloud` (Go) | `moebot-sekai` 将状态合入单体进程；`moenotes` 将用户/存档/Open Platform 独立为 `starmoe-api` | **保留 `ournotes-cloud` 作为独立内网有状态网关**（管理 `bindings`、`save_imports`、L1/L2 缓存、上游熔断），职责最清晰。 |
 | **存档归属核验（`SaveOwnerVerifier`）** | 接口已定义于 `service.go:79`，**生产未接实现** | `moebot-sekai` 通过 `internal/starmoe` 对接 Passport + `moesekai-api`；`moenotes` 走 `starmoe-api` `/api/open/v1/...` | **必须作为 HTTP 上游客户端接入 `ournotes-cloud`**（配置 `OWNER_VERIFIER_BASE` / 复用 Open Platform 应用凭据），严禁让 Bot 插件自报归属。 |
 | **榜线定时采样与历史** | `moenotes-ranking` (Go, 独立 `ranking.db`) | `lunabot` `event_tracker_v2` 独立进程 + SQLite；`moebot-sekai` 独立 `ranking` HTTP 客户端 | **保持独立进程 + 独立 SQLite**（避免抢占 `ournotes-cloud` 单写连接池），通过 `rankingclient` 熔断代理。 |
-| **组卡推荐引擎** | `haneoka-worker` (Node + WASM) | `lunabot` `deck_recommender` 独立 FastAPI + zstd + C++ Worker 池；`moebot-sekai` CGO 内嵌 / 独立 `/deck-recommend/*` | **保持 `haneoka-worker` 独立进程**（隔离 Node WASM 内存尖峰与 180s 计算超时），可补齐 `/v1/catalog/{region}` 与 worker 启动版本对齐校验。 |
+| **组卡推荐引擎** | `haneoka-worker` (Node + WASM) | `lunabot` `deck_recommender` 独立 FastAPI + zstd + C++ Worker 池；`moebot-sekai` CGO 内嵌 / 独立 `/deck-recommend/*` | **保持 `ournotes-deck-worker` 独立进程**（隔离 Node WASM 内存尖峰与 180s 计算超时），可补齐 `/v1/catalog/{region}` 与 worker 启动版本对齐校验。 |
 | **图片渲染服务** | `astrbot_plugin_bdon` 组装 HTML → `AstrBot html_render` / 直连 `t2i` | `moebot-sekai` 将视图树 DSL 与 `moebot-render` 彻底拆成独立渲染容器（`gRPC/HTTP` + 字体目录共享） | **中长期演进方向**：保留 `astrbot_plugin_bdon` 默认走 AstrBot `t2i` 的零部署成本优势，同时将 `bdon/render.py` 抽象出显式 `RendererBackend` 协议（支持无缝接入独立 `playwright-renderer` HTTP 微服务或后续 `Skia` 服务，摆脱对 AstrBot 主进程 `html_render` 超时与 Jinja 二次转义的强耦合）。 |
 
 #### 3.2 可维护性与容错加固清单
@@ -272,7 +272,7 @@ export interface DeckSlotView {
 }
 
 export interface DeckResultMetadata {
-  attribution: string;         // 必须包含 "Team-building algorithm from Haneoka — https://haneoka.org"
+  attribution: string;         // 固定包含 "Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck"
   requestId?: string;
   elapsedText?: string;
   proofBadge: string;
@@ -327,7 +327,7 @@ CREATE TABLE IF NOT EXISTS user_preferences (
 | `DELETE /v1/bindings/{bindingID}` | `metadataScope` | 校验 `X-BDON-Platform/Sender/Region` 归属 | `200` `{"deleted": true, "promotedBindingId": 12}`（未递补时省略 `promotedBindingId`） | 删除绑定（`ON DELETE CASCADE` 清理密文存档）；若删的是主号则自动将同区剩余最小 `slot_order` 升为主号并返回 `promotedBindingId`。 |
 | `GET /v1/preferences/{platform}/{userID}` | `metadataScope` | 无 | `200` `{"defaultRegion": "tw"}` | 读取用户默认区服偏好，未设置时返回 `""`。 |
 | `PUT /v1/preferences/{platform}/{userID}` | `metadataScope` | `{"defaultRegion": "tw|jp|en|kr|"}` | `200` `{"defaultRegion": "tw"}` | 设置或清空（空串）用户默认区服。 |
-| `GET /v1/bindings/{bindingID}/save-access` | `privateScope` | 必须私聊 `X-BDON-Audience: private` + `X-BDON-Region` | `200` `SaveAccess` / `403 proof_required` / `503 owner_verifier_unavailable` | 调用生产 `SaveOwnerVerifier` 校验当前绑定账号与开放平台存档授权是否仍有效。 |
+| `GET /v1/bindings/{bindingID}/save-access` | `deckScope` | `X-BDON-Audience: private` 或 `group` + `X-BDON-Region` | `200` `SaveAccess` / `403 proof_required` / `503 owner_verifier_unavailable` | 调用生产 `SaveOwnerVerifier` 校验当前绑定账号与开放平台存档授权是否仍有效；`group` 仅供群聊组卡。 |
 
 #### (3) `SaveOwnerVerifier` 可配置开关与联调契约（`HotaruBot/internal/service`）
 

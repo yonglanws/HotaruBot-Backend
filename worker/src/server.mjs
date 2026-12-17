@@ -222,7 +222,7 @@ await new Promise((resolve, reject) => {
   server.once("error", reject);
   server.listen(config.listen.port, config.listen.host, resolve);
 });
-log("info", "haneoka worker listening", {
+log("info", "ournotes-deck worker listening", {
   address: `${config.listen.host}:${config.listen.port}`,
   concurrency: config.concurrency,
   dataDir: config.dataDir,

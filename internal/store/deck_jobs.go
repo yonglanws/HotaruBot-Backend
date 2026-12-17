@@ -29,6 +29,17 @@ FROM bindings b JOIN save_imports s ON s.binding_id=b.id WHERE `+snapshotMatches
 	return requireChangedRow(res, err)
 }
 
+// CountActiveDeckJobsForUser counts queued/running deck jobs owned by a
+// sender. It backs the per-sender admission limit without holding private data.
+func (s *Store) CountActiveDeckJobsForUser(ctx context.Context, platform, userID string) (int, error) {
+	var n int
+	err := s.writeDB.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM deck_jobs j JOIN bindings b ON b.id=j.binding_id
+WHERE b.platform=? AND b.platform_user_id=? AND j.status IN ('queued','running')`,
+		platform, userID).Scan(&n)
+	return n, err
+}
+
 // deckHasCurrentSnapshot indexes the job transition by its pinned owner and
 // the current binding and snapshot, atomically with the write.
 const deckHasCurrentSnapshot = `EXISTS (

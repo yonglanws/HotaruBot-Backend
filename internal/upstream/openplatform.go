@@ -42,6 +42,22 @@ func (o *OpenPlatform) EventRanking(ctx context.Context, region string, eventID 
 	return json.RawMessage(body), err
 }
 
+func (o *OpenPlatform) MusicRanking(ctx context.Context, region string, musicID int64) (json.RawMessage, error) {
+	path := o.moenotesPath(region) + "/music/" + strconv.FormatInt(musicID, 10) + "/ranking"
+	body, err := o.get(ctx, path, nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (o *OpenPlatform) ArenaRanking(ctx context.Context, region string, seasonID, rankingStart, rankingEnd int64, bandID *int64) (json.RawMessage, error) {
+	path := o.moenotesPath(region) + "/arena/" + strconv.FormatInt(seasonID, 10) + "/ranking/" +
+		strconv.FormatInt(rankingStart, 10) + "/" + strconv.FormatInt(rankingEnd, 10)
+	if bandID != nil {
+		path += "/band/" + strconv.FormatInt(*bandID, 10)
+	}
+	body, err := o.get(ctx, path, nil, "application/json")
+	return json.RawMessage(body), err
+}
+
 func (o *OpenPlatform) EventDeck(ctx context.Context, region string, eventID int64, playerID string) (json.RawMessage, error) {
 	body, err := o.get(ctx, o.moenotesPath(region)+"/event/"+strconv.FormatInt(eventID, 10)+"/deck/"+url.PathEscape(playerID), nil, "application/json")
 	return json.RawMessage(body), err

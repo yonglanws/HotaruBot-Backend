@@ -4,7 +4,7 @@
 
 **目标：**先消除绑定串档和在途写回，再改善公开检索、画布、信息密度及运行稳定性。
 
-**架构：**保留 Go Cloud、插件、独立榜线采样器、Haneoka Worker 与现有两套渲染后端的分工。**本阶段保留自建 `moenotes-api`**，不更改上游默认模式、采样来源或 Compose 依赖；Open Platform 仍承担现有回退和存档链路。
+**架构：**保留 Go Cloud、插件、独立榜线采样器、ournotes-deck Worker 与现有两套渲染后端的分工。**本阶段保留自建 `moenotes-api`**，不更改上游默认模式、采样来源或 Compose 依赖；Open Platform 仍承担现有回退和存档链路。
 
 **技术栈：**Go `net/http` / SQLite，AstrBot / Python / Jinja，Chromium 截图，Node `worker_threads` / WASM。
 
@@ -16,7 +16,7 @@
 
 - 不做自建网关退出、平台模式切换或替代采样试点。审计中的 Open Platform 能力矩阵仅供参考，不列为待执行任务。
 - 不拆服务、不更换 SQLite 或图形技术栈；预测、订阅、持久默认绑定 UI 和多实例仍按原路线图门禁，不并入修复。
-- 不改组卡主版式，不压窄或截断宽谱面。资料卡保持 **1160×688 单页，无滚动、无折叠**。组卡图文必须保留 `Team-building algorithm from Haneoka — https://haneoka.org`。
+- 不改组卡主版式，不压窄或截断宽谱面。资料卡保持 **1160×688 单页，无滚动、无折叠**。组卡图文必须保留 `Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck`。
 - 不接触真实配置、凭据或用户存档；原始 `_player` 只在内存解析，绝不落盘或写日志，持久化只留 AES-256-GCM 密文。API 只返回摘要或派生数据。任何 staging、真实上游或部署验证均与这份本地实施计划分开。
 
 ## O-01 · P0：修 Cloud 换绑串档和在途导入写回

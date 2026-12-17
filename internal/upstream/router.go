@@ -170,6 +170,22 @@ func (r *Router) EventRanking(ctx context.Context, region string, eventID int64,
 		func() (json.RawMessage, error) { return r.open.EventRanking(ctx, region, eventID, ranks) })
 }
 
+func (r *Router) MusicRanking(ctx context.Context, region string, musicID int64) (json.RawMessage, error) {
+	return route(ctx, r,
+		func() (json.RawMessage, error) { return r.gateway.MusicRanking(ctx, region, musicID) },
+		func() (json.RawMessage, error) { return r.open.MusicRanking(ctx, region, musicID) })
+}
+
+func (r *Router) ArenaRanking(ctx context.Context, region string, seasonID, rankingStart, rankingEnd int64, bandID *int64) (json.RawMessage, error) {
+	return route(ctx, r,
+		func() (json.RawMessage, error) {
+			return r.gateway.ArenaRanking(ctx, region, seasonID, rankingStart, rankingEnd, bandID)
+		},
+		func() (json.RawMessage, error) {
+			return r.open.ArenaRanking(ctx, region, seasonID, rankingStart, rankingEnd, bandID)
+		})
+}
+
 func (r *Router) EventDeck(ctx context.Context, region string, eventID int64, playerID string) (json.RawMessage, error) {
 	return route(ctx, r,
 		func() (json.RawMessage, error) { return r.gateway.EventDeck(ctx, region, eventID, playerID) },
@@ -201,6 +217,34 @@ func (r *Router) Save(ctx context.Context, saveServer, accountID string) ([]byte
 	}
 	return callTracked(ctx, &r.openStats, nil, func() ([]byte, error) {
 		return r.open.Save(ctx, saveServer, accountID)
+	})
+}
+
+// Like Save, all pairing and proof requests are Open Platform only.
+func (r *Router) StartSaveLink(ctx context.Context, clientID, subject string) (SaveLinkStart, error) {
+	if !r.OpenConfigured() {
+		return SaveLinkStart{}, notConfigured("openplatform")
+	}
+	return callTracked(ctx, &r.openStats, nil, func() (SaveLinkStart, error) {
+		return r.open.StartSaveLink(ctx, clientID, subject)
+	})
+}
+
+func (r *Router) SaveLinkStatus(ctx context.Context, clientID, subject, ticket string) (SaveLinkStatus, error) {
+	if !r.OpenConfigured() {
+		return SaveLinkStatus{}, notConfigured("openplatform")
+	}
+	return callTracked(ctx, &r.openStats, nil, func() (SaveLinkStatus, error) {
+		return r.open.SaveLinkStatus(ctx, clientID, subject, ticket)
+	})
+}
+
+func (r *Router) VerifySaveOwner(ctx context.Context, clientID, subject, region, profileID string) (SaveOwnerProof, error) {
+	if !r.OpenConfigured() {
+		return SaveOwnerProof{}, notConfigured("openplatform")
+	}
+	return callTracked(ctx, &r.openStats, nil, func() (SaveOwnerProof, error) {
+		return r.open.VerifySaveOwner(ctx, clientID, subject, region, profileID)
 	})
 }
 

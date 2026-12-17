@@ -1,7 +1,8 @@
 import { DIFFICULTIES } from "./catalog.mjs";
+import { DECK_ATTRIBUTION, OURNOTES_DECK_REPOSITORY } from "./engine-pin.mjs";
 
 const EPOCH_TICKS = 621355968000000000n;
-const ATTRIBUTION = "Team-building algorithm from Haneoka — https://haneoka.org";
+const ATTRIBUTION = DECK_ATTRIBUTION;
 const MAX_ENGINE_INT = 2_147_483_647;
 const CHALLENGE_COSTS = new Set([200, 400, 800, 1600]);
 const FRAME_RATES = new Set([30, 60, 90, 120]);
@@ -186,13 +187,15 @@ export function buildAccount(request, dataset) {
     format: "ournotes.account/1",
     datasetId: dataset.datasetId,
     server: dataset.line,
+    revision: "cloud-save",
     account: { _player: player },
     declared: { _vip: { _rank: vipRankOf(request, dataset) } },
+    assumptions: [],
     coverage: {
       "_player._memberCards": "complete",
       "_player._supportCards": "complete",
       "_player._characters": "complete",
-      "_player._memory": "complete",
+      "_player._bandItems": "complete",
       "_player._memory._members": "complete",
       "_player._memory._supports": "complete",
       "_player._memory._musicGroups": "complete",
@@ -293,25 +296,90 @@ function parseMinMissionMembers(value) {
   return tuple.some((entry) => entry > 0) ? tuple : null;
 }
 
-function parsePlay(goalInput) {
-  const input = {
-    ...(goalInput.accuracy && typeof goalInput.accuracy === "object" ? goalInput.accuracy : {}),
-    ...(goalInput.play && typeof goalInput.play === "object" ? goalInput.play : {}),
+function parsePlay(goalInput, venue) {
+  const readObject = (value, field) => {
+    if (value === undefined || value === null) return {};
+    if (typeof value !== "object" || Array.isArray(value)) {
+      throw new AdapterError("invalid_request", `${field} must be an object`, field);
+    }
+    return value;
   };
-  const play = {};
+  const accuracy = readObject(goalInput.accuracy, "goal.accuracy");
+  const rawPlay = readObject(goalInput.play, "goal.play");
+  if (rawPlay.kind === "stream") {
+    if (Object.keys(accuracy).length > 0) {
+      throw new AdapterError(
+        "invalid_request",
+        "goal.accuracy and goal.play.kind=stream are mutually exclusive",
+        "goal.play"
+      );
+    }
+    return { ...rawPlay };
+  }
+  if (rawPlay.kind !== undefined && rawPlay.kind !== "pattern") {
+    throw new AdapterError("invalid_request", "goal.play.kind must be pattern or stream", "goal.play.kind");
+  }
+  const input = { ...accuracy, ...rawPlay };
+  const gekisou = ["battleLive", "missionLive", "arenaLive"].includes(venue);
+  const fractions = {};
   for (const key of ["greatFraction", "goodFraction", "badFraction", "missFraction", "justFraction"]) {
     if (input[key] === undefined) continue;
     const value = Number(input[key]);
     if (!Number.isFinite(value) || value < 0 || value > 1) {
       throw new AdapterError("invalid_request", `goal.play.${key} must be in [0,1]`, "goal.play");
     }
-    play[key] = value;
+    fractions[key] = value;
   }
-  if (input.missEvery !== undefined) {
-    play.missEvery = integer(input.missEvery, "goal.play.missEvery", {
+  const great = fractions.greatFraction ?? 0;
+  const good = fractions.goodFraction ?? 0;
+  const bad = fractions.badFraction ?? 0;
+  const miss = fractions.missFraction ?? 0;
+  if (great + good + bad + miss > 1 + 1e-9) {
+    throw new AdapterError(
+      "invalid_request",
+      "greatFraction + goodFraction + badFraction + missFraction must not exceed 1",
+      "goal.play"
+    );
+  }
+  if (gekisou && (good > 0 || bad > 0 || miss > 0)) {
+    throw new AdapterError(
+      "invalid_request",
+      "goodFraction, badFraction and missFraction are only supported when Gekisou is off",
+      "goal.play"
+    );
+  }
+  if (!gekisou && (fractions.justFraction ?? 0) > 0) {
+    // The AstrBot plugin fills justFraction as 1 - accuracy; non-Gekisou venues
+    // have no Just judgement, so drop it instead of failing the request.
+    delete fractions.justFraction;
+  }
+  const play = {};
+  const pattern = rawPlay.kind === "pattern" || input.missEvery !== undefined;
+  if (pattern) {
+    if (rawPlay.kind === "pattern" && input.missEvery === undefined) {
+      throw new AdapterError(
+        "invalid_request",
+        "goal.play.missEvery is required for pattern play",
+        "goal.play.missEvery"
+      );
+    }
+    const just = fractions.justFraction ?? (gekisou ? Math.max(0, 1 - great - good - bad - miss) : 0);
+    play.kind = "pattern";
+    play.greatFraction = great;
+    play.justFraction = just;
+    play.missEvery = integer(input.missEvery ?? 0, "goal.play.missEvery", {
       min: 0,
       max: MAX_ENGINE_INT,
     });
+    for (const [key, value] of [["goodFraction", good], ["badFraction", bad], ["missFraction", miss]]) {
+      if (value > 0) play[key] = value;
+    }
+  } else {
+    if (fractions.greatFraction !== undefined) play.greatFraction = great;
+    for (const [key, value] of [["goodFraction", good], ["badFraction", bad], ["missFraction", miss]]) {
+      if (value > 0) play[key] = value;
+    }
+    if (gekisou && fractions.justFraction !== undefined) play.justFraction = fractions.justFraction;
   }
   if (input.frameRate !== undefined) {
     const frameRate = integer(input.frameRate, "goal.play.frameRate", { min: 30, max: 120 });
@@ -333,7 +401,7 @@ function parsePlay(goalInput) {
         "goal.play.cumulativeTiming"
       );
     }
-    play.cumulativeTiming = timing;
+    if (timing !== "nominal") play.cumulativeTiming = timing;
   }
   return play;
 }
@@ -492,8 +560,16 @@ export function buildEngineRequest(request, dataset, catalog, nowMs = Date.now()
   const goal = { kind: venue };
   if (venue !== "power") {
     goal.difficulty = difficulty;
-    if (musicIds.length > 0) goal.musicIds = musicIds;
-    else goal.musicId = songId;
+    // ournotes-deck resolves the live song from challengeMusicId for
+    // challengeLive, and treats musicId + challengeMusicId as exclusive on
+    // skip. Only regular live/skip goals carry musicId/musicIds.
+    if (venue === "challengeLive" || (venue === "skip" && challenge)) {
+      // no musicId/musicIds here
+    } else if (musicIds.length > 0) {
+      goal.musicIds = musicIds;
+    } else {
+      goal.musicId = songId;
+    }
   }
   if (challenge) goal.challengeMusicId = challenge.id;
   if (venue === "battleLive") {
@@ -518,14 +594,14 @@ export function buildEngineRequest(request, dataset, catalog, nowMs = Date.now()
   }
   if (venue === "power") {
     if (goalInput.powerSong === true && songId !== null) {
+      // Power reads only the song's attribute/tag bonuses; difficulty is not a Power field.
       goal.musicId = songId;
-      goal.difficulty = difficulty;
     }
     if (goalInput.eventParameter === true) goal.eventParameter = true;
   }
   if (musicIds.length > 1 && multiSong === "mean") goal.multiSong = "mean";
 
-  const play = parsePlay(goalInput);
+  const play = parsePlay(goalInput, venue);
   if (Object.keys(play).length > 0) goal.play = play;
 
   let metric = null;
@@ -670,10 +746,11 @@ export function compactResult(engineResult, meta) {
   const base = {
     status: engineResult.status ?? "unknown",
     engine: {
-      name: "Haneoka",
+      name: engineResult.engine?.name ?? meta.engineName ?? "ournotes-deck",
+      version: meta.engineVersion ?? null,
       commit: engineResult.engine?.commit ?? meta.commit ?? null,
-      patchSha256: engineResult.engine?.patchSha256 ?? meta.patchSha256 ?? null,
-      source: engineResult.engine?.source ?? "https://haneoka.org",
+      source: engineResult.engine?.source ?? meta.engineSource ?? OURNOTES_DECK_REPOSITORY,
+      wasmSha256: meta.wasmSha256 ?? null,
     },
     dataset: { line: meta.line, region: meta.region, sha256: meta.datasetId },
     attribution: ATTRIBUTION,
@@ -683,16 +760,22 @@ export function compactResult(engineResult, meta) {
   if (base.status !== "ok" || !engineResult.result) return base;
 
   const result = engineResult.result;
+  const proven = result.optimality?.proven === true;
   const teams = (result.teams ?? []).map((team) => {
     const leader = team.leader ?? {};
     const others = Array.isArray(team.others) ? team.others : [];
     return {
       rank: team.rank,
-      rankCertified: team.rankCertified === true,
+      // Deterministic searches leave rankCertified unset; a proven Top-K
+      // certifies every returned rank, matching the old worker's output.
+      rankCertified:
+        typeof team.rankCertified === "boolean" ? team.rankCertified : proven,
       power: team.power ?? null,
       score: team.value?.score ?? null,
       payoff: team.value?.payoff?.score ?? null,
       payoffExact: team.value?.payoff?.exact ?? null,
+      interval: team.value?.interval ?? null,
+      payoffInterval: team.value?.payoff?.interval ?? null,
       bonusPercent: typeof team.bonusPercent === "number" ? team.bonusPercent : null,
       leader: { member: leader.member ?? null, snap: leader.snap ?? null },
       members: [leader.member ?? null, ...others.map((slot) => slot.member ?? null)],
@@ -700,6 +783,10 @@ export function compactResult(engineResult, meta) {
       layout: team.layout ?? null,
       song: team.song ?? null,
       aggregate: team.aggregate ?? null,
+      orders: team.orders ?? null,
+      bestOrder: team.bestOrder ?? null,
+      levels: team.levels ?? null,
+      eventRewards: team.eventRewards ?? null,
     };
   });
 
@@ -709,7 +796,7 @@ export function compactResult(engineResult, meta) {
       phase: result.phase ?? null,
       exitReason: result.exitReason ?? null,
       elapsedMs: result.elapsedMs ?? null,
-      proven: result.optimality?.proven === true,
+      proven,
       lowerBound: result.optimality?.lowerBound ?? null,
       upperBound: result.optimality?.upperBound ?? null,
       teams,
@@ -718,8 +805,9 @@ export function compactResult(engineResult, meta) {
       goalKind: meta.venue ?? result.goal?.kind ?? null,
       goal: result.goal ?? null,
       metric: result.metric ?? null,
+      levels: result.metric?.levels ?? null,
       aggregation: result.aggregation ?? null,
-      play: result.play ?? null,
+      play: result.goal?.play ?? result.goal?.accuracy ?? result.play ?? null,
       cards: meta.cards ?? null,
     },
   };

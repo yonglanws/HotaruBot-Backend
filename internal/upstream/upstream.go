@@ -73,6 +73,14 @@ func timeoutOf(seconds int) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
+// SaveLinkProvider is the separate Open Platform consent contract. A game
+// gateway can supply public profiles but cannot establish save ownership.
+type SaveLinkProvider interface {
+	StartSaveLink(ctx context.Context, clientID, subject string) (SaveLinkStart, error)
+	SaveLinkStatus(ctx context.Context, clientID, subject, ticket string) (SaveLinkStatus, error)
+	VerifySaveOwner(ctx context.Context, clientID, subject, region, profileID string) (SaveOwnerProof, error)
+}
+
 // Provider is the query surface shared by the self-hosted gateway and the
 // StarMoe Open Platform.
 type Provider interface {
@@ -81,6 +89,8 @@ type Provider interface {
 	Profiles(ctx context.Context, region string, accountIDs []string) (json.RawMessage, error)
 	Favorites(ctx context.Context, region, playerID string) (json.RawMessage, error)
 	EventRanking(ctx context.Context, region string, eventID int64, ranks []int) (json.RawMessage, error)
+	MusicRanking(ctx context.Context, region string, musicID int64) (json.RawMessage, error)
+	ArenaRanking(ctx context.Context, region string, seasonID, rankingStart, rankingEnd int64, bandID *int64) (json.RawMessage, error)
 	EventDeck(ctx context.Context, region string, eventID int64, playerID string) (json.RawMessage, error)
 	GachaRates(ctx context.Context, region string, gachaID int64) (json.RawMessage, error)
 	Announcements(ctx context.Context, region, tab string) (json.RawMessage, error)

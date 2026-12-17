@@ -167,6 +167,57 @@ func (s *Service) EventRanking(ctx context.Context, region string, eventID int64
 	return json.RawMessage(payload), nil
 }
 
+func (s *Service) MusicRanking(ctx context.Context, region string, musicID int64) (json.RawMessage, error) {
+	r, ok := model.NormalizeRegion(region)
+	if !ok {
+		return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+	}
+	if musicID <= 0 {
+		return nil, &ValidationError{Field: "musicId", Message: "must be positive"}
+	}
+	id := fmt.Sprintf("%d", musicID)
+	key := cache.Key("music-ranking", r, id)
+	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLEvent, func(ctx context.Context) ([]byte, error) {
+		return s.upstream.MusicRanking(ctx, r, musicID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(payload), nil
+}
+
+func (s *Service) ArenaRanking(ctx context.Context, region string, seasonID, rankingStart, rankingEnd int64, bandID *int64) (json.RawMessage, error) {
+	r, ok := model.NormalizeRegion(region)
+	if !ok {
+		return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+	}
+	if seasonID <= 0 {
+		return nil, &ValidationError{Field: "seasonId", Message: "must be positive"}
+	}
+	if rankingStart <= 0 {
+		return nil, &ValidationError{Field: "rankingStart", Message: "must be positive"}
+	}
+	if rankingEnd < rankingStart || rankingEnd-rankingStart >= 100 {
+		return nil, &ValidationError{Field: "rankingEnd", Message: "must be at least rankingStart and less than 100 positions after it"}
+	}
+	bandKey := "omitted"
+	if bandID != nil {
+		if *bandID < 0 {
+			return nil, &ValidationError{Field: "bandId", Message: "must not be negative"}
+		}
+		bandKey = fmt.Sprintf("%d", *bandID)
+	}
+	key := cache.Key("arena-ranking", r, fmt.Sprintf("%d", seasonID),
+		fmt.Sprintf("%d", rankingStart), fmt.Sprintf("%d", rankingEnd), bandKey)
+	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLEvent, func(ctx context.Context) ([]byte, error) {
+		return s.upstream.ArenaRanking(ctx, r, seasonID, rankingStart, rankingEnd, bandID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(payload), nil
+}
+
 func (s *Service) EventDeck(ctx context.Context, region string, eventID int64, playerID string) (json.RawMessage, error) {
 	r, ok := model.NormalizeRegion(region)
 	if !ok {

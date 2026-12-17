@@ -161,9 +161,17 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 		return nil, classifyTransport(err)
 	}
 	defer func() { _ = response.Body.Close() }()
-	payload, readErr := io.ReadAll(io.LimitReader(response.Body, maxBody))
+	payload, readErr := io.ReadAll(io.LimitReader(response.Body, maxBody+1))
 	if readErr != nil {
 		return nil, classifyTransport(readErr)
+	}
+	if int64(len(payload)) > maxBody {
+		return nil, &upstream.Error{
+			Status:   http.StatusBadGateway,
+			Code:     "ranking_response_too_large",
+			Message:  "ranking response exceeded size limit",
+			Upstream: upstreamName,
+		}
 	}
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		if len(payload) == 0 {

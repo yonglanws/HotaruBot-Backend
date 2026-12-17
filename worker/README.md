@@ -1,12 +1,20 @@
-# Haneoka Worker（`haneoka-worker`）
+# ournotes-deck Worker
 
-HotaruBot-Backend（`ournotes-cloud`）的组卡计算执行器，基于 Node.js 原生模块实现（无第三方 npm 依赖）。它负责将加密存档解密出的 `_player` 转换为 Haneoka 账号信封，在 `worker_threads` 线程池中运行 WASM 组卡引擎，并返回精简后的推荐队伍与 Haneoka 署名。
+HotaruBot-Backend（`ournotes-cloud`）的组卡计算执行器，基于 Node.js 原生模块实现（无第三方 npm 依赖）。
+它把加密存档解密出的 `_player` 包装为 `ournotes.account/1` 账号信封，构造
+`ournotes-deck.recommendation-request/2` 请求，在 `worker_threads` 线程池中运行
+[StarMoe-org/ournotes-deck](https://github.com/StarMoe-org/ournotes-deck) 的推荐 WASM 引擎
+（`wasm/recommend`），并返回精简后的推荐队伍与来源署名。
 
 ```text
-ournotes-cloud ──POST /v1/recommend──▶ haneoka-worker (Node.js + worker_threads)
-                                          ├─ solver.mjs / team-engine.wasm
+ournotes-cloud ──POST /v1/recommend──▶ ournotes-deck worker (Node.js + worker_threads)
+                                          ├─ ournotes_recommend_wasm.js + .wasm
                                           └─ deck-data.json (intl / jp)
 ```
+
+> 历史兼容说明：`ournotes-cloud` 的配置变量 `HANEOKA_WORKER_URL` / `HANEOKA_WORKER_TOKEN`
+> 与 Compose 服务名 `haneoka-worker` 继续保留，避免破坏既有部署；引擎本身已替换为
+> ournotes-deck。新变量 `OURNOTES_DECK_RUNTIME_URL` 用于指定引擎运行时清单。
 
 ---
 
@@ -20,7 +28,8 @@ ournotes-cloud ──POST /v1/recommend──▶ haneoka-worker (Node.js + worke
 
 ### `GET /v1/status`
 
-返回并发度、队列容量、已加载数据集元数据、内存占用及线程池状态。
+返回并发度、队列容量、已加载数据集元数据、内存占用、线程池状态与引擎身份
+（`name` / `version` / `commit` / `source` / `wasmSha256` 等）。
 
 ### `GET /v1/catalog/{intl|jp}`
 
@@ -31,11 +40,64 @@ ournotes-cloud ──POST /v1/recommend──▶ haneoka-worker (Node.js + worke
 接收 `region`、`profileId`、`player`（`_player` 对象）、`eventId`、`songId`、`difficulty` 与 `goal`，返回精简结果（包含 `engine`、`dataset`、`attribution` 与 `result.teams` / `result.cards`）。
 
 - **`goal.kind` 支持**：`eventPoints`（默认）、`eventItems`、`eventPointsSkip`、`score`、`skipScore`、`power`、`battle`、`mission`、`challenge`、`challengePoints`（`cp`）、`challengeSkip`。
-- **常用可选参数**：`aggregation`（`expected` / `maximum`）、`metric`、`timeLimitMs`（1000–120000）、`consumption`、`k`、`vipRank`、`accuracy` / `play`、`leader`、`includeMembers` / `excludeMembers`、`includeSnaps` / `excludeSnaps`、`noSnaps`、`bindings`、`musicIds` / `multiSong`、`room`、`rank` / `ranks`、`challengeMusicId`。
+- **常用可选参数**：`aggregation`（`expected` / `maximum`）、`metric`、`timeLimitMs`（1000–120000）、`consumption`、`k`、`vipRank`、`accuracy` / `play`（含 `missEvery` / `frameRate` / `cumulativeTiming`）、`leader`、`includeMembers` / `excludeMembers`、`includeSnaps` / `excludeSnaps`、`noSnaps`、`bindings`、`minMissionMembers`、`musicIds` / `multiSong`、`room`、`rank` / `ranks`、`challengeMusicId`。
+- **协议适配要点**：
+  - 账号信封 `coverage` 只包含 ournotes-deck 要求的七个键（含 `_player._bandItems`，不含旧的 `_player._memory` 汇总键）。
+  - `challengeLive` / `challengeSkip` 只发送 `challengeMusicId`，不再同时发送 `musicId`（引擎将其视为互斥）。
+  - `goal.play`：带 `missEvery` 时发送 `kind: "pattern"`（显式 `greatFraction` / `justFraction` / `missEvery`）；非撃奏目标自动丢弃 `justFraction`；`kind: "stream"` 原样透传。
+  - 结果中的 `engine` 元数据来自运行时清单（`name` / `version` / `commit` / `source` / `wasmSha256`），`attribution` 为 ournotes-deck 署名。
+  - `compactResult` 除基础队伍字段外透传 `interval` / `payoffInterval`、`orders` / `bestOrder`、`levels` / `eventRewards`、`aggregate` / `song`，以及结果级 `lowerBound` / `upperBound` / `aggregation` / `levels` / `play`，供插件展示证明状态、技能顺序与多曲明细。
 
 ---
 
 ## 2. 运行与冒烟调试
+
+### 构建本地引擎包（可选，离线/自托管）
+
+需要 Git、Rust/Cargo（`wasm32-unknown-unknown` target）与 `wasm-bindgen` CLI `0.2.127`：
+
+```bash
+cd worker
+node scripts/build-ournotes-engine.mjs            # 默认输出 worker/engine/
+# 或指定输出目录 / 复用已有源码 checkout：
+node scripts/build-ournotes-engine.mjs --out /tmp/ournotes-engine --source /path/to/ournotes-deck
+```
+
+脚本固定拉取 `src/engine-pin.mjs` 中的 StarMoe-org/ournotes-deck commit（当前
+`9b175a041b995f3856d7c76bd87228f63f0c5052`，`feat/moenotes-search-port` 分支，版本 `0.0.12`），
+生成 `runtime.json`、`ournotes_recommend_wasm.js`、`ournotes_recommend_wasm_bg.wasm` 与两份上游许可证。
+本地可用 `file://` URL 加载。
+
+### 构建合并后的当前数据集（推荐）
+
+`storage.bdon.moe` 上发布的 `nnnotes.deck-data/1` 快照可能落后于游戏当前 MasterData：
+引擎 `9b175a04` 需要 1.3.1 的 `MasterArenaLeagueRegulation` / `MasterTryMusic` / `MasterTryMission`
+表，且旧快照不含新卡、新 Snap 与新曲目。直接用旧快照会导致 worker `/healthz` 正常但每次
+`/v1/recommend` 都返回 502（`engine_error`）。
+
+脚本会读取已发布快照，再合并 MoeNotes 的实时 MasterData overlay
+（`https://bdon.moe/api/v1/meta/deck-master?server=tw|jp`）与缺失谱面 overlay
+（`/api/v1/meta/deck-charts`），补齐缺失的 1.3.1 空表后输出自包含数据集：
+
+```bash
+cd worker
+node scripts/build-live-dataset.mjs --out engine/dataset
+# 输出 engine/dataset/{intl,jp}/{build.json,music-data.json,replay/manifest.json,deck-data.json}
+```
+
+然后用本地目录启动（`MUSIC_DATA_INTL` / `MUSIC_DATA_JP` 指向对应子目录即可，worker 仍会校验
+`build.json` 与清单里的 bytes/sha256）：
+
+```bash
+cd worker
+OURNOTES_DECK_RUNTIME_URL="file:///absolute/path/to/worker/engine/runtime.json" \
+MUSIC_DATA_INTL="file:///absolute/path/to/worker/engine/dataset/intl" \
+MUSIC_DATA_JP="file:///absolute/path/to/worker/engine/dataset/jp" \
+WORKER_TOKEN=change-me DATA_DIR=./data node src/server.mjs
+```
+
+> 需要更新数据集时重新运行 `build-live-dataset.mjs` 并替换部署目录下的 `engine/dataset/{intl,jp}`，
+> 然后重建/重启 worker 容器（新 `datasetId` 会写入 `DATA_DIR` 缓存，旧缓存不再使用）。
 
 ### 启动 HTTP 服务（Node >= 22）
 
@@ -43,6 +105,9 @@ ournotes-cloud ──POST /v1/recommend──▶ haneoka-worker (Node.js + worke
 cd worker
 WORKER_TOKEN=change-me DATA_DIR=./data node src/server.mjs
 ```
+
+默认从 `https://bdon.moe/ournotes-deck-engine/runtime.json` 下载引擎运行时清单；
+也可用 `OURNOTES_DECK_RUNTIME_URL` 指向其他清单（支持 `file://`）。
 
 ### 离线冒烟测试（直接用存档文件跑一次搜索）
 
@@ -64,11 +129,19 @@ node --test "test/*.test.mjs"
 
 ## 3. 引擎与数据集下载校验
 
-首次启动会从以下地址下载并逐文件校验 `sha256` 与字节数，校验不通过将拒绝启动；校验通过后缓存在 `DATA_DIR`，重启不重复下载：
+首次启动会下载并逐文件校验 `sha256` 与字节数，校验不通过将拒绝启动；校验通过后缓存在 `DATA_DIR`，重启不重复下载：
 
-- 引擎：`https://bdon.moe/haneoka-team-engine/runtime.json` → `solver.mjs` + `team-engine.wasm`
+- 引擎：`OURNOTES_DECK_RUNTIME_URL`（默认 `https://bdon.moe/ournotes-deck-engine/runtime.json`）
+  → `ournotes_recommend_wasm.js` + `ournotes_recommend_wasm_bg.wasm`（均校验 bytes 与 sha256）
 - 国际服数据集：`https://storage.bdon.moe/moenotes/music-data/build.json` → `deck-data.json`
 - 日服数据集：`https://storage.bdon.moe/moenotes/jp/music-data/build.json` → `deck-data.json`
+- **注意**：线上发布的快照可能缺少当前引擎所需的 1.3.1 表/新卡；生产部署应使用
+  `scripts/build-live-dataset.mjs` 合并实时 MasterData overlay 后的本地数据集
+  （通过 `MUSIC_DATA_INTL` / `MUSIC_DATA_JP` 指向 `file://` 目录），否则 `/v1/recommend` 会返回
+  `502 engine_error`。
+
+本地 `file://` 清单与文件同样经过大小和 SHA-256 校验；清单缺少完整性字段会直接报 `format` 错误。
+若 `https://bdon.moe/ournotes-deck-engine/runtime.json` 尚未发布，可用 `node scripts/build-ournotes-engine.mjs` 构建本地包并设置 `OURNOTES_DECK_RUNTIME_URL`（或把 `worker/engine/` 发布到自有 HTTPS 静态托管）。
 
 ---
 
@@ -81,23 +154,33 @@ node --test "test/*.test.mjs"
 | `ALLOW_UNAUTHENTICATED` | `0` | 本地调试可设为 `1` 跳过 Bearer 校验 |
 | `DATA_DIR` | `./data` | 引擎与数据集缓存目录 |
 | `WORKER_DATASETS` | `intl,jp` | 加载的数据集；只跑国际/繁中服可设为 `intl` 节省内存 |
-| `WORKER_CONCURRENCY` | `2` | Worker 线程数；每线程持有独立 WASM + 数据集，约占 `200–300 MB` 内存 |
+| `WORKER_CONCURRENCY` | `2` | Worker 线程数；每线程持有独立 WASM + 数据集（实测单线程满载 RSS 约 210 MB，2 线程约 256 MB，见 `docs/worker-benchmark.md`） |
 | `WORKER_MAX_QUEUE` | `32` | 排队上限 |
 | `WORKER_JOB_GRACE_MS` | `15000` | 超过搜索预算后的硬终止宽限期（毫秒） |
 | `WORKER_MAX_BODY_BYTES` | `33554432` | 请求体大小上限（32 MiB） |
 | `WORKER_DOWNLOAD_TIMEOUT_MS` | `30000` | 启动下载引擎/数据集的超时（毫秒） |
 | `LOG_LEVEL` | `info` | 日志级别（`debug` / `info` / `warn` / `error`） |
-| `HANEOKA_RUNTIME_URL` | `https://bdon.moe/haneoka-team-engine/runtime.json` | 引擎清单地址 |
+| `OURNOTES_DECK_RUNTIME_URL` | `https://bdon.moe/ournotes-deck-engine/runtime.json` | ournotes-deck 引擎运行时清单；支持 `file://` |
 | `MUSIC_DATA_INTL` | `https://storage.bdon.moe/moenotes/music-data` | 国际服数据基址 |
 | `MUSIC_DATA_JP` | `https://storage.bdon.moe/moenotes/jp/music-data` | 日服数据基址 |
 
 ---
 
-## 5. 许可证与署名要求
+## 5. 许可证与署名
 
-- 本目录封装代码采用 **MIT** 许可。
-- 运行时下载的 Haneoka 引擎采用 **AGPL-3.0-only** 许可并包含 **Section 7(b) 署名条款**。任何向终端用户展示组卡结果的页面或消息中**必须保留**以下署名（`ournotes-cloud` 与前端插件已默认透传）：
+- 本目录封装代码采用 **MIT** 许可（见仓库根 `LICENSE`）。
+- 运行时使用的 [StarMoe-org/ournotes-deck](https://github.com/StarMoe-org/ournotes-deck) 引擎采用
+  **MIT OR Apache-2.0** 双许可；上游许可证文本随仓库放在 `worker/LICENSE-MIT` 与
+  `worker/LICENSE-APACHE`，运行时包也会复制两份许可证。
+- 组卡结果固定附带来源署名（`ournotes-cloud` 与前端插件默认透传并展示）：
 
 ```text
-Team-building algorithm from Haneoka — https://haneoka.org
+Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck
 ```
+
+---
+
+## 6. 性能测试
+
+引擎替换后的实测数据、复现方法、与旧 Haneoka 引擎的对比口径及已知差异见
+[`docs/worker-benchmark.md`](../docs/worker-benchmark.md)。

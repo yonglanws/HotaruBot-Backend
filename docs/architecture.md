@@ -9,7 +9,7 @@
 | `astrbot_plugin_bdon` | 独立仓库（AstrBot 插件） | 聊天指令解析、本地 MasterData 同步、视图组装与图片渲染；通过 HTTP 调用 `ournotes-cloud` |
 | `ournotes-cloud` | 本仓库 `cmd/ournotes-cloud`（Go） | 对外 `/v1/*` API、两级缓存、`singleflight`、绑定与存档加密存储、有界组卡队列、上游路由 |
 | `moenotes-ranking` | 本仓库 `cmd/moenotes-ranking`（Go） | 独立进程与独立 `ranking.db`，按 0.25 rps 采样榜线并对外提供 `events` / `line` / `history` API |
-| `haneoka-worker` | 本仓库 `worker/`（Node.js >= 22） | 持有 WASM 组卡引擎与 `intl`/`jp` 数据集，通过 `worker_threads` 执行搜索 |
+| `ournotes-deck-worker` | 本仓库 `worker/`（Node.js >= 22） | 持有 ournotes-deck WASM 组卡引擎与 `intl`/`jp` 数据集，通过 `worker_threads` 执行搜索（Compose 服务名沿用 `haneoka-worker`） |
 | `moenotes-api` | 外部自建容器 | 游戏协议网关，维护游戏账号会话（单账号约 `1 req/s`） |
 | StarMoe Open Platform | 外部服务（`bdon.moe`） | 官方存档下载（`saves:read`）及公开查询兜底 |
 | `astrbot-t2i` | AstrBot 渲染端 | 接收前端插件生成的 HTML 并截图 |
@@ -23,8 +23,8 @@
    - 前端指令默认的 `cn`（繁中服 + 简体展示）与 `tw`/`hk` 在请求后端时统一归一化为 `tw`；后端只识别 `tw`、`jp`、`en`、`kr` 四个公开区服。
    - 存档与组卡数据集按 `jp` → `jp`，其余（`tw`/`en`/`kr`）→ `intl` 映射。
 3. **身份与作用域传递**：
-   - 前端从 AstrBot 事件提取适配器与发送者信息，通过 `X-BDON-Platform`（`bot:<28位hex>`）、`X-BDON-Sender`、`X-BDON-Region` 与 `X-BDON-Audience`（`public` / `private`）声明请求上下文。
-   - `ournotes-cloud` 的 `bdonScope` 中间件强制校验范围头一致性，所有私有接口（存档、进度、组卡）拒绝非 `private` 场景。
+   - 前端从 AstrBot 事件提取发送者信息：数值 QQ 发送者统一使用 `X-BDON-Platform: qq` + QQ 号，不受 AstrBot 适配器实例或 `get_self_id()` 在群聊/私聊间变化影响；非 QQ 数值发送者仍使用旧 `bot:<28位hex>` 命名空间。
+   - `ournotes-cloud` 的 `bdonScope` 中间件强制校验范围头一致性：导入、库存等私有接口只接受 `private`；`save-access`、`progression` 与 `/v1/deck/*` 额外接受 `group`（群聊仍按发送者本人校验属主与快照，`progression` 仅用于本人资料卡）。
 
 ## 3. 核心数据流
 
@@ -57,33 +57,41 @@ moenotes-ranking 采样器 ──(仅走 gateway，默认 0.25 rps)──▶ ran
 前端插件 → cloud /v1/event/{region}/{id}/ranking（30s 缓存）──▶ 上游 Router
 ```
 
+歌曲分数榜 `/v1/music/{region}/{musicID}/ranking` 与公开激奏竞技场榜 `/v1/arena/{region}/{seasonID}/ranking/{rankingStart}/{rankingEnd}` 也经同一 upstream Router 与 `CacheTTLEvent` 缓存。它们透传上游 JSON；竞技场请求的 `bandId` 缺省和显式 `0` 分开处理。
+
+个人激奏排行 `/v1/arena/{region}/{seasonID}/player/{profileID}?bandId=&window=` 是独立的公开查询路径：`internal/upstream` 的 `Haneoka` 客户端调用 Haneoka game-records 公开 API（`ARENA_LOOKUP_BASE`，默认 `https://haneoka.org`，置空关闭），先用 `search?profileId=` 定位当前乐队榜单行，再用 `ranking?start=` 读取附近窗口；`internal/service/arena_lookup.go` 严格校验响应并把行归一化为与公开 Arena 榜兼容的 `ranking` 条目。它不调用私有 `ArenaMyRank`、不读取存档、不需要游戏账号，也不使用游戏 upstream 的熔断/回退；结果按 `arena-player:<region>:<season>:<band>:<profile>:<window>` 缓存 `CacheTTLEvent`（默认 30s）。Haneoka 错误被映射为固定机器码（`arena_player_not_found`、`arena_lookup_disabled`、`arena_lookup_unavailable`、`arena_lookup_invalid_response` 等），不透传上游错误正文。
+
 - `moenotes-ranking` 每次轮询都会写入 `ranking_poll_log`，`history.gaps` 只反映采样器断档，不受“档位点数未变化”的心跳影响。
 - `line` 接口对缺失档位明确返回 `missing: true`（`score: null`），不拿相邻档位顶替；前端在遇到 `missing: true` 或历史服务不可用（502/503/504）时，会在 2 秒预算内调用一次实时快照接口补齐当前展示。
 
 ### 3.3 绑定、属主核验与存档生命周期
 
-1. **公开书签（`bindings`）**：仅记录 `platform + sender + region ↔ profileId`。同服换绑保留绑定 ID 并推进内部 `generation`，不继承旧目标的存档；解绑级联删除本地存档快照与旧组卡任务可见性，但不撤销 Open Platform 授权。
-2. **独立属主核验（`SaveOwnerVerifier`）**：`OPEN_PLATFORM_CLIENT_ID` 仅代表应用身份，`saves:read` 仅授予下载权限，两者均无法证明聊天用户拥有目标游戏账号。当前生产环境未配置可信终端用户回调/核验器，因此所有私有接口默认返回 `403 proof_required`，只开放公开功能；仅测试环境可通过注入核验器验证全链路。
-3. **密文生命周期**：
-   - 在事务外从 Open Platform 拉取 gzip 存档（上限 8 MiB）并在内存解压解析 `_player`（JSON 上限 32 MiB），校验存档内 `_profileId` 与核验账号一致。
-   - 使用 AES-256-GCM（`nonce || ciphertext+tag`）加密 `_player` 后按 `generation` 与预期 `snapshotVersion` 条件写入 `save_imports`。
+1. **公开书签（`bindings`）**：仅记录 `platform + sender + region ↔ profileId`。数值 QQ 发送者统一归并到 `platform='qq'`；schema v6 会把旧适配器哈希命名空间下的同 QQ 绑定/偏好合并去重到 `qq`，并在 `bindings.proof_platform` 保留旧 StarMoe 证明的 subject 平台，使已导入存档无需重新配对即可继续使用；重新配对成功后 `proof_platform` 切换到当前平台。同区同 `profileId` 幂等刷新公开元数据，保留绑定 ID、`generation` 与已有存档快照；同区不同 `profileId` 新建槽位（受 `MAX_BINDINGS_PER_REGION` 限制），不替换旧槽位。`slot_order` 在插入/解绑事务内重排为连续的 `1..N`，与用户槽位 `u1..uN` 保持一致；解绑主号时由剩余最小槽位递补，级联删除本地存档快照与旧组卡任务可见性，同时清理该发送者的配对票据/回执，但不撤销 Open Platform 授权。换绑需先删除旧绑定再新建，新绑定不复用旧快照并需重新导入存档。
+2. **私聊配对与独立属主核验（`SaveOwnerVerifier`）**：`OWNER_VERIFIER_MODE=starmoe` 时，私聊 `POST /v1/binding-links` 在上一个票据仍为 `pending` 时按 `(platform, sender)` 施加最小发起间隔（`BINDING_LINK_COOLDOWN`，默认 30 秒；已完成的配对不阻塞下一次发起），间隔内返回 `429 binding_link_rate_limited` + `Retry-After` 且不请求上游、不替换现有票据/回执；成功后由云端的 `HMAC-SHA256(OPEN_PLATFORM_APP_KEY, clientID + "\0" + platform + "\0" + sender)` 生成聊天身份伪名 `subject`，向 StarMoe 申请 300 秒一次性票据与六位确认码，并返回 `/account?invite=<clientID>#bind=<ticket>`；云端只保存票据摘要、完成回执和发起时间戳。用户在 MoeNotes 登录自己的通行证，选择已上传的存档并输入确认码后，StarMoe 把 `app+subject` 与所选存档当前生命周期原子绑定。托管端每次查询状态时向 StarMoe 拉取结果，逐个核对公开资料、实时 `verify-owner` 证明与存档内 `_profileId`，再自动绑定并尝试加密导入；导入直接复用本次请求刚取得的 grant，不再重复调用 `verify-owner`；最多 5 个存档，各区服受 `MAX_BINDINGS_PER_REGION` 限制。确认码和票据不落日志，也不传递原始 QQ 发送者 ID。账号页手动 `saves:read` 授权不产生 `save_link_proofs`，不能建立聊天身份绑定。
+   默认 `OWNER_VERIFIER_MODE=disabled` 时所有私有接口 fail-closed 返回 `503 owner_verifier_unavailable`；只开放公开功能。轮换 `OPEN_PLATFORM_APP_KEY` 会改变 `subject`，用户需要重新配对；授权撤销、持有人变更或删除重传使旧证明立即失效。`verify-owner` 返回 429 时映射为 `429 owner_verifier_rate_limited` + `Retry-After`，不伪装成核验服务不可用。绑定/存档/组卡路径的依赖错误只向客户端返回固定安全文案，原始上游错误文本不进入响应。
+3. **密文生命周期与版本化自动同步**：
+   - 在事务外从 Open Platform 拉取 gzip 存档（上限 8 MiB）并在内存解压解析 `_player`（JSON 上限 32 MiB），校验存档内 `_profileId` 与核验账号一致，并校验解压后 JSON 的 SHA-256 与 `verify-owner` 返回的 `saveVersion` 一致（若核验来源提供版本）。
+   - 使用 AES-256-GCM（`nonce || ciphertext+tag`）加密 `_player` 后按 `generation` 与预期 `snapshotVersion` 条件写入 `save_imports`，同时记录来源版本 `source_version` / `source_uploaded_at`。
+   - `verify-owner` 每次私有访问都会返回当前存档版本；与快照的来源版本不一致时标记 stale。`save-access` 只报告 `stale`，`inventory` / `progression(autoImport=1)` / 组卡创建会自动通过 singleflight 重新下载、校验、加密并 CAS 更新快照；读取路径拒绝 stale 快照，旧版本上创建的组卡任务也会失效。版本未变化时不重复下载（与 Haruki Toolbox 的 `upload_time` 条件刷新思路一致）。
    - **原始明文永不落盘、不写日志、不进共享缓存**；进度查询或组卡计算仅在内存中临时解密，且响应全部携带 `Cache-Control: no-store`。
 
-### 3.4 异步组卡队列与 `haneoka-worker`
+### 3.4 异步组卡队列与 `ournotes-deck-worker`
 
 ```text
 前端 POST /v1/deck/jobs
-  → 校验私聊作用域、属主核验与快照存在性（不读 BLOB）
+  → 校验私聊/群聊组卡作用域、属主核验与快照存在性（不读 BLOB）
+  → 检查单发送者运行中/排队中任务上限 DECK_MAX_PENDING_PER_USER（满则返回 429 deck_user_limit）
   → 条件写入 deck_jobs，固定当前 generation / snapshotVersion / proofVersion
   → 推入有界通道 deckQueue（容量 DECK_QUEUE_SIZE，满则标记 failed 并返回 429 deck_queue_full）
   → 后台 DECK_MAX_CONCURRENT 个 goroutine 领取任务
-       → 重校验版本 → 读取并解密 _player → 再次校验后 POST {HANEOKA_WORKER_URL}/v1/recommend
-       → worker 使用 worker_threads 调用 team-engine.wasm（单任务上限 10 分钟，单次 HTTP 调用 180 秒）
+       → 重校验版本 → 读取并解密 _player → 再次校验后 POST {HANEOKA_WORKER_URL}/v1/recommend（变量名兼容保留）
+       → worker 使用 worker_threads 调用 ournotes-deck WASM（单任务上限 10 分钟，单次 HTTP 调用 180 秒）
        → 写回精简结果前再次比对快照与证明版本，失效则丢弃
 ```
 
-- **启动与清理**：`ournotes-cloud` 启动时将遗留的 `queued`/`running` 任务收尾为 `failed`；后台维护循环每 10 分钟清理过期缓存，每小时按 `DECK_JOB_TTL` / `DECK_JOB_KEEP` 清理历史任务。
-- **署名约束**：`worker` 返回中固定附带 `attribution: "Team-building algorithm from Haneoka — https://haneoka.org"`，透传至前端结果图与文本展示。
+- **启动与清理**：`ournotes-cloud` 启动时将遗留的 `queued`/`running` 任务收尾为 `failed`；后台维护循环每 10 分钟清理过期缓存与过期配对票据/回执，每小时按 `DECK_JOB_TTL` / `DECK_JOB_KEEP` 清理历史任务。
+- **作用域**：组卡请求可由私聊或群聊（`X-BDON-Audience: group`）发起；群聊结果由插件发到群内，存档导入、歌曲进度与私有摘要仍仅限私聊。
+- **引擎与署名**：worker 从 `OURNOTES_DECK_RUNTIME_URL`（默认 `https://bdon.moe/ournotes-deck-engine/runtime.json`）下载并校验 StarMoe-org/ournotes-deck WASM（固定 commit 见 `worker/src/engine-pin.mjs`），返回中固定附带 `attribution: "Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck"` 与 `engine` 元数据，透传至前端结果图与文本展示。
 
 ## 4. 上游路由、限速与熔断
 
@@ -95,7 +103,7 @@ moenotes-ranking 采样器 ──(仅走 gateway，默认 0.25 rps)──▶ ran
 
 ## 5. 存储与连接池
 
-- **主库（`ournotes.db`）**：SQLite WAL 模式，包含 `bindings`、`save_imports`、`cache`、`deck_jobs` 四张表。文件模式下固定 **1 条写连接 + 4 条读连接**，避免 `database is locked`；`:memory:` 模式共用单连接池。`service.Store` 为接口抽象，未来切换 Postgres/Redis 时无需改动业务层。
+- **主库（`ournotes.db`）**：SQLite WAL 模式，包含 `bindings`、`save_imports`、`cache`、`deck_jobs`、`binding_links`、`user_preferences` 等表。文件模式下固定 **1 条写连接 + 4 条读连接**，避免 `database is locked`；`:memory:` 模式共用单连接池。`service.Store` 为接口抽象，未来切换 Postgres/Redis 时无需改动业务层。
 - **榜线库（`ranking.db`）**：由 `moenotes-ranking` 独立持有，避免与主库争用单写锁。
 
 ## 6. 可观测性

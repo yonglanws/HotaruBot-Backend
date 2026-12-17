@@ -47,9 +47,21 @@ func NewServer(store *Store, cfg Config, logger *slog.Logger) *Server {
 	return s
 }
 
-// Handler wraps the mux with auth and request logging.
+// Handler wraps the mux with panic recovery, auth, and request logging.
 func (s *Server) Handler() http.Handler {
-	return s.withAuth(s.withLogging(s.mux))
+	return s.recoverer(s.withAuth(s.withLogging(s.mux)))
+}
+
+func (s *Server) recoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				s.logger.Error("panic in ranking HTTP handler", "method", r.Method, "path", r.URL.Path, "panic_type", fmt.Sprintf("%T", recovered))
+				writeJSONError(w, http.StatusInternalServerError, "internal", "internal server error")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) routes() {
@@ -246,6 +258,15 @@ func (s *Server) handleLine(w http.ResponseWriter, r *http.Request) {
 		response.StartAt = event.StartAt
 		response.EndAt = event.EndAt
 	}
+	targets := make(map[int]int64, len(latest))
+	for _, sample := range latest {
+		targets[sample.Rank] = sample.SampledAt - 3600
+	}
+	prevSamples, err := s.store.SamplesAtOrBeforeBatch(r.Context(), region, eventID, targets)
+	if err != nil {
+		writeServerError(w, r, err)
+		return
+	}
 	response.Tiers = make([]LineTier, 0, len(ranks))
 	var sampledAt int64
 	for _, rank := range ranks {
@@ -263,11 +284,7 @@ func (s *Server) handleLine(w http.ResponseWriter, r *http.Request) {
 		if at > sampledAt {
 			sampledAt = at
 		}
-		previous, ok, err := s.store.SampleAtOrBefore(r.Context(), region, eventID, rank, at-3600)
-		if err != nil {
-			writeServerError(w, r, err)
-			return
-		}
+		previous, ok := prevSamples[rank]
 		if ok && previous.SampledAt < at {
 			prevScore := previous.Score
 			prevAt := previous.SampledAt

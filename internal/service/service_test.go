@@ -20,6 +20,7 @@ type fakeProvider struct {
 	rankingJSON  []byte
 	saveGzip     []byte
 	err          error
+	saveHook     func(context.Context, string, string) ([]byte, error)
 	profileHits  int
 	saveHits     int
 	rankingHits  int
@@ -55,6 +56,14 @@ func (f *fakeProvider) EventRanking(_ context.Context, _ string, _ int64, ranks 
 	return f.rankingJSON, nil
 }
 
+func (f *fakeProvider) MusicRanking(context.Context, string, int64) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+
+func (f *fakeProvider) ArenaRanking(context.Context, string, int64, int64, int64, *int64) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+
 func (f *fakeProvider) EventDeck(context.Context, string, int64, string) (json.RawMessage, error) {
 	return json.RawMessage(`{"deck":{}}`), nil
 }
@@ -71,8 +80,11 @@ func (f *fakeProvider) ProfileCard(context.Context, string, string, int) ([]byte
 	return []byte("\x89PNG\r\n\x1a\n"), nil
 }
 
-func (f *fakeProvider) Save(context.Context, string, string) ([]byte, error) {
+func (f *fakeProvider) Save(ctx context.Context, region, accountID string) ([]byte, error) {
 	f.saveHits++
+	if f.saveHook != nil {
+		return f.saveHook(ctx, region, accountID)
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -326,7 +338,7 @@ func TestDeckJobWithWorker(t *testing.T) {
 			"_player": map[string]any{"_profileId": 21119987976, "_memberCards": []any{map[string]any{"_masterId": 1}}},
 		}),
 	}
-	worker := newFakeWorker(t, `{"status":"ok","attribution":"Team-building algorithm from Haneoka — https://haneoka.org","result":{"teams":[{"power":123}]},"player":{"_private":"fixture-internal-only"}}`)
+	worker := newFakeWorker(t, `{"status":"ok","attribution":"Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck","result":{"teams":[{"power":123}]},"player":{"_private":"fixture-internal-only"}}`)
 	defer worker.Close()
 	cfg := testConfig(t)
 	cfg.HaneokaWorkerURL = worker.URL
@@ -352,7 +364,7 @@ func TestDeckJobWithWorker(t *testing.T) {
 		}
 		if current.Status == "done" {
 			if !bytes.Contains(current.Result, []byte(`"power":123`)) ||
-				!bytes.Contains(current.Result, []byte("Team-building algorithm from Haneoka")) ||
+				!bytes.Contains(current.Result, []byte("Deck search by ournotes-deck")) ||
 				bytes.Contains(current.Result, []byte("fixture-internal-only")) {
 				t.Fatal("worker envelope lost its compact result/attribution or retained echoed inventory")
 			}

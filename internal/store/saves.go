@@ -11,15 +11,18 @@ import (
 	"hotarubot-backend/ournotes-cloud/internal/model"
 )
 
-const bindingMatches = `b.id=? AND b.generation=? AND b.platform=? AND b.platform_user_id=? AND b.region=? AND b.profile_id=?`
+// bindingMatches pins the binding row and generation. The platform/sender are
+// validated by the service against the request scope; keeping them out of the
+// SQL match lets a migrated binding keep an older proof subject platform.
+const bindingMatches = `b.id=? AND b.generation=? AND b.region=? AND b.profile_id=?`
 const saveOwnerMatches = `s.binding_generation=b.generation AND s.download_profile_id=b.profile_id
   AND s.save_server=? AND s.proof_app_id=? AND s.account_id=? AND s.proof_version=?
   AND s.proof_app_id<>'' AND s.account_id<>'' AND s.proof_version<>'' AND s.snapshot_version>0`
-const snapshotMatches = bindingMatches + ` AND ` + saveOwnerMatches + ` AND s.snapshot_version=?`
+const snapshotMatches = bindingMatches + ` AND ` + saveOwnerMatches + ` AND s.snapshot_version=? AND s.source_version=?`
 
 func bindingArgs(snapshot model.SaveSnapshot) []any {
 	subject := snapshot.Grant.Subject
-	return []any{snapshot.BindingID, snapshot.Generation, subject.Platform, subject.Sender, subject.Region, subject.ProfileID}
+	return []any{snapshot.BindingID, snapshot.Generation, subject.Region, subject.ProfileID}
 }
 
 func ownerArgs(snapshot model.SaveSnapshot) []any {
@@ -28,16 +31,18 @@ func ownerArgs(snapshot model.SaveSnapshot) []any {
 }
 
 func snapshotArgs(snapshot model.SaveSnapshot) []any {
-	return append(append(bindingArgs(snapshot), ownerArgs(snapshot)...), snapshot.Version)
+	return append(append(bindingArgs(snapshot), ownerArgs(snapshot)...), snapshot.Version, snapshot.SourceVersion)
 }
 
 // SaveVersions reads only version/eligibility metadata, not summary or ciphertext.
 // An old proof's version still participates in the write CAS, but is not eligible.
-func (s *Store) SaveVersions(ctx context.Context, snapshot model.SaveSnapshot) (current, eligible int64, err error) {
+func (s *Store) SaveVersions(ctx context.Context, snapshot model.SaveSnapshot) (current, eligible int64, sourceVersion string, err error) {
 	err = s.readDB.QueryRowContext(ctx, `
-SELECT COALESCE(s.snapshot_version,0), CASE WHEN `+saveOwnerMatches+` THEN s.snapshot_version ELSE 0 END
+SELECT COALESCE(s.snapshot_version,0),
+       CASE WHEN `+saveOwnerMatches+` THEN s.snapshot_version ELSE 0 END,
+       COALESCE(s.source_version,'')
 FROM bindings b LEFT JOIN save_imports s ON s.binding_id=b.id
-WHERE `+bindingMatches, append(ownerArgs(snapshot), bindingArgs(snapshot)...)...).Scan(&current, &eligible)
+WHERE `+bindingMatches, append(ownerArgs(snapshot), bindingArgs(snapshot)...)...).Scan(&current, &eligible, &sourceVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrBindingChanged
 	}
@@ -52,18 +57,23 @@ func (s *Store) UpsertSaveImport(ctx context.Context, snapshot model.SaveSnapsho
 	if grant.Subject.AppID == "" || grant.ProofVersion == "" || grant.DownloadAccountID == "" || summary.AccountID != grant.DownloadAccountID {
 		return 0, ErrBindingChanged
 	}
+	if grant.SaveVersion != "" && summary.SHA256 != grant.SaveVersion {
+		return 0, ErrBindingChanged
+	}
 	summaryJSON, err := json.Marshal(summary)
 	if err != nil {
 		return 0, err
 	}
 	args := []any{model.SaveServer(grant.Subject.Region), grant.DownloadAccountID, summary.SHA256, playerBlob,
-		string(summaryJSON), summary.ImportedAt.Unix(), grant.Subject.AppID, grant.ProofVersion}
+		string(summaryJSON), summary.ImportedAt.Unix(), grant.Subject.AppID, grant.ProofVersion,
+		grant.SaveVersion, grant.UploadedAt}
 	args = append(append(args, bindingArgs(snapshot)...), expectedVersion)
 	var version int64
 	err = s.writeDB.QueryRowContext(ctx, `
 INSERT INTO save_imports(binding_id, save_server, account_id, sha256, player_blob, summary_json, imported_at,
-                         binding_generation, download_profile_id, proof_app_id, proof_version, snapshot_version)
-SELECT b.id, ?, ?, ?, ?, ?, ?, b.generation, b.profile_id, ?, ?, COALESCE(s.snapshot_version,0)+1
+                         binding_generation, download_profile_id, proof_app_id, proof_version, snapshot_version,
+                         source_version, source_uploaded_at)
+SELECT b.id, ?, ?, ?, ?, ?, ?, b.generation, b.profile_id, ?, ?, COALESCE(s.snapshot_version,0)+1, ?, ?
 FROM bindings b LEFT JOIN save_imports s ON s.binding_id=b.id
 WHERE `+bindingMatches+` AND COALESCE(s.snapshot_version,0)=?
 ON CONFLICT(binding_id) DO UPDATE SET
@@ -77,7 +87,9 @@ ON CONFLICT(binding_id) DO UPDATE SET
   download_profile_id=excluded.download_profile_id,
   proof_app_id=excluded.proof_app_id,
   proof_version=excluded.proof_version,
-  snapshot_version=excluded.snapshot_version
+  snapshot_version=excluded.snapshot_version,
+  source_version=excluded.source_version,
+  source_uploaded_at=excluded.source_uploaded_at
 RETURNING snapshot_version`, args...).Scan(&version)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrBindingChanged

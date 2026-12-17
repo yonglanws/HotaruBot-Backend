@@ -35,10 +35,12 @@ export class Pool {
       fatal: null,
       dead: false,
       stopping: false,
+      initialSettled: false,
       failures: 0,
       generation: 0,
       job: null,
       timer: null,
+      restartTimer: null,
       info: null,
     };
     this.spawn(slot);
@@ -69,12 +71,18 @@ export class Pool {
     });
   }
 
+  markInitialSettled(slot) {
+    if (slot.initialSettled) return;
+    slot.initialSettled = true;
+    this.settled += 1;
+  }
+
   onMessage(slot, message) {
     if (message?.type === "ready") {
       slot.ready = true;
       slot.info = message;
       slot.failures = 0;
-      this.settled += 1;
+      this.markInitialSettled(slot);
       if (this.settled >= this.size) this.resolveReady();
       this.pump();
       return;
@@ -82,12 +90,12 @@ export class Pool {
     if (message?.type === "fatal") {
       slot.fatal = message.message || "worker failed to initialize";
       slot.dead = true;
-      this.settled += 1;
+      this.markInitialSettled(slot);
       if (this.settled >= this.size) {
         if (this.slots.some((entry) => entry.ready)) this.resolveReady();
         else this.rejectReady(new PoolError("unavailable", slot.fatal));
       }
-      if (!this.slots.some((entry) => entry.ready)) {
+      if (this.slots.every((entry) => entry.dead && !entry.restartTimer)) {
         this.rejectQueued(new PoolError("unavailable", slot.fatal));
       }
       return;
@@ -111,10 +119,12 @@ export class Pool {
     slot.ready = false;
     slot.failures += 1;
     if (slot.failures <= 3) {
-      slot.timer = setTimeout(() => {
-        slot.timer = null;
-        if (!slot.busy) this.spawn(slot);
+      slot.restartTimer = setTimeout(() => {
+        slot.restartTimer = null;
+        if (!this.closing && !slot.busy) this.spawn(slot);
       }, 1000);
+    } else if (this.slots.every((entry) => entry.dead && !entry.restartTimer)) {
+      this.rejectQueued(new PoolError("unavailable", slot.fatal || "no ournotes-deck worker thread is available"));
     }
     this.pump();
   }
@@ -134,8 +144,8 @@ export class Pool {
     if (this.queue.length >= this.maxQueue) {
       throw new PoolError("busy", "worker queue is full");
     }
-    if (this.slots.every((slot) => slot.dead) && !this.slots.some((slot) => slot.ready)) {
-      throw new PoolError("unavailable", "no Haneoka worker thread is available");
+    if (this.slots.every((slot) => slot.dead && !slot.restartTimer)) {
+      throw new PoolError("unavailable", "no ournotes-deck worker thread is available");
     }
     return new Promise((resolve, reject) => {
       const job = { payload, resolve, reject, timeLimitMs };
@@ -178,7 +188,7 @@ export class Pool {
   async onJobTimeout(slot) {
     const job = slot.job;
     this.finishJob(slot);
-    if (job) job.reject(new PoolError("timeout", "Haneoka search exceeded its deadline"));
+    if (job) job.reject(new PoolError("timeout", "ournotes-deck search exceeded its deadline"));
     slot.ready = false;
     slot.dead = true;
     slot.stopping = true;
@@ -238,6 +248,10 @@ export class Pool {
           const job = slot.job;
           slot.dead = true;
           slot.ready = false;
+          if (slot.restartTimer) {
+            clearTimeout(slot.restartTimer);
+            slot.restartTimer = null;
+          }
           this.finishJob(slot);
           job?.reject(new PoolError("worker_failed", "worker pool is closed"));
           return slot.worker?.terminate();

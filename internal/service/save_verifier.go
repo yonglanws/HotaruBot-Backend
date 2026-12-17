@@ -15,6 +15,7 @@ import (
 
 	"hotarubot-backend/ournotes-cloud/internal/config"
 	"hotarubot-backend/ournotes-cloud/internal/model"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 var ErrOwnerVerifierUnavailable = errors.New("save owner verifier is unavailable")
@@ -45,7 +46,7 @@ func requestIDFromContext(ctx context.Context) string {
 
 // NewSaveOwnerVerifier constructs the configured SaveOwnerVerifier.
 // Production defaults to "disabled" (fail-closed with 503 owner_verifier_unavailable).
-func NewSaveOwnerVerifier(cfg config.Config) (SaveOwnerVerifier, error) {
+func NewSaveOwnerVerifier(cfg config.Config, providers ...upstream.SaveLinkProvider) (SaveOwnerVerifier, error) {
 	mode := strings.ToLower(strings.TrimSpace(cfg.OwnerVerifierMode))
 	if mode == "" {
 		mode = "disabled"
@@ -59,6 +60,11 @@ func NewSaveOwnerVerifier(cfg config.Config) (SaveOwnerVerifier, error) {
 			accountID:    strings.TrimSpace(cfg.OwnerVerifierMockAccountID),
 			proofVersion: strings.TrimSpace(cfg.OwnerVerifierMockProofVersion),
 		}, nil
+	case "starmoe":
+		if len(providers) != 1 || providers[0] == nil || strings.TrimSpace(cfg.OpenPlatformAppKey) == "" || strings.TrimSpace(cfg.OpenPlatformClientID) == "" {
+			return nil, fmt.Errorf("StarMoe save-link verifier requires the Open Platform provider and application configuration")
+		}
+		return starMoeSaveOwnerVerifier{clientID: strings.TrimSpace(cfg.OpenPlatformClientID), key: strings.TrimSpace(cfg.OpenPlatformAppKey), provider: providers[0]}, nil
 	case "http":
 		base := strings.TrimRight(strings.TrimSpace(cfg.OwnerVerifierBase), "/")
 		token := strings.TrimSpace(cfg.OwnerVerifierToken)
@@ -111,7 +117,7 @@ func NewSaveOwnerVerifier(cfg config.Config) (SaveOwnerVerifier, error) {
 			threshold: verifierBreakerThreshold,
 		}, nil
 	default:
-		return nil, fmt.Errorf("OWNER_VERIFIER_MODE must be disabled, http or mock (got %q)", cfg.OwnerVerifierMode)
+		return nil, fmt.Errorf("OWNER_VERIFIER_MODE must be disabled, starmoe, http or mock")
 	}
 }
 
@@ -176,6 +182,23 @@ type verifyOwnerResponse struct {
 	Verified          bool   `json:"verified"`
 	DownloadAccountID string `json:"downloadAccountId"`
 	ProofVersion      string `json:"proofVersion"`
+	SaveVersion       string `json:"saveVersion"`
+	UploadedAt        int64  `json:"uploadedAt"`
+}
+
+func validSaveVersion(value string) bool {
+	if value == "" {
+		return true
+	}
+	if len(value) != 64 {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func (v *httpSaveOwnerVerifier) allow(now time.Time) (probe bool, ok bool) {
@@ -288,13 +311,16 @@ func (v *httpSaveOwnerVerifier) doVerify(ctx context.Context, subject model.Save
 		}
 		if !validDownloadAccount(payload.DownloadAccountID) ||
 			payload.ProofVersion == "" || len(payload.ProofVersion) > 128 ||
-			strings.TrimSpace(payload.ProofVersion) != payload.ProofVersion {
+			strings.TrimSpace(payload.ProofVersion) != payload.ProofVersion ||
+			!validSaveVersion(payload.SaveVersion) || payload.UploadedAt < 0 {
 			return model.SaveOwnerGrant{}, false, ErrProofRequired
 		}
 		return model.SaveOwnerGrant{
 			Subject:           subject,
 			DownloadAccountID: payload.DownloadAccountID,
 			ProofVersion:      payload.ProofVersion,
+			SaveVersion:       payload.SaveVersion,
+			UploadedAt:        payload.UploadedAt,
 		}, false, nil
 	default:
 		return model.SaveOwnerGrant{}, true, ErrOwnerVerifierUnavailable
