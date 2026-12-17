@@ -58,6 +58,15 @@ func (s *stubProvider) ArenaRanking(context.Context, string, int64, int64, int64
 func (s *stubProvider) EventDeck(context.Context, string, int64, string) (json.RawMessage, error) {
 	return json.RawMessage(`{"deck":{}}`), nil
 }
+func (s *stubProvider) ArenaDeckTrend(context.Context, string, int64, int64) (json.RawMessage, error) {
+	return json.RawMessage(`{"trend":[]}`), nil
+}
+func (s *stubProvider) Circle(context.Context, string, string) (json.RawMessage, error) {
+	return json.RawMessage(`{"circle":{}}`), nil
+}
+func (s *stubProvider) CircleSearch(context.Context, string, string) (json.RawMessage, error) {
+	return json.RawMessage(`{"circles":[]}`), nil
+}
 func (s *stubProvider) GachaRates(context.Context, string, int64) (json.RawMessage, error) {
 	return json.RawMessage(`{"rates":[]}`), nil
 }
@@ -1075,6 +1084,36 @@ func TestChallengeRankingRoutes(t *testing.T) {
 		resp, _ := request(t, server.Client(), http.MethodGet, server.URL+tc.path, cfg.APIKey, nil, nil)
 		if resp.StatusCode != tc.status {
 			t.Fatalf("%s: got HTTP %d, want %d", tc.path, resp.StatusCode, tc.status)
+		}
+	}
+}
+
+func TestCircleAndArenaDeckTrendRoutes(t *testing.T) {
+	server, cfg := newTestServer(t, &stubProvider{})
+	for _, tc := range []struct {
+		path   string
+		status int
+		body   string
+	}{
+		{"/v1/arena/tw/42/music/100/deck-trend", http.StatusOK, `{"trend":[]}`},
+		{"/v1/arena/TW/42/music/100/deck-trend", http.StatusOK, `{"trend":[]}`},
+		{"/v1/circle/tw/123456789012345678901234", http.StatusOK, `{"circle":{}}`},
+		{"/v1/circles/tw/search?name=My%20Circle", http.StatusOK, `{"circles":[]}`},
+		{"/v1/arena/tw/0/music/100/deck-trend", http.StatusBadRequest, ""},
+		{"/v1/arena/tw/42/music/0/deck-trend", http.StatusBadRequest, ""},
+		{"/v1/arena/cn/42/music/100/deck-trend", http.StatusBadRequest, ""},
+		{"/v1/circle/tw/abc", http.StatusBadRequest, ""},
+		{"/v1/circle/cn/123", http.StatusBadRequest, ""},
+		{"/v1/circles/tw/search", http.StatusBadRequest, ""},
+		{"/v1/circles/tw/search?name=", http.StatusBadRequest, ""},
+		{"/v1/circles/cn/search?name=MyCircle", http.StatusBadRequest, ""},
+	} {
+		resp, raw := request(t, server.Client(), http.MethodGet, server.URL+tc.path, cfg.APIKey, nil)
+		if resp.StatusCode != tc.status {
+			t.Fatalf("%s: got HTTP %d, want %d (body=%s)", tc.path, resp.StatusCode, tc.status, raw)
+		}
+		if tc.body != "" && string(raw) != tc.body {
+			t.Fatalf("%s: body=%s, want %s", tc.path, raw, tc.body)
 		}
 	}
 }

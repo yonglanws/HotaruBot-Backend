@@ -238,6 +238,25 @@ func (s *Server) handleArenaPlayer(w http.ResponseWriter, r *http.Request) {
 	writeRawJSON(w, http.StatusOK, payload)
 }
 
+func (s *Server) handleArenaDeckTrend(w http.ResponseWriter, r *http.Request) {
+	seasonID, err := parsePositiveInt64(r.PathValue("seasonID"), "seasonId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	musicID, err := parsePositiveInt64(r.PathValue("musicID"), "musicId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	payload, err := s.svc.ArenaDeckTrend(r.Context(), r.PathValue("region"), seasonID, musicID)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
 func (s *Server) handleEventDeck(w http.ResponseWriter, r *http.Request) {
 	eventID, err := parsePositiveInt64(r.PathValue("eventID"), "eventId")
 	if err != nil {
@@ -245,6 +264,24 @@ func (s *Server) handleEventDeck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload, err := s.svc.EventDeck(r.Context(), r.PathValue("region"), eventID, r.PathValue("playerID"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleCircle(w http.ResponseWriter, r *http.Request) {
+	payload, err := s.svc.Circle(r.Context(), r.PathValue("region"), r.PathValue("circleID"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleCircleSearch(w http.ResponseWriter, r *http.Request) {
+	payload, err := s.svc.CircleSearch(r.Context(), r.PathValue("region"), r.URL.Query().Get("name"))
 	if err != nil {
 		writeError(w, r, err)
 		return

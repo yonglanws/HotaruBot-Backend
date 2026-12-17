@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,11 +25,12 @@ func newLeaderboardServer(t *testing.T, handler http.HandlerFunc) (*httptest.Ser
 	t.Cleanup(remote.Close)
 	dir := t.TempDir()
 	cfg := config.Config{
-		DataDir:       dir,
-		DBPath:        filepath.Join(dir, "test.db"),
-		APIKey:        "change-me",
-		UpstreamMode:  "gateway",
-		CacheTTLEvent: time.Minute,
+		DataDir:           dir,
+		DBPath:            filepath.Join(dir, "test.db"),
+		APIKey:            "change-me",
+		UpstreamMode:      "gateway",
+		CacheTTLEvent:     time.Minute,
+		CacheTTLProfile:   time.Minute,
 	}
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
@@ -68,6 +70,27 @@ func TestLeaderboardProxyPreservesPayloadAndCachesCanonicalRegion(t *testing.T) 
 			pathTW:  "/v1/arena/tw/42/ranking/1/100",
 			remote:  "/v1/tw/arena/42/ranking/1/100",
 			payload: `{"ranking":[{"rank":8,"point":10},{"rank":3}],"maxRank":"9007199254740993"}`,
+		},
+		{
+			name:    "arena deck trend",
+			path:    "/v1/arena/TW/42/music/100/deck-trend",
+			pathTW:  "/v1/arena/tw/42/music/100/deck-trend",
+			remote:  "/v1/tw/arena/42/music/100/deck-trend",
+			payload: `{"trend":[{"deck":{}}],"unknown":"retained"}`,
+		},
+		{
+			name:    "circle",
+			path:    "/v1/circle/TW/123456789012345678901234",
+			pathTW:  "/v1/circle/tw/123456789012345678901234",
+			remote:  "/v1/tw/circle/123456789012345678901234",
+			payload: `{"circle":{"id":123456789012345678901234},"unknown":"retained"}`,
+		},
+		{
+			name:    "circle search",
+			path:    "/v1/circles/TW/search?name=MyCircle",
+			pathTW:  "/v1/circles/tw/search?name=MyCircle",
+			remote:  "/v1/tw/circles/search/MyCircle",
+			payload: `{"circles":[{"id":1}],"unknown":"retained"}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -144,6 +167,21 @@ func TestLeaderboardRejectsInvalidParametersBeforeUpstream(t *testing.T) {
 		"/v1/arena/tw/42/ranking/1/10?bandId=abc",
 		"/v1/arena/tw/42/ranking/1/10?bandId=",
 		"/v1/arena/tw/42/ranking/1/10?bandId=0&bandId=1",
+		"/v1/arena/cn/42/music/100/deck-trend",
+		"/v1/arena/tw/0/music/100/deck-trend",
+		"/v1/arena/tw/42/music/0/deck-trend",
+		"/v1/arena/tw/42/music/no/deck-trend",
+		"/v1/circle/cn/123",
+		"/v1/circle/tw/abc",
+		"/v1/circle/tw/12a",
+		"/v1/circle/tw/1234567890123456789012345",
+		"/v1/circles/cn/search?name=MyCircle",
+		"/v1/circles/tw/search",
+		"/v1/circles/tw/search?name=",
+		"/v1/circles/tw/search?name=%20%20",
+		"/v1/circles/tw/search?name=a/b",
+		"/v1/circles/tw/search?name=a%0Ab",
+		"/v1/circles/tw/search?name=" + strings.Repeat("x", 101),
 	} {
 		t.Run(path, func(t *testing.T) {
 			resp, raw := request(t, server.Client(), http.MethodGet, server.URL+path, cfg.APIKey, nil)
@@ -162,7 +200,8 @@ func TestLeaderboardRequiresAuthentication(t *testing.T) {
 	server, _ := newLeaderboardServer(t, func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 	})
-	for _, path := range []string{"/v1/music/tw/42/ranking", "/v1/arena/tw/42/ranking/1/10"} {
+	for _, path := range []string{"/v1/music/tw/42/ranking", "/v1/arena/tw/42/ranking/1/10",
+		"/v1/arena/tw/42/music/100/deck-trend", "/v1/circle/tw/123", "/v1/circles/tw/search?name=MyCircle"} {
 		resp, _ := request(t, server.Client(), http.MethodGet, server.URL+path, "", nil)
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated %s returned %d", path, resp.StatusCode)
@@ -174,7 +213,8 @@ func TestLeaderboardRequiresAuthentication(t *testing.T) {
 }
 
 func TestLeaderboardDoesNotCacheUpstreamErrors(t *testing.T) {
-	for _, path := range []string{"/v1/music/tw/42/ranking", "/v1/arena/tw/42/ranking/1/10"} {
+	for _, path := range []string{"/v1/music/tw/42/ranking", "/v1/arena/tw/42/ranking/1/10",
+		"/v1/arena/tw/42/music/100/deck-trend", "/v1/circle/tw/123", "/v1/circles/tw/search?name=MyCircle"} {
 		t.Run(path, func(t *testing.T) {
 			var hits atomic.Int32
 			server, cfg := newLeaderboardServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -213,5 +253,51 @@ func TestMusicLeaderboardDoesNotShareCacheBetweenSongs(t *testing.T) {
 	}
 	if hits.Load() != 2 {
 		t.Fatalf("different songs should have different cache keys, calls=%d", hits.Load())
+	}
+}
+
+func TestCircleSearchEscapesNameAndSharesTrimmedCache(t *testing.T) {
+	var escaped atomic.Value
+	var hits atomic.Int32
+	server, cfg := newLeaderboardServer(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		escaped.Store(r.URL.EscapedPath())
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"circles":[]}`)
+	})
+	for _, path := range []string{
+		"/v1/circles/tw/search?name=My%20Circle",
+		"/v1/circles/tw/search?name=%20My%20Circle%20",
+	} {
+		resp, raw := request(t, server.Client(), http.MethodGet, server.URL+path, cfg.APIKey, nil)
+		if resp.StatusCode != http.StatusOK || string(raw) != `{"circles":[]}` {
+			t.Fatalf("path=%s status=%d body=%s", path, resp.StatusCode, raw)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("trimmed name should share cache, upstream calls=%d", hits.Load())
+	}
+	if got := escaped.Load(); got != "/v1/tw/circles/search/My%20Circle" {
+		t.Fatalf("escaped upstream path=%v", got)
+	}
+}
+
+func TestCircleEndpointsKeepIDsInCacheKey(t *testing.T) {
+	var hits atomic.Int32
+	server, cfg := newLeaderboardServer(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, `{}`)
+	})
+	for _, path := range []string{
+		"/v1/circle/tw/1", "/v1/circle/tw/2", "/v1/circle/tw/1",
+		"/v1/circles/tw/search?name=Alpha", "/v1/circles/tw/search?name=Beta", "/v1/circles/tw/search?name=Alpha",
+	} {
+		resp, raw := request(t, server.Client(), http.MethodGet, server.URL+path, cfg.APIKey, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("path=%s status=%d body=%s", path, resp.StatusCode, raw)
+		}
+	}
+	if hits.Load() != 4 {
+		t.Fatalf("distinct circle ids/names should not share cache, calls=%d", hits.Load())
 	}
 }

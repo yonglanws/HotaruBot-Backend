@@ -92,7 +92,7 @@ export async function createEngine(config) {
         "region"
       );
     }
-    const account = buildAccount(payload, dataset);
+    const account = buildAccount(payload, dataset, catalogs[line]);
     const built = buildEngineRequest(payload, dataset, catalogs[line]);
     const cards = buildCardMeta(account.account._player, catalogs[line]);
     const raw = solverFor(line).recommend(
@@ -108,6 +108,7 @@ export async function createEngine(config) {
       datasetId: dataset.datasetId,
       ...engineMeta,
       venue: built.venue,
+      rosterPreset: built.rosterPreset,
       cards,
     });
   }

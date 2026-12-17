@@ -146,6 +146,18 @@
 
 歌曲/公开 Arena 排行接口都要求 `CLOUD_API_KEY` Bearer 鉴权（缺失或无效返回 `401`），通过现有 upstream Router 查询 gateway/Open Platform，不依赖 `RANKING_BASE`，不提供私有 `ArenaMyRank` 会话查询。区服归一化后校验为 `tw`、`jp`、`en` 或 `kr`；参数非法返回 `400 invalid_request`。成功且非空的原始 JSON 使用 `CACHE_TTL_EVENT`（默认 `30s`）缓存；歌曲缓存键包含区服与 musicID，竞技场键包含区服、seasonID、起止名次和 bandId 是否提供及其值。上游错误不缓存，沿用通用的 `404`、`429`（可附 `Retry-After`）、`502`、`503`、`504` 错误映射；hybrid 模式的重试回退与熔断行为同其他公开查询。
 
+### `GET /v1/arena/{region}/{seasonID}/music/{musicID}/deck-trend`
+
+返回激奏舞台指定赛季与歌曲的卡组趋势原始 JSON。`seasonID`、`musicID` 必须为正整数，区服归一化后校验为 `tw`、`jp`、`en` 或 `kr`；参数非法返回 `400 invalid_request`。结果使用 `CACHE_TTL_EVENT`（默认 `30s`）缓存，缓存键为 `arena-deck-trend:<region>:<seasonID>:<musicID>`。上游路径：gateway `/v1/{region}/arena/{seasonID}/music/{musicID}/deck-trend`，Open Platform `moenotes/{region}/arena/{seasonID}/music/{musicID}/deck-trend`。
+
+### `GET /v1/circle/{region}/{circleID}`
+
+查询圈子公开信息的原始 JSON。`circleID` 去除首尾空白后必须为 1–24 位 ASCII 数字，否则返回 `400 invalid_request`。结果使用 `CACHE_TTL_PROFILE`（默认 `10m`）缓存，缓存键为 `circle:<region>:<circleID>`。上游路径：gateway `/v1/{region}/circle/{circleID}`，Open Platform `moenotes/{region}/circle/{circleID}`。
+
+### `GET /v1/circles/{region}/search?name={name}`
+
+按名称搜索圈子的原始 JSON。`name` 去除首尾空白后必须非空、不超过 100 个字符，且不能包含 `/`、`\r` 或 `\n`，否则返回 `400 invalid_request`；转发上游时名称按 URL 路径段转义。结果使用 `CACHE_TTL_EVENT`（默认 `30s`）缓存，缓存键为 `circle-search:<region>:<name>`（去空白后的名称）。上游路径：gateway `/v1/{region}/circles/search/{escapedName}`，Open Platform `moenotes/{region}/circles/search/{escapedName}`。
+
 ### `GET /v1/event/{region}/{eventId}/deck/{playerId}`
 
 返回玩家活动卡组 JSON（`{"deck":{"name","totalPower","cards":[...]}}`）。注意此处 `playerId` 为 profile 返回中的 `playerId`（内部 UUID），非 `profileId`。

@@ -77,6 +77,8 @@ export function buildCatalog(data) {
     rarity: row.rarity ?? null,
     cardType: row.cardType ?? null,
     levelGroup: row.memberCardLevelGroup ?? null,
+    awakeGroup: row.memberCardAwakeGroup ?? null,
+    rankGroup: row.memberCardRankGroup ?? null,
   }));
   const supportCards = tableRows(data, "MasterSupportCard").map((row) => ({
     id: row.id,
@@ -98,6 +100,40 @@ export function buildCatalog(data) {
   const memberLevelByGroup = levelTable(data, "MasterMemberCardLevel");
   const supportLevelByGroup = levelTable(data, "MasterSupportCardLevel");
 
+  const memberAwakeMaxByGroup = new Map();
+  for (const row of tableRows(data, "MasterMemberCardAwake")) {
+    if (!Number.isInteger(row.group) || !Number.isInteger(row.awakeCount)) continue;
+    const prev = memberAwakeMaxByGroup.get(row.group) ?? 0;
+    if (row.awakeCount > prev) memberAwakeMaxByGroup.set(row.group, row.awakeCount);
+  }
+
+  const memberRankMaxByGroup = new Map();
+  for (const row of tableRows(data, "MasterMemberCardRank")) {
+    if (!Number.isInteger(row.group) || !Number.isInteger(row.rank)) continue;
+    const prev = memberRankMaxByGroup.get(row.group) ?? 0;
+    if (row.rank > prev) memberRankMaxByGroup.set(row.group, row.rank);
+  }
+
+  const memberLevelLimitByRarityAwake = new Map();
+  for (const row of tableRows(data, "MasterMemberCardLevelLimit")) {
+    if (!Number.isInteger(row.rarity) || !Number.isInteger(row.awakeCount) || !Number.isInteger(row.limitLevel)) continue;
+    const key = `${row.rarity}:${row.awakeCount}`;
+    const prev = memberLevelLimitByRarityAwake.get(key) ?? 0;
+    if (row.limitLevel > prev) memberLevelLimitByRarityAwake.set(key, row.limitLevel);
+  }
+
+  const supportRankMaxByGroup = new Map();
+  for (const row of tableRows(data, "MasterSupportCardRank")) {
+    if (!Number.isInteger(row.group) || !Number.isInteger(row.rank)) continue;
+    const prev = supportRankMaxByGroup.get(row.group);
+    if (!prev || row.rank > prev.rank) {
+      supportRankMaxByGroup.set(row.group, {
+        rank: row.rank,
+        limitLevel: Number.isInteger(row.limitLevel) ? row.limitLevel : null,
+      });
+    }
+  }
+
   return {
     events,
     musics,
@@ -113,6 +149,10 @@ export function buildCatalog(data) {
     supportCardById: new Map(supportCards.map((card) => [card.id, card])),
     memberLevelByGroup,
     supportLevelByGroup,
+    memberAwakeMaxByGroup,
+    memberRankMaxByGroup,
+    memberLevelLimitByRarityAwake,
+    supportRankMaxByGroup,
   };
 }
 

@@ -66,8 +66,25 @@ func (g *Gateway) ArenaRanking(ctx context.Context, region string, seasonID, ran
 	return json.RawMessage(body), err
 }
 
+func (g *Gateway) ArenaDeckTrend(ctx context.Context, region string, seasonID, musicID int64) (json.RawMessage, error) {
+	path := "/v1/" + region + "/arena/" + strconv.FormatInt(seasonID, 10) +
+		"/music/" + strconv.FormatInt(musicID, 10) + "/deck-trend"
+	body, err := g.get(ctx, path, nil, "application/json")
+	return json.RawMessage(body), err
+}
+
 func (g *Gateway) EventDeck(ctx context.Context, region string, eventID int64, playerID string) (json.RawMessage, error) {
 	body, err := g.get(ctx, "/v1/"+region+"/event/"+strconv.FormatInt(eventID, 10)+"/deck/"+url.PathEscape(playerID), nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (g *Gateway) Circle(ctx context.Context, region, circleID string) (json.RawMessage, error) {
+	body, err := g.get(ctx, "/v1/"+region+"/circle/"+url.PathEscape(circleID), nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (g *Gateway) CircleSearch(ctx context.Context, region, name string) (json.RawMessage, error) {
+	body, err := g.get(ctx, "/v1/"+region+"/circles/search/"+url.PathEscape(name), nil, "application/json")
 	return json.RawMessage(body), err
 }
 

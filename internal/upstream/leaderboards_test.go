@@ -51,6 +51,15 @@ func TestLeaderboardProviderPaths(t *testing.T) {
 				{"arena band", "/arena/7/ranking/1/100/band/3", func() (json.RawMessage, error) {
 					return provider.ArenaRanking(context.Background(), "jp", 7, 1, 100, &band)
 				}},
+				{"arena deck trend", "/arena/7/music/42/deck-trend", func() (json.RawMessage, error) {
+					return provider.ArenaDeckTrend(context.Background(), "jp", 7, 42)
+				}},
+				{"circle", "/circle/123456789012345678901234", func() (json.RawMessage, error) {
+					return provider.Circle(context.Background(), "jp", "123456789012345678901234")
+				}},
+				{"circle search", "/circles/search/MyCircle", func() (json.RawMessage, error) {
+					return provider.CircleSearch(context.Background(), "jp", "MyCircle")
+				}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					raw, err := tc.call()
@@ -69,8 +78,36 @@ func TestLeaderboardProviderPaths(t *testing.T) {
 	}
 }
 
+func TestCircleSearchEscapesName(t *testing.T) {
+	for _, kind := range []string{"gateway", "openplatform"} {
+		t.Run(kind, func(t *testing.T) {
+			var gotEscaped string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotEscaped = r.URL.EscapedPath()
+				_, _ = io.WriteString(w, `{}`)
+			}))
+			defer server.Close()
+			var provider Provider
+			prefix := "/v1/jp"
+			if kind == "gateway" {
+				provider = NewGateway(server.URL, "change-me", 5, 2, 0)
+			} else {
+				provider = NewOpenPlatform(server.URL, "change-me", 5, 2, 0)
+				prefix = "/moenotes/jp"
+			}
+			if _, err := provider.CircleSearch(context.Background(), "jp", "My Circle テスト"); err != nil {
+				t.Fatal(err)
+			}
+			want := prefix + "/circles/search/My%20Circle%20%E3%83%86%E3%82%B9%E3%83%88"
+			if gotEscaped != want {
+				t.Fatalf("escaped path=%s, want %s", gotEscaped, want)
+			}
+		})
+	}
+}
+
 func TestLeaderboardRouterFallback(t *testing.T) {
-	for _, kind := range []string{"music", "arena", "challenge", "challenge-total"} {
+	for _, kind := range []string{"music", "arena", "challenge", "challenge-total", "arena-deck-trend", "circle", "circle-search"} {
 		for _, status := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests, http.StatusNotFound} {
 			t.Run(kind+"/"+http.StatusText(status), func(t *testing.T) {
 				var gatewayHits, openHits atomic.Int32
@@ -88,13 +125,20 @@ func TestLeaderboardRouterFallback(t *testing.T) {
 				router := NewRouter("hybrid", NewGateway(gateway.URL, "change-me", 5, 2, 0), NewOpenPlatform(open.URL, "change-me", 5, 2, 0))
 				var raw json.RawMessage
 				var err error
-				if kind == "music" {
+				switch kind {
+				case "music":
 					raw, err = router.MusicRanking(context.Background(), "tw", 42)
-				} else if kind == "challenge" {
+				case "challenge":
 					raw, err = router.ChallengeRanking(context.Background(), "tw", 7)
-				} else if kind == "challenge-total" {
+				case "challenge-total":
 					raw, err = router.ChallengeTotalRanking(context.Background(), "tw", 9)
-				} else {
+				case "arena-deck-trend":
+					raw, err = router.ArenaDeckTrend(context.Background(), "tw", 42, 100)
+				case "circle":
+					raw, err = router.Circle(context.Background(), "tw", "123456789012345678901234")
+				case "circle-search":
+					raw, err = router.CircleSearch(context.Background(), "tw", "MyCircle")
+				default:
 					raw, err = router.ArenaRanking(context.Background(), "tw", 42, 1, 10, nil)
 				}
 				if status == http.StatusNotFound {

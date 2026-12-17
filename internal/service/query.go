@@ -291,6 +291,88 @@ func (s *Service) EventDeck(ctx context.Context, region string, eventID int64, p
 	return json.RawMessage(payload), nil
 }
 
+func (s *Service) ArenaDeckTrend(ctx context.Context, region string, seasonID, musicID int64) (json.RawMessage, error) {
+	r, ok := model.NormalizeRegion(region)
+	if !ok {
+		return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+	}
+	if seasonID <= 0 {
+		return nil, &ValidationError{Field: "seasonId", Message: "must be positive"}
+	}
+	if musicID <= 0 {
+		return nil, &ValidationError{Field: "musicId", Message: "must be positive"}
+	}
+	key := cache.Key("arena-deck-trend", r, fmt.Sprintf("%d", seasonID), fmt.Sprintf("%d", musicID))
+	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLEvent, func(ctx context.Context) ([]byte, error) {
+		return s.upstream.ArenaDeckTrend(ctx, r, seasonID, musicID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(payload), nil
+}
+
+func (s *Service) Circle(ctx context.Context, region, circleID string) (json.RawMessage, error) {
+	r, ok := model.NormalizeRegion(region)
+	if !ok {
+		return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+	}
+	circleID = strings.TrimSpace(circleID)
+	if circleID == "" {
+		return nil, &ValidationError{Field: "circleId", Message: "is required"}
+	}
+	if !validCircleID(circleID) {
+		return nil, &ValidationError{Field: "circleId", Message: "must be 1 to 24 ASCII digits"}
+	}
+	key := cache.Key("circle", r, circleID)
+	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLProfile, func(ctx context.Context) ([]byte, error) {
+		return s.upstream.Circle(ctx, r, circleID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(payload), nil
+}
+
+func (s *Service) CircleSearch(ctx context.Context, region, name string) (json.RawMessage, error) {
+	r, ok := model.NormalizeRegion(region)
+	if !ok {
+		return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, &ValidationError{Field: "name", Message: "is required"}
+	}
+	if len(name) > 100 {
+		return nil, &ValidationError{Field: "name", Message: "must be at most 100 characters"}
+	}
+	if strings.ContainsAny(name, "/\r\n") {
+		return nil, &ValidationError{Field: "name", Message: "must not contain / or line breaks"}
+	}
+	key := cache.Key("circle-search", r, name)
+	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLEvent, func(ctx context.Context) ([]byte, error) {
+		return s.upstream.CircleSearch(ctx, r, name)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(payload), nil
+}
+
+// validCircleID accepts the numeric circle identifier used as one URL path
+// segment: 1 to 24 ASCII digits.
+func validCircleID(value string) bool {
+	if value == "" || len(value) > 24 {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) GachaRates(ctx context.Context, region string, gachaID int64) (json.RawMessage, error) {
 	r, ok := model.NormalizeRegion(region)
 	if !ok {

@@ -52,7 +52,10 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /v1/music/{region}/{musicID}/ranking", s.auth(http.HandlerFunc(s.handleMusicRanking)))
 	s.mux.Handle("GET /v1/arena/{region}/{seasonID}/ranking/{rankingStart}/{rankingEnd}", s.auth(http.HandlerFunc(s.handleArenaRanking)))
 	s.mux.Handle("GET /v1/arena/{region}/{seasonID}/player/{profileID}", s.auth(http.HandlerFunc(s.handleArenaPlayer)))
+	s.mux.Handle("GET /v1/arena/{region}/{seasonID}/music/{musicID}/deck-trend", s.auth(http.HandlerFunc(s.handleArenaDeckTrend)))
 	s.mux.Handle("GET /v1/event/{region}/{eventID}/deck/{playerID}", s.auth(http.HandlerFunc(s.handleEventDeck)))
+	s.mux.Handle("GET /v1/circle/{region}/{circleID}", s.auth(http.HandlerFunc(s.handleCircle)))
+	s.mux.Handle("GET /v1/circles/{region}/search", s.auth(http.HandlerFunc(s.handleCircleSearch)))
 	s.mux.Handle("GET /v1/gacha/{region}/{gachaID}/rates", s.auth(http.HandlerFunc(s.handleGachaRates)))
 	s.mux.Handle("GET /v1/announcements/{region}", s.auth(http.HandlerFunc(s.handleAnnouncements)))
 

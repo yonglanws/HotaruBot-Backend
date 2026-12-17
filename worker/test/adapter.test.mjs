@@ -614,4 +614,76 @@ test("adapter rejects oversized collections before dispatch", () => {
     { songId: 100001, goal: { kind: "score", seedJson: "x".repeat((1 << 20) + 1) } },
     "goal.seedJson"
   );
+  assert.throws(
+    () => buildAccount({ player: player(), goal: { rosterPreset: "allMax" } }, base, catalog),
+    (error) => error instanceof AdapterError && error.field === "goal.rosterPreset"
+  );
+});
+
+test("ownedMax rosterPreset upgrades owned cards without mutating source save", () => {
+  const base = dataset();
+  base.data.master.MasterMemberCard = {
+    columns: ["_id", "_characterID", "_rarity", "_cardType", "_memberCardLevelGroup", "_memberCardAwakeGroup", "_memberCardRankGroup"],
+    rows: [[1, 1, 4, 5, 1, 1, 1]],
+  };
+  base.data.master.MasterMemberCardLevel = {
+    columns: ["_id", "_group", "_level", "_exp"],
+    rows: [[1, 1, 1, 0], [2, 1, 60, 400000], [3, 1, 80, 900000], [4, 1, 90, 1006950]],
+  };
+  base.data.master.MasterMemberCardLevelLimit = {
+    columns: ["_id", "_rarity", "_awakeCount", "_limitLevel"],
+    rows: [[1, 4, 1, 60], [2, 4, 2, 80]],
+  };
+  base.data.master.MasterMemberCardAwake = {
+    columns: ["_id", "_group", "_awakeCount"],
+    rows: [[1, 1, 1], [2, 1, 2]],
+  };
+  base.data.master.MasterMemberCardRank = {
+    columns: ["_id", "_group", "_rank"],
+    rows: [[1, 1, 1], [2, 1, 5]],
+  };
+  base.data.master.MasterSupportCard = {
+    columns: ["_id", "_characterIDs", "_rarity", "_cardType", "_supportCardLevelGroup", "_supportCardRankGroup"],
+    rows: [[1, [1], 4, 5, 1, 1]],
+  };
+  base.data.master.MasterSupportCardLevel = {
+    columns: ["_id", "_group", "_level", "_exp"],
+    rows: [[1, 1, 1, 0], [2, 1, 70, 721000]],
+  };
+  base.data.master.MasterSupportCardRank = {
+    columns: ["_id", "_group", "_rank", "_limitLevel"],
+    rows: [[1, 1, 1, 40], [2, 1, 5, 70]],
+  };
+  const catalog = buildCatalog(base.data);
+  const srcPlayer = {
+    _memberCards: [{ _masterId: 1, _exp: 0, _awakeCount: 1, _rank: 1, _liveSkillLevel: 1, _performanceSkillLevel: 1 }],
+    _supportCards: [{ _masterId: 1, _exp: 0, _rank: 1 }],
+    _characters: [{ _masterId: 1 }],
+  };
+  const account = buildAccount(
+    { player: srcPlayer, goal: { kind: "score", rosterPreset: "ownedMax" } },
+    base,
+    catalog
+  );
+  assert.deepEqual(account.assumptions, [{ kind: "rosterPreset", value: "ownedMax" }]);
+  assert.equal(srcPlayer._memberCards[0]._exp, 0);
+  const upgradedMember = account.account._player._memberCards[0];
+  assert.equal(upgradedMember._exp, 900000);
+  assert.equal(upgradedMember._awakeCount, 2);
+  assert.equal(upgradedMember._rank, 5);
+  assert.equal(upgradedMember._liveSkillLevel, 5);
+  assert.equal(upgradedMember._performanceSkillLevel, 5);
+  const upgradedSupport = account.account._player._supportCards[0];
+  assert.equal(upgradedSupport._exp, 721000);
+  assert.equal(upgradedSupport._rank, 5);
+
+  const meta = buildCardMeta(account.account._player, catalog);
+  assert.equal(meta.members[1].level, 80);
+  const built = buildEngineRequest(
+    { songId: 100001, goal: { kind: "score", rosterPreset: "ownedMax" } },
+    base,
+    catalog
+  );
+  assert.equal(built.rosterPreset, "ownedMax");
+  assert.equal("rosterPreset" in built.request.goal, false);
 });

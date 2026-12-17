@@ -194,7 +194,86 @@ function vipRankOf(request, dataset) {
   return rank;
 }
 
-export function buildAccount(request, dataset) {
+function parseRosterPreset(goalInput) {
+  const raw = goalInput?.rosterPreset;
+  if (raw === undefined || raw === null || raw === "") return "default";
+  const value = primitiveText(raw, "goal.rosterPreset").trim();
+  if (value === "" || value === "default") return "default";
+  if (value === "ownedMax") return "ownedMax";
+  throw new AdapterError(
+    "invalid_request",
+    "goal.rosterPreset must be default or ownedMax",
+    "goal.rosterPreset"
+  );
+}
+
+function maxExpForLevel(levels, limitLevel) {
+  if (!Array.isArray(levels) || levels.length === 0) return null;
+  let best = levels[0].exp;
+  for (const entry of levels) {
+    if (limitLevel !== null && entry.level > limitLevel) break;
+    best = Math.max(best, entry.exp);
+  }
+  return best;
+}
+
+function upgradeOwnedCardsForPreset(player, catalog) {
+  const memberCards = (player._memberCards ?? []).map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+    const copy = { ...entry };
+    const id = scalarId(copy._masterId ?? copy.masterId ?? copy.id);
+    if (id === null) return copy;
+    const card = catalog?.memberCardById?.get(id) ?? null;
+    const currentAwake = scalarInt(copy._awakeCount) ?? 0;
+    const maxAwake =
+      (card && catalog?.memberAwakeMaxByGroup?.get(card.awakeGroup)) ??
+      Math.max(currentAwake, (card?.rarity ?? 0) >= 3 ? 2 : 1);
+    const currentRank = scalarInt(copy._rank) ?? 0;
+    const maxRank =
+      (card && catalog?.memberRankMaxByGroup?.get(card.rankGroup)) ??
+      Math.max(currentRank, 5);
+    const limitLevel =
+      (card &&
+        catalog?.memberLevelLimitByRarityAwake?.get(`${card.rarity}:${maxAwake}`)) ??
+      null;
+    const levels = (card && catalog?.memberLevelByGroup?.get(card.levelGroup)) ?? [];
+    const maxExp = maxExpForLevel(levels, limitLevel);
+    if (maxExp !== null) {
+      copy._exp = Math.max(scalarInt(copy._exp) ?? 0, maxExp);
+    }
+    copy._awakeCount = Math.max(currentAwake, maxAwake);
+    copy._rank = Math.max(currentRank, maxRank);
+    copy._liveSkillLevel = Math.max(scalarInt(copy._liveSkillLevel) ?? 0, 5);
+    copy._performanceSkillLevel = Math.max(scalarInt(copy._performanceSkillLevel) ?? 0, 5);
+    return copy;
+  });
+
+  const supportCards = (player._supportCards ?? []).map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+    const copy = { ...entry };
+    const id = scalarId(copy._masterId ?? copy.masterId ?? copy.id);
+    if (id === null) return copy;
+    const card = catalog?.supportCardById?.get(id) ?? null;
+    const currentRank = scalarInt(copy._rank) ?? 0;
+    const rankMeta = (card && catalog?.supportRankMaxByGroup?.get(card.rankGroup)) ?? null;
+    const maxRank = rankMeta?.rank ?? Math.max(currentRank, 5);
+    const levels = (card && catalog?.supportLevelByGroup?.get(card.levelGroup)) ?? [];
+    const maxExp = maxExpForLevel(levels, rankMeta?.limitLevel ?? null);
+    if (maxExp !== null) {
+      copy._exp = Math.max(scalarInt(copy._exp) ?? 0, maxExp);
+    }
+    copy._rank = Math.max(currentRank, maxRank);
+    return copy;
+  });
+
+  return {
+    ...player,
+    _memberCards: memberCards,
+    _supportCards: supportCards,
+  };
+}
+
+export function buildAccount(request, dataset, catalog = null) {
   let player = request.player;
   if (player && typeof player === "object" && !Array.isArray(player) && player._player) {
     player = player._player;
@@ -207,14 +286,19 @@ export function buildAccount(request, dataset) {
       throw new AdapterError("invalid_request", `player.${field} must be an array`, "player");
     }
   }
+  const rosterPreset = parseRosterPreset(request.goal);
+  const effectivePlayer =
+    rosterPreset === "ownedMax" ? upgradeOwnedCardsForPreset(player, catalog) : player;
+  const assumptions =
+    rosterPreset === "ownedMax" ? [{ kind: "rosterPreset", value: "ownedMax" }] : [];
   const account = {
     format: "ournotes.account/1",
     datasetId: dataset.datasetId,
     server: dataset.line,
     revision: "cloud-save",
-    account: { _player: player },
+    account: { _player: effectivePlayer },
     declared: { _vip: { _rank: vipRankOf(request, dataset) } },
-    assumptions: [],
+    assumptions,
     coverage: {
       "_player._memberCards": "complete",
       "_player._supportCards": "complete",
@@ -514,6 +598,7 @@ export function buildEngineRequest(request, dataset, catalog, nowMs = Date.now()
     throw new AdapterError("invalid_request", "goal must be an object", "goal");
   }
   const goalInput = request.goal && typeof request.goal === "object" ? request.goal : {};
+  const rosterPreset = parseRosterPreset(goalInput);
   const { venue, metric: metricKind, challenge: challengeHint } = normalizeGoal(goalInput);
   const difficulty = normalizeDifficulty(request.difficulty ?? goalInput.difficulty);
   const k = integer(goalInput.k ?? 5, "goal.k", { min: 1, max: 20 });
@@ -780,6 +865,7 @@ export function buildEngineRequest(request, dataset, catalog, nowMs = Date.now()
     kind: metricKind ?? venue,
     venue,
     skip: venue === "skip",
+    rosterPreset,
     seedJson,
   };
 }
@@ -905,6 +991,7 @@ export function compactResult(engineResult, meta) {
       levels: result.metric?.levels ?? null,
       aggregation: result.aggregation ?? null,
       play: result.goal?.play ?? result.goal?.accuracy ?? result.play ?? null,
+      rosterPreset: meta.rosterPreset ?? null,
       cards: meta.cards ?? null,
     },
   };

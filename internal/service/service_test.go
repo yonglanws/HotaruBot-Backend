@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +27,11 @@ type fakeProvider struct {
 	rankingHits  int
 	rankingCalls [][]int
 	profileCalls [][]string
+
+	deckTrendHits     int
+	circleHits        int
+	circleSearchHits  int
+	circleSearchNames []string
 }
 
 func (f *fakeProvider) Name() string { return "fake" }
@@ -74,6 +80,22 @@ func (f *fakeProvider) ArenaRanking(context.Context, string, int64, int64, int64
 
 func (f *fakeProvider) EventDeck(context.Context, string, int64, string) (json.RawMessage, error) {
 	return json.RawMessage(`{"deck":{}}`), nil
+}
+
+func (f *fakeProvider) ArenaDeckTrend(context.Context, string, int64, int64) (json.RawMessage, error) {
+	f.deckTrendHits++
+	return json.RawMessage(`{"trend":[]}`), nil
+}
+
+func (f *fakeProvider) Circle(context.Context, string, string) (json.RawMessage, error) {
+	f.circleHits++
+	return json.RawMessage(`{"circle":{}}`), nil
+}
+
+func (f *fakeProvider) CircleSearch(_ context.Context, _ string, name string) (json.RawMessage, error) {
+	f.circleSearchHits++
+	f.circleSearchNames = append(f.circleSearchNames, name)
+	return json.RawMessage(`{"circles":[]}`), nil
 }
 
 func (f *fakeProvider) GachaRates(context.Context, string, int64) (json.RawMessage, error) {
@@ -529,6 +551,111 @@ func TestPlayerIDRejectsDotSegments(t *testing.T) {
 		if _, err := svc.EventDeck(ctx, "tw", 42, bad); err == nil {
 			t.Fatalf("EventDeck accepted invalid playerId %q", bad)
 		}
+	}
+}
+
+func TestArenaDeckTrendValidatesAndCaches(t *testing.T) {
+	fake := &fakeProvider{}
+	svc, _ := newTestService(t, fake)
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		region   string
+		seasonID int64
+		musicID  int64
+	}{
+		{"cn", 42, 100},
+		{"tw", 0, 100},
+		{"tw", -1, 100},
+		{"tw", 42, 0},
+		{"tw", 42, -1},
+	} {
+		if _, err := svc.ArenaDeckTrend(ctx, tc.region, tc.seasonID, tc.musicID); err == nil {
+			t.Fatalf("ArenaDeckTrend accepted %+v", tc)
+		}
+	}
+	if fake.deckTrendHits != 0 {
+		t.Fatalf("invalid input reached upstream %d times", fake.deckTrendHits)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := svc.ArenaDeckTrend(ctx, "TW", 42, 100); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fake.deckTrendHits != 1 {
+		t.Fatalf("expected cache hit on repeat, upstream calls=%d", fake.deckTrendHits)
+	}
+	if _, err := svc.ArenaDeckTrend(ctx, "tw", 42, 101); err != nil {
+		t.Fatal(err)
+	}
+	if fake.deckTrendHits != 2 {
+		t.Fatalf("musicId must be part of the cache key, upstream calls=%d", fake.deckTrendHits)
+	}
+}
+
+func TestCircleValidatesAndCaches(t *testing.T) {
+	fake := &fakeProvider{}
+	svc, _ := newTestService(t, fake)
+	ctx := context.Background()
+
+	for _, bad := range []string{"", "   ", "abc", "12a", "123/4", "1234567890123456789012345"} {
+		_, err := svc.Circle(ctx, "tw", bad)
+		var validation *ValidationError
+		if !errors.As(err, &validation) || validation.Field != "circleId" {
+			t.Fatalf("Circle accepted %q: %v", bad, err)
+		}
+	}
+	if _, err := svc.Circle(ctx, "cn", "123"); err == nil {
+		t.Fatal("Circle accepted invalid region")
+	}
+	if fake.circleHits != 0 {
+		t.Fatalf("invalid input reached upstream %d times", fake.circleHits)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := svc.Circle(ctx, " TW ", " 123456789012345678901234 "); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fake.circleHits != 1 {
+		t.Fatalf("expected cache hit on repeat, upstream calls=%d", fake.circleHits)
+	}
+	if _, err := svc.Circle(ctx, "tw", "123456789012345678901235"); err != nil {
+		t.Fatal(err)
+	}
+	if fake.circleHits != 2 {
+		t.Fatalf("circleId must be part of the cache key, upstream calls=%d", fake.circleHits)
+	}
+}
+
+func TestCircleSearchValidatesAndCaches(t *testing.T) {
+	fake := &fakeProvider{}
+	svc, _ := newTestService(t, fake)
+	ctx := context.Background()
+
+	for _, bad := range []string{"", "   ", "a/b", "line\nbreak", "carriage\rreturn", strings.Repeat("x", 101)} {
+		_, err := svc.CircleSearch(ctx, "tw", bad)
+		var validation *ValidationError
+		if !errors.As(err, &validation) || validation.Field != "name" {
+			t.Fatalf("CircleSearch accepted %q: %v", bad, err)
+		}
+	}
+	if _, err := svc.CircleSearch(ctx, "cn", "MyCircle"); err == nil {
+		t.Fatal("CircleSearch accepted invalid region")
+	}
+	if fake.circleSearchHits != 0 {
+		t.Fatalf("invalid input reached upstream %d times", fake.circleSearchHits)
+	}
+	if _, err := svc.CircleSearch(ctx, "tw", "  My Circle  "); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CircleSearch(ctx, "tw", "My Circle"); err != nil {
+		t.Fatal(err)
+	}
+	if fake.circleSearchHits != 1 {
+		t.Fatalf("trimmed name should share cache, upstream calls=%d", fake.circleSearchHits)
+	}
+	if len(fake.circleSearchNames) != 1 || fake.circleSearchNames[0] != "My Circle" {
+		t.Fatalf("upstream received names %v", fake.circleSearchNames)
 	}
 }
 

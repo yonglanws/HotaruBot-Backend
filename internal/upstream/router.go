@@ -198,10 +198,28 @@ func (r *Router) ArenaRanking(ctx context.Context, region string, seasonID, rank
 		})
 }
 
+func (r *Router) ArenaDeckTrend(ctx context.Context, region string, seasonID, musicID int64) (json.RawMessage, error) {
+	return route(ctx, r,
+		func() (json.RawMessage, error) { return r.gateway.ArenaDeckTrend(ctx, region, seasonID, musicID) },
+		func() (json.RawMessage, error) { return r.open.ArenaDeckTrend(ctx, region, seasonID, musicID) })
+}
+
 func (r *Router) EventDeck(ctx context.Context, region string, eventID int64, playerID string) (json.RawMessage, error) {
 	return route(ctx, r,
 		func() (json.RawMessage, error) { return r.gateway.EventDeck(ctx, region, eventID, playerID) },
 		func() (json.RawMessage, error) { return r.open.EventDeck(ctx, region, eventID, playerID) })
+}
+
+func (r *Router) Circle(ctx context.Context, region, circleID string) (json.RawMessage, error) {
+	return route(ctx, r,
+		func() (json.RawMessage, error) { return r.gateway.Circle(ctx, region, circleID) },
+		func() (json.RawMessage, error) { return r.open.Circle(ctx, region, circleID) })
+}
+
+func (r *Router) CircleSearch(ctx context.Context, region, name string) (json.RawMessage, error) {
+	return route(ctx, r,
+		func() (json.RawMessage, error) { return r.gateway.CircleSearch(ctx, region, name) },
+		func() (json.RawMessage, error) { return r.open.CircleSearch(ctx, region, name) })
 }
 
 func (r *Router) GachaRates(ctx context.Context, region string, gachaID int64) (json.RawMessage, error) {
