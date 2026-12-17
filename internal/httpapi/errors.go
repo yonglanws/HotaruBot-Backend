@@ -81,6 +81,10 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	// Wrapped local context failures (for example an upstream.Error whose
 	// Unwrap returns context.Canceled/DeadlineExceeded) must keep their
 	// documented 499/504 semantics instead of falling into the 502 branch.
+	if errors.Is(err, service.ErrArenaLookupDisabled) {
+		writeJSONError(w, http.StatusServiceUnavailable, "arena_lookup_disabled", "arena player lookup is not configured")
+		return
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		writeJSONError(w, http.StatusGatewayTimeout, "request_timeout", "request deadline exceeded")
 		return

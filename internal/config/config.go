@@ -54,6 +54,11 @@ type Config struct {
 	CacheTTLAnnouncement time.Duration
 	CacheTTLCard         time.Duration
 
+	// Arena personal lookup uses the public Haneoka game-records API. Empty
+	// ArenaLookupBase disables GET /v1/arena/.../player/... with 503.
+	ArenaLookupBase    string
+	ArenaLookupTimeout time.Duration
+
 	// Standalone ranking history service (cmd/moenotes-ranking). An empty
 	// RankingBase disables /v1/ranking/* with 503 ranking_disabled.
 	RankingBase            string
@@ -121,6 +126,7 @@ func Load() (Config, error) {
 		CacheTTLGacha:                 envDuration("CACHE_TTL_GACHA", time.Hour),
 		CacheTTLAnnouncement:          envDuration("CACHE_TTL_ANNOUNCEMENT", 10*time.Minute),
 		CacheTTLCard:                  envDuration("CACHE_TTL_CARD", 24*time.Hour),
+		ArenaLookupTimeout:            envDuration("ARENA_LOOKUP_TIMEOUT", 10*time.Second),
 		RankingBase:                   strings.TrimRight(env("RANKING_BASE", ""), "/"),
 		RankingAPIKey:                 env("RANKING_API_KEY", ""),
 		RankingAdminKey:               env("RANKING_ADMIN_KEY", ""),
@@ -153,6 +159,17 @@ func Load() (Config, error) {
 
 	if cfg.DBPath == "" {
 		cfg.DBPath = filepath.Join(cfg.DataDir, "ournotes.db")
+	}
+	if raw, set := os.LookupEnv("ARENA_LOOKUP_BASE"); set {
+		cfg.ArenaLookupBase = strings.TrimRight(strings.TrimSpace(raw), "/")
+	} else {
+		cfg.ArenaLookupBase = "https://haneoka.org"
+	}
+	if cfg.ArenaLookupBase != "" {
+		u, err := url.Parse(cfg.ArenaLookupBase)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return cfg, fmt.Errorf("ARENA_LOOKUP_BASE must be an http(s) base URL or empty")
+		}
 	}
 	if cfg.APIKey == "" {
 		if envBool("ALLOW_DEV_API_KEY", false) {

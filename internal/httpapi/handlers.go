@@ -118,6 +118,98 @@ func (s *Server) handleEventRanking(w http.ResponseWriter, r *http.Request) {
 	writeRawJSON(w, http.StatusOK, payload)
 }
 
+func (s *Server) handleMusicRanking(w http.ResponseWriter, r *http.Request) {
+	musicID, err := parsePositiveInt64(r.PathValue("musicID"), "musicId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	payload, err := s.svc.MusicRanking(r.Context(), r.PathValue("region"), musicID)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleArenaRanking(w http.ResponseWriter, r *http.Request) {
+	seasonID, err := parsePositiveInt64(r.PathValue("seasonID"), "seasonId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	rankingStart, err := parsePositiveInt64(r.PathValue("rankingStart"), "rankingStart")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	rankingEnd, err := parsePositiveInt64(r.PathValue("rankingEnd"), "rankingEnd")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	var bandID *int64
+	if values, present := r.URL.Query()["bandId"]; present {
+		if len(values) != 1 {
+			writeError(w, r, &service.ValidationError{Field: "bandId", Message: "must be specified at most once"})
+			return
+		}
+		value, err := parseNonNegativeInt64(values[0], "bandId")
+		if err != nil {
+			writeError(w, r, err)
+			return
+		}
+		bandID = &value
+	}
+	payload, err := s.svc.ArenaRanking(r.Context(), r.PathValue("region"), seasonID, rankingStart, rankingEnd, bandID)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleArenaPlayer(w http.ResponseWriter, r *http.Request) {
+	seasonID, err := parsePositiveInt64(r.PathValue("seasonID"), "seasonId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	values, present := r.URL.Query()["bandId"]
+	if !present || len(values) != 1 {
+		writeError(w, r, &service.ValidationError{Field: "bandId", Message: "is required exactly once"})
+		return
+	}
+	bandID, err := parsePositiveInt64(values[0], "bandId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	window := int64(5)
+	if raw, present := r.URL.Query()["window"]; present {
+		if len(raw) != 1 {
+			writeError(w, r, &service.ValidationError{Field: "window", Message: "must be specified at most once"})
+			return
+		}
+		value, err := parsePositiveInt64(raw[0], "window")
+		if err != nil {
+			writeError(w, r, err)
+			return
+		}
+		if value > 49 {
+			writeError(w, r, &service.ValidationError{Field: "window", Message: "must be between 1 and 49"})
+			return
+		}
+		window = value
+	}
+	payload, err := s.svc.ArenaPlayer(r.Context(), r.PathValue("region"), seasonID, bandID, r.PathValue("profileID"), int(window))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
 func (s *Server) handleEventDeck(w http.ResponseWriter, r *http.Request) {
 	eventID, err := parsePositiveInt64(r.PathValue("eventID"), "eventId")
 	if err != nil {

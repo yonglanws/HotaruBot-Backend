@@ -43,6 +43,12 @@ func (s *stubProvider) Favorites(context.Context, string, string) (json.RawMessa
 func (s *stubProvider) EventRanking(context.Context, string, int64, []int) (json.RawMessage, error) {
 	return json.RawMessage(`{"ranking":[{"rank":1,"point":100}]}`), nil
 }
+func (s *stubProvider) MusicRanking(context.Context, string, int64) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+func (s *stubProvider) ArenaRanking(context.Context, string, int64, int64, int64, *int64) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
 func (s *stubProvider) EventDeck(context.Context, string, int64, string) (json.RawMessage, error) {
 	return json.RawMessage(`{"deck":{}}`), nil
 }

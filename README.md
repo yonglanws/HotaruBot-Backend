@@ -1,6 +1,6 @@
 # HotaruBot-Backend
 
-《BanG Dream! Our Notes》机器人后端服务群，配合前端 AstrBot 插件 HotaruBot-Frontend（`astrbot_plugin_bdon`，独立仓库）提供玩家资料、榜线与历史曲线、公告、卡组查询、存档管理与 ournotes-deck 智能组卡能力。
+《BanG Dream! Our Notes》机器人后端服务群，配合前端 AstrBot 插件 HotaruBot-Frontend（`astrbot_plugin_bdon`，独立仓库）提供玩家资料、歌曲分数排行、激奏舞台排行、活动榜线与历史曲线、公告、卡组查询、存档管理与 ournotes-deck 智能组卡能力。
 
 ## 整体架构与前后端协作
 
@@ -91,6 +91,18 @@ curl -s http://127.0.0.1:8081/readyz
 - `cloud_base`：`http://127.0.0.1:8081`（跨机填写内网 IP）
 - `cloud_api_key`：与后端 `.env` 中的 `CLOUD_API_KEY` 一致
 - `moenotes_client_id`：可选（后端已配置 `OPEN_PLATFORM_CLIENT_ID` 时前端可自动获取邀请链接）
+
+## 歌曲排位、激奏舞台排行与个人排行
+
+前端插件的 `查排位 <歌名或歌曲ID>` 调用歌曲分数榜；`查激奏舞台排行 [赛季ID] [起始名次-结束名次] [bandId=N]` 调用公开 Arena 榜；`查排行 [区服] 激奏 我`（或 `uN` / 资料 ID）调用个人 Arena 排行与附近名次窗口。这些查询需要 cloud，不依赖可选的榜线历史服务。
+
+| 查询 | HTTP 接口 |
+|---|---|
+| 歌曲分数排行 | `GET /v1/music/{region}/{musicID}/ranking` |
+| 激奏舞台排行 | `GET /v1/arena/{region}/{seasonID}/ranking/{rankingStart}/{rankingEnd}?bandId={bandID}` |
+| 个人激奏排行 | `GET /v1/arena/{region}/{seasonID}/player/{profileID}?bandId={bandID}&window=5` |
+
+歌曲/公开 Arena 榜需要 `CLOUD_API_KEY`，复用上游路由和 `CACHE_TTL_EVENT`（默认 30 秒）；后端原样返回 JSON，歌曲显示名次由前端按分数计算，Arena 展示上游原始名次与点数。个人激奏排行需要 `CLOUD_API_KEY`，由 cloud 调用公开 Haneoka game-records API（`ARENA_LOOKUP_BASE`，默认 `https://haneoka.org`；置空可关闭）按公开资料 ID 定位本人行并读取附近窗口，不调用私有 `ArenaMyRank`、不需要游戏账号或存档；响应归一化为与公开 Arena 榜兼容的 `ranking` 条目并缓存 `CACHE_TTL_EVENT`。完整参数和空榜语义见 [docs/api.md](docs/api.md)。
 
 ## 关键约束与安全边界
 

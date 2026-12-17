@@ -73,6 +73,7 @@ type Service struct {
 	cache             *cache.Cache
 	box               *secret.Box
 	upstream          upstream.Provider
+	arenaLookup       ArenaLookup
 	ranking           *rankingclient.Client
 	worker            *http.Client
 	deckQueue         chan deckTask
@@ -163,6 +164,7 @@ type Status struct {
 	GatewayConfigured      bool                 `json:"gatewayConfigured"`
 	OpenPlatformConfigured bool                 `json:"openPlatformConfigured"`
 	HaneokaConfigured      bool                 `json:"haneokaConfigured"`
+	ArenaLookupConfigured  bool                 `json:"arenaLookupConfigured"`
 	RankingConfigured      bool                 `json:"rankingConfigured"`
 	OwnerVerifierMode      string               `json:"ownerVerifierMode,omitempty"`
 	CacheEntries           int                  `json:"cacheEntries"`
@@ -214,17 +216,18 @@ func (s *Service) PurgePrefix(ctx context.Context, prefix string) (int64, error)
 // RuntimeStatus reports in-process counters without depending on SQLite.
 func (s *Service) RuntimeStatus() Status {
 	status := Status{
-		UpstreamMode:      s.cfg.UpstreamMode,
-		HaneokaConfigured: s.cfg.HaneokaWorkerURL != "",
-		RankingConfigured: s.ranking != nil,
-		OwnerVerifierMode: s.cfg.OwnerVerifierMode,
-		DeckQueueDepth:    len(s.deckQueue),
-		DeckQueueCap:      cap(s.deckQueue),
-		DeckActive:        s.deckActive.Load(),
-		DeckFailed:        s.deckFailed.Load(),
-		DeckRuns:          s.deckRuns.Load(),
-		DeckRunSeconds:    float64(s.deckRunTime.Load()) / float64(time.Second),
-		Cache:             s.cache.Stats(),
+		UpstreamMode:          s.cfg.UpstreamMode,
+		HaneokaConfigured:     s.cfg.HaneokaWorkerURL != "",
+		ArenaLookupConfigured: s.arenaLookup != nil,
+		RankingConfigured:     s.ranking != nil,
+		OwnerVerifierMode:     s.cfg.OwnerVerifierMode,
+		DeckQueueDepth:        len(s.deckQueue),
+		DeckQueueCap:          cap(s.deckQueue),
+		DeckActive:            s.deckActive.Load(),
+		DeckFailed:            s.deckFailed.Load(),
+		DeckRuns:              s.deckRuns.Load(),
+		DeckRunSeconds:        float64(s.deckRunTime.Load()) / float64(time.Second),
+		Cache:                 s.cache.Stats(),
 	}
 	if s.ranking != nil {
 		stats := s.ranking.Stats()

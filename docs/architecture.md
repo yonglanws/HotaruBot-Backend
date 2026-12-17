@@ -57,6 +57,10 @@ moenotes-ranking 采样器 ──(仅走 gateway，默认 0.25 rps)──▶ ran
 前端插件 → cloud /v1/event/{region}/{id}/ranking（30s 缓存）──▶ 上游 Router
 ```
 
+歌曲分数榜 `/v1/music/{region}/{musicID}/ranking` 与公开激奏竞技场榜 `/v1/arena/{region}/{seasonID}/ranking/{rankingStart}/{rankingEnd}` 也经同一 upstream Router 与 `CacheTTLEvent` 缓存。它们透传上游 JSON；竞技场请求的 `bandId` 缺省和显式 `0` 分开处理。
+
+个人激奏排行 `/v1/arena/{region}/{seasonID}/player/{profileID}?bandId=&window=` 是独立的公开查询路径：`internal/upstream` 的 `Haneoka` 客户端调用 Haneoka game-records 公开 API（`ARENA_LOOKUP_BASE`，默认 `https://haneoka.org`，置空关闭），先用 `search?profileId=` 定位当前乐队榜单行，再用 `ranking?start=` 读取附近窗口；`internal/service/arena_lookup.go` 严格校验响应并把行归一化为与公开 Arena 榜兼容的 `ranking` 条目。它不调用私有 `ArenaMyRank`、不读取存档、不需要游戏账号，也不使用游戏 upstream 的熔断/回退；结果按 `arena-player:<region>:<season>:<band>:<profile>:<window>` 缓存 `CacheTTLEvent`（默认 30s）。Haneoka 错误被映射为固定机器码（`arena_player_not_found`、`arena_lookup_disabled`、`arena_lookup_unavailable`、`arena_lookup_invalid_response` 等），不透传上游错误正文。
+
 - `moenotes-ranking` 每次轮询都会写入 `ranking_poll_log`，`history.gaps` 只反映采样器断档，不受“档位点数未变化”的心跳影响。
 - `line` 接口对缺失档位明确返回 `missing: true`（`score: null`），不拿相邻档位顶替；前端在遇到 `missing: true` 或历史服务不可用（502/503/504）时，会在 2 秒预算内调用一次实时快照接口补齐当前展示。
 

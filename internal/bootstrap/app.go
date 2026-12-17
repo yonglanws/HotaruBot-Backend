@@ -61,6 +61,9 @@ func New(cfg config.Config, version string) (*App, error) {
 	}
 
 	svc := service.NewWithSaveOwnerVerifier(cfg, st, cache.New(st), box, router, verifier)
+	if cfg.ArenaLookupBase != "" {
+		svc.SetArenaLookup(upstream.NewHaneoka(cfg.ArenaLookupBase, cfg.ArenaLookupTimeout))
+	}
 	if stale, err := svc.FailStaleDeckJobs(context.Background()); err != nil {
 		slog.Warn("failed to close stale deck jobs", "error", err)
 	} else if stale > 0 {
@@ -111,6 +114,7 @@ func (a *App) Run(ctx context.Context) error {
 			"gateway_configured", a.router.GatewayConfigured(),
 			"open_platform_configured", a.router.OpenConfigured(),
 			"haneoka_configured", a.cfg.HaneokaWorkerURL != "",
+			"arena_lookup_configured", a.cfg.ArenaLookupBase != "",
 			"owner_verifier_mode", a.cfg.OwnerVerifierMode,
 		)
 		if err := a.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

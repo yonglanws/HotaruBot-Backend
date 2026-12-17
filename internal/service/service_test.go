@@ -56,6 +56,14 @@ func (f *fakeProvider) EventRanking(_ context.Context, _ string, _ int64, ranks 
 	return f.rankingJSON, nil
 }
 
+func (f *fakeProvider) MusicRanking(context.Context, string, int64) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+
+func (f *fakeProvider) ArenaRanking(context.Context, string, int64, int64, int64, *int64) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+
 func (f *fakeProvider) EventDeck(context.Context, string, int64, string) (json.RawMessage, error) {
 	return json.RawMessage(`{"deck":{}}`), nil
 }

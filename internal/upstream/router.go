@@ -170,6 +170,22 @@ func (r *Router) EventRanking(ctx context.Context, region string, eventID int64,
 		func() (json.RawMessage, error) { return r.open.EventRanking(ctx, region, eventID, ranks) })
 }
 
+func (r *Router) MusicRanking(ctx context.Context, region string, musicID int64) (json.RawMessage, error) {
+	return route(ctx, r,
+		func() (json.RawMessage, error) { return r.gateway.MusicRanking(ctx, region, musicID) },
+		func() (json.RawMessage, error) { return r.open.MusicRanking(ctx, region, musicID) })
+}
+
+func (r *Router) ArenaRanking(ctx context.Context, region string, seasonID, rankingStart, rankingEnd int64, bandID *int64) (json.RawMessage, error) {
+	return route(ctx, r,
+		func() (json.RawMessage, error) {
+			return r.gateway.ArenaRanking(ctx, region, seasonID, rankingStart, rankingEnd, bandID)
+		},
+		func() (json.RawMessage, error) {
+			return r.open.ArenaRanking(ctx, region, seasonID, rankingStart, rankingEnd, bandID)
+		})
+}
+
 func (r *Router) EventDeck(ctx context.Context, region string, eventID int64, playerID string) (json.RawMessage, error) {
 	return route(ctx, r,
 		func() (json.RawMessage, error) { return r.gateway.EventDeck(ctx, region, eventID, playerID) },
