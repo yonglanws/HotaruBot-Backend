@@ -275,6 +275,15 @@ python -m pytest tests -q
 - 缓存键是 `ranking:events|line|history:...`，`ranks` 先排序去重；TTL 来自
   `RANKING_CACHE_TTL_*`。改配置同步 `deploy/.env.example`、`deploy/ranking.env.example`
   与 `docs/deployment.md`；改 API 同步 `docs/api.md` 与 `docs/ranking-service.md`。
+- **个人激奏排行**：`GET /v1/arena/{region}/{seasonID}/player/{profileID}?bandId=&window=` 由
+  `internal/service/arena_lookup.go` + `internal/upstream/haneoka.go` 实现；Haneoka 公开
+  game-records API（`ARENA_LOOKUP_BASE`，默认 `https://haneoka.org`，置空关闭）按公开
+  `profileId` 定位本人行并读取附近窗口，归一化为公开 Arena 榜兼容的 `ranking` 条目；
+  **不调用私有 `ArenaMyRank`、不读存档、不需要游戏账号**，缓存键
+  `arena-player:<region>:<season>:<band>:<profile>:<window>`、TTL `CACHE_TTL_EVENT`。
+  错误固定映射为 `arena_player_not_found` / `arena_lookup_disabled` /
+  `arena_lookup_unavailable` / `arena_lookup_invalid_response`，不透传上游错误正文。
+  改配置同步 `deploy/.env.example` 与 `docs/deployment.md`；改 API 同步 `docs/api.md`。
 
 ### 4.5 存档 AES-256-GCM 与明文生命周期
 

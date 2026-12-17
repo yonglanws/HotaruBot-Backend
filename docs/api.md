@@ -2,7 +2,7 @@
 
 - **服务入口**：`ournotes-cloud`（默认监听 `:8081`，仅限内网访问）
 - **兼容前端**：`astrbot_plugin_bdon`（`v1.12.0`）
-- **修订日期**：2026-12-10
+- **修订日期**：2026-12-16
 
 ---
 
@@ -79,6 +79,64 @@
 ### `GET /v1/event/{region}/{eventId}/ranking?ranks=1,10,100`
 
 返回上游实时榜线 JSON（`{"ranking":[{"rank":1,"point":123,"profile":{...}}]}`）。`ranks` 最多 100 个正整数，默认 `1,10,100`；后端会在缓存前对 `ranks` 排序去重，调用方应按每条记录的 `rank` 字段匹配，不依赖数组顺序。
+
+### `GET /v1/music/{region}/{musicID}/ranking`
+
+返回上游歌曲分数排行榜的原始 JSON，不改变列表顺序或分数。`musicID` 必须为正整数。结果按区服和歌曲 ID 缓存，使用 `CACHE_TTL_EVENT`（默认 `30s`）。响应为 `{"players":[{"score":123,"playerData":{...},"highScoreDeck":{...}}]}`；各字段可因 protobuf 默认值而省略，空榜可能为 `{}`。上游不提供歌曲名次；前端参考 MoeNotes 按分数降序计算显示名次，同分共享名次。
+
+### `GET /v1/arena/{region}/{seasonID}/ranking/{rankingStart}/{rankingEnd}?bandId={bandID}`
+
+返回公开激奏舞台排行榜的原始 JSON（`{"ranking":[{"profile":{...},"deck":{...},"rank":1,"point":123}],"maxRank":"100"}`），保留上游返回的 `rank`、`point`、`maxRank` 及列表顺序。`seasonID`、`rankingStart` 必须为正整数；`rankingEnd` 必须不小于 `rankingStart`，且二者差值小于 100。名次窗口以请求边界转发，展示须依据返回的 `rank`，不依据数组下标。`bandId` 可省略；提供时只接受单个非负整数，空值或重复参数返回 `400 invalid_request`。显式 `bandId=0` 与省略参数分别转发为上游 `/band/0` 与无 band 路径，缓存也分别存储。
+
+`maxRank` 是十进制字符串；默认值字段和空 `ranking` 可能省略。已返回条目的 `point` 省略表示 protobuf 的零值；未返回某名次不表示该名次点数为零。cloud 不补行、不重新编号，也不从存档推算排名。
+
+### `GET /v1/arena/{region}/{seasonID}/player/{profileID}?bandId={bandID}&window={n}`
+
+按公开资料 ID 查询个人激奏舞台排名及附近名次窗口。`seasonID`、`bandId`、`profileID` 必填，`profileID` 按区服规则校验（`tw` 11 位且 `2` 开头，`en` 11 位且 `3` 开头，`kr` 11 位且 `4` 开头，`jp` 正整数）；`bandId` 必须为正整数；`window` 可选，默认 `5`，范围 `1..49`，表示前后各取多少名。成功响应使用 `CACHE_TTL_EVENT`（默认 `30s`）缓存，缓存键包含区服、赛季、乐队、资料 ID 和 window。
+
+响应为归一化后的 JSON（字段与公开 Arena 榜的 `ranking` 条目兼容）：
+
+```json
+{
+  "region": "tw",
+  "seasonId": 2,
+  "bandId": 1,
+  "profileId": "23209520068",
+  "rank": 6111,
+  "point": 2802,
+  "maxRank": 42886,
+  "observedAt": 1797472260,
+  "windowStart": 6106,
+  "windowEnd": 6116,
+  "ranking": [
+    {
+      "rank": 6106,
+      "point": 2803,
+      "tied": false,
+      "isSelf": false,
+      "profile": {
+        "id": "player-uuid",
+        "profileId": "21119987976",
+        "name": "玩家名",
+        "rankExp": 10284600,
+        "favoriteMemberCard": {"cardId": 87, "exp": 1006950, "awakeCount": 5, "cardRank": 2}
+      },
+      "deck": {
+        "id": 1,
+        "name": "乐队1",
+        "totalPower": 1234567,
+        "cards": [
+          {"slot": 0, "memberCard": {"cardId": 55, "exp": 1006950, "awakeCount": 5, "cardRank": 1}, "supportCard": {"cardId": 80, "exp": 721000, "cardRank": 5}}
+        ]
+      }
+    }
+  ]
+}
+```
+
+`ranking` 按名次升序排列，始终包含请求的本人条目（`isSelf: true`）；窗口按 `maxRank` 截断，不补行、不重排。`observedAt` 为 Unix 秒。该端点使用公开 Haneoka game-records API（`ARENA_LOOKUP_BASE`，默认 `https://haneoka.org`；置空可关闭）按 `profileId` 定位本人行并读取附近窗口，**不调用私有 `ArenaMyRank`**、不需要游戏账号会话，也不从存档推算排名。`ARENA_LOOKUP_BASE` 为空时返回 `503 arena_lookup_disabled`；本人未上榜返回 `404 arena_player_not_found`；上游不可用返回 `503 arena_lookup_unavailable`，上游响应格式异常返回 `502 arena_lookup_invalid_response`；不向调用方透传上游错误文本。
+
+歌曲/公开 Arena 排行接口都要求 `CLOUD_API_KEY` Bearer 鉴权（缺失或无效返回 `401`），通过现有 upstream Router 查询 gateway/Open Platform，不依赖 `RANKING_BASE`，不提供私有 `ArenaMyRank` 会话查询。区服归一化后校验为 `tw`、`jp`、`en` 或 `kr`；参数非法返回 `400 invalid_request`。成功且非空的原始 JSON 使用 `CACHE_TTL_EVENT`（默认 `30s`）缓存；歌曲缓存键包含区服与 musicID，竞技场键包含区服、seasonID、起止名次和 bandId 是否提供及其值。上游错误不缓存，沿用通用的 `404`、`429`（可附 `Retry-After`）、`502`、`503`、`504` 错误映射；hybrid 模式的重试回退与熔断行为同其他公开查询。
 
 ### `GET /v1/event/{region}/{eventId}/deck/{playerId}`
 

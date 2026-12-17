@@ -89,6 +89,8 @@ type Provider interface {
 	Profiles(ctx context.Context, region string, accountIDs []string) (json.RawMessage, error)
 	Favorites(ctx context.Context, region, playerID string) (json.RawMessage, error)
 	EventRanking(ctx context.Context, region string, eventID int64, ranks []int) (json.RawMessage, error)
+	MusicRanking(ctx context.Context, region string, musicID int64) (json.RawMessage, error)
+	ArenaRanking(ctx context.Context, region string, seasonID, rankingStart, rankingEnd int64, bandID *int64) (json.RawMessage, error)
 	EventDeck(ctx context.Context, region string, eventID int64, playerID string) (json.RawMessage, error)
 	GachaRates(ctx context.Context, region string, gachaID int64) (json.RawMessage, error)
 	Announcements(ctx context.Context, region, tab string) (json.RawMessage, error)

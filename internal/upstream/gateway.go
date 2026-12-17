@@ -38,6 +38,22 @@ func (g *Gateway) EventRanking(ctx context.Context, region string, eventID int64
 	return json.RawMessage(body), err
 }
 
+func (g *Gateway) MusicRanking(ctx context.Context, region string, musicID int64) (json.RawMessage, error) {
+	path := "/v1/" + region + "/music/" + strconv.FormatInt(musicID, 10) + "/ranking"
+	body, err := g.get(ctx, path, nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (g *Gateway) ArenaRanking(ctx context.Context, region string, seasonID, rankingStart, rankingEnd int64, bandID *int64) (json.RawMessage, error) {
+	path := "/v1/" + region + "/arena/" + strconv.FormatInt(seasonID, 10) + "/ranking/" +
+		strconv.FormatInt(rankingStart, 10) + "/" + strconv.FormatInt(rankingEnd, 10)
+	if bandID != nil {
+		path += "/band/" + strconv.FormatInt(*bandID, 10)
+	}
+	body, err := g.get(ctx, path, nil, "application/json")
+	return json.RawMessage(body), err
+}
+
 func (g *Gateway) EventDeck(ctx context.Context, region string, eventID int64, playerID string) (json.RawMessage, error) {
 	body, err := g.get(ctx, "/v1/"+region+"/event/"+strconv.FormatInt(eventID, 10)+"/deck/"+url.PathEscape(playerID), nil, "application/json")
 	return json.RawMessage(body), err
