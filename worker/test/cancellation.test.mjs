@@ -259,3 +259,34 @@ test("HTTP disconnect does not terminate active work or write a late response", 
   assert.equal((await status()).busy, 0);
   assert.equal(thread.terminations, 0);
 });
+
+test("pool startup settled count ignores post-ready crashes and transient respawn stays available", { timeout: 5_000 }, async (t) => {
+  const pool = new Pool({ size: 2, jobGraceMs: 0, maxQueue: 2 });
+  t.after(async () => {
+    await pool.close();
+  });
+  const [slot0Worker, slot1Worker] = threads.slice(-2);
+
+  // Crash slot0 before slot1 ever sends ready; readyPromise must remain pending.
+  slot0Worker.emit("exit", 1);
+  let readyResolved = false;
+  pool.readyPromise.then(() => {
+    readyResolved = true;
+  });
+  await delay(20);
+  assert.equal(readyResolved, false, "crash respawn must not resolve readyPromise early");
+  assert.equal(pool.settled, 1, "only slot1 has settled initially");
+
+  // During the 1s respawn window, slot0 has restartTimer active;
+  // crash slot1 so both slots are transiently dead with restartTimer active, and verify submit() queues.
+  slot1Worker.emit("exit", 1);
+  const queuedDuringRespawn = pool.submit({ id: "during-respawn" }, 20_000);
+  assert.equal(pool.status().queued, 1);
+
+  // Respawn occurs after ~1s; FakeWorker emits ready, readyPromise resolves, and the queued job runs cleanly.
+  await waitFor(() => threads.at(-1) !== slot1Worker && threads.at(-1)?.running, "respawned worker picks up queued job");
+  assert.equal(pool.settled, 2);
+  await pool.readyPromise;
+  threads.at(-1).finish({ id: "respawned-ok" });
+  assert.deepEqual(await queuedDuringRespawn, { id: "respawned-ok" });
+});

@@ -242,3 +242,27 @@ func TestPrune(t *testing.T) {
 		t.Fatalf("prune poll log: %d %v", deleted, err)
 	}
 }
+
+func TestSamplesAtOrBeforeBatch(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	if _, err := store.InsertSamples(ctx, []Sample{
+		{Region: "tw", EventID: 42, Rank: 1, Score: 100, SampledAt: 1000, Source: "gateway"},
+		{Region: "tw", EventID: 42, Rank: 1, Score: 150, SampledAt: 2000, Source: "gateway"},
+		{Region: "tw", EventID: 42, Rank: 10, Score: 50, SampledAt: 1500, Source: "gateway"},
+		{Region: "tw", EventID: 42, Rank: 10, Score: 90, SampledAt: 5000, Source: "gateway"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.SamplesAtOrBeforeBatch(ctx, "tw", 42, map[int]int64{
+		1:  1500,
+		10: 5000,
+		99: 5000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[1].Score != 100 || got[10].Score != 90 {
+		t.Fatalf("unexpected batch samples: %+v", got)
+	}
+}

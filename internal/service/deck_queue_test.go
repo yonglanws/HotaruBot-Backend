@@ -265,3 +265,114 @@ func TestDeckQueueFullReturns429(t *testing.T) {
 	}
 	svc.Close()
 }
+
+func TestDeckPerSenderPendingLimit(t *testing.T) {
+	fake := &fakeProvider{
+		profileJSON: []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111111","name":"Test"}}`),
+		saveGzip: gzipJSON(t, map[string]any{
+			"_player": map[string]any{"_profileId": 21111111111, "_memberCards": []any{map[string]any{"_masterId": 1}}},
+		}),
+	}
+	cfg := testConfig(t)
+	cfg.DeckMaxConcurrent = 1
+	cfg.DeckQueueSize = 4
+	cfg.DeckMaxPendingPerUser = 1
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"ok"}`)
+	}))
+	defer worker.Close()
+	defer close(release)
+	cfg.HaneokaWorkerURL = worker.URL
+	svc := newTestServiceWithConfig(t, cfg, fake, fixtureGrant("21111111111", "21111111111"))
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	binding, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", "21111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ImportSave(ctx, binding.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateDeckJob(ctx, binding.ID, 42, 7, "expert", nil); err != nil {
+		t.Fatalf("first job: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("deck worker never called the fake worker")
+	}
+	_, err = svc.CreateDeckJob(ctx, binding.ID, 42, 7, "expert", nil)
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) {
+		t.Fatalf("expected upstream.Error, got %v", err)
+	}
+	if upstreamErr.Status != http.StatusTooManyRequests || upstreamErr.Code != "deck_user_limit" || upstreamErr.RetryAfter <= 0 {
+		t.Fatalf("unexpected per-sender limit error: %+v", upstreamErr)
+	}
+	svc.Close()
+}
+
+func TestDeckWorkerRunsWithGroupScopeForVerifiedSender(t *testing.T) {
+	grant := fixtureGrant("21111111111", "21111111111")
+	fake := &fakeProvider{
+		profileJSON: []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111111","name":"Test"}}`),
+		saveGzip: gzipJSON(t, map[string]any{
+			"_player": map[string]any{"_profileId": 21111111111, "_memberCards": []any{map[string]any{"_masterId": 1}}},
+		}),
+	}
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"ok","result":{"teams":[{"power":123}]}}`)
+	}))
+	defer worker.Close()
+	cfg := testConfig(t)
+	cfg.HaneokaWorkerURL = worker.URL
+	svc := newTestServiceWithConfig(t, cfg, fake, grant)
+
+	privateCtx := WithRequestScope(t.Context(), fixtureScope)
+	binding, err := svc.CreateBinding(privateCtx, fixtureBot, fixtureSender, "tw", grant.Subject.ProfileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ImportSave(privateCtx, binding.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	groupCtx := WithRequestScope(t.Context(), model.RequestScope{
+		Platform: fixtureBot, Sender: fixtureSender, Region: "tw", Audience: "group",
+	})
+	job, err := svc.CreateDeckJob(groupCtx, binding.ID, 42, 7, "expert", nil)
+	if err != nil {
+		t.Fatalf("group deck job: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		current, err := svc.DeckJob(groupCtx, job.ID)
+		if err != nil {
+			t.Fatalf("group deck lookup: %v", err)
+		}
+		if current.Status == "done" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("group deck job did not finish: %+v", current)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := svc.ImportSave(groupCtx, binding.ID); !errors.Is(err, ErrProofRequired) {
+		t.Fatalf("group import must stay private-only: %v", err)
+	}
+	if _, err := svc.Inventory(groupCtx, binding.ID); !errors.Is(err, ErrProofRequired) {
+		t.Fatalf("group inventory must stay private-only: %v", err)
+	}
+	if _, err := svc.SaveProgression(groupCtx, binding.ID, false, false); err != nil {
+		t.Fatalf("group progression for own profile card must succeed: %v", err)
+	}
+}

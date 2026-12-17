@@ -78,9 +78,9 @@ PRAGMA user_version=1;`)
 						t.Fatalf("legacy result was eligible: %v", err)
 					}
 					if i < 2 {
-						current, eligible, err := st.SaveVersions(ctx, snapshot)
-						if err != nil || current != 0 || eligible != 0 {
-							t.Fatalf("legacy snapshot was eligible: %d/%d %v", current, eligible, err)
+						current, eligible, sourceVersion, err := st.SaveVersions(ctx, snapshot)
+						if err != nil || current != 0 || eligible != 0 || sourceVersion != "" {
+							t.Fatalf("legacy snapshot was eligible: %d/%d %q %v", current, eligible, sourceVersion, err)
 						}
 						if _, _, err := st.GetSaveImport(ctx, snapshot); !errors.Is(err, ErrNotFound) {
 							t.Fatalf("legacy snapshot could be read: %v", err)

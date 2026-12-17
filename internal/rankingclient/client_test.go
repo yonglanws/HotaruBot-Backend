@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -211,5 +212,22 @@ func TestSuccessResetsTheFailureStreak(t *testing.T) {
 	}
 	if calls.Load() != 6 {
 		t.Fatalf("circuit opened despite the successful probes: %d", calls.Load())
+	}
+}
+
+func TestOversizedResponseReturnsTooLargeError(t *testing.T) {
+	oversized := strings.Repeat("a", int(maxBody)+128)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":"` + oversized + `"}`))
+	}))
+	defer server.Close()
+	client := New(server.URL, "key", "", time.Second)
+	_, err := client.Get(context.Background(), "/v1/events/tw", nil)
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) {
+		t.Fatalf("expected upstream error, got %v", err)
+	}
+	if upstreamErr.Status != http.StatusBadGateway || upstreamErr.Code != "ranking_response_too_large" {
+		t.Fatalf("unexpected error: %+v", upstreamErr)
 	}
 }

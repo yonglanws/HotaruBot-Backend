@@ -90,8 +90,12 @@ test("buildAccount wraps the player and marks coverage complete", () => {
   assert.equal(account.datasetId, DATASET_ID);
   assert.equal(account.server, "intl");
   assert.equal(account.declared._vip._rank, 1);
+  assert.equal(account.revision, "cloud-save");
+  assert.deepEqual(account.assumptions, []);
   assert.equal(account.coverage["_player._memberCards"], "complete");
+  assert.equal(account.coverage["_player._bandItems"], "complete");
   assert.equal(account.coverage["_player._memory._musicGroups"], "complete");
+  assert.equal("_player._memory" in account.coverage, false);
 });
 
 test("buildAccount unwraps a _player wrapper and honours vipRank", () => {
@@ -232,29 +236,75 @@ test("compactResult keeps the bot-facing fields", () => {  const compact = compa
             rank: 1,
             rankCertified: true,
             power: 57447,
-            value: { score: 234665, payoff: { score: 31, exact: { numerator: "3720", denominator: "120" } } },
+            value: {
+              score: 234665,
+              interval: { lower: 234600, upper: 234700 },
+              payoff: {
+                score: 31,
+                exact: { numerator: "3720", denominator: "120" },
+                interval: { lower: 30, upper: 32 },
+              },
+            },
             bonusPercent: 110,
             leader: { member: 12, snap: 70 },
             others: [{ member: 15, snap: 51 }, { member: 11, snap: 61 }],
             layout: { members: [15, 11, 12], snaps: [51, 61, 70] },
             song: { musicId: 100001, difficulty: "expert" },
+            orders: {
+              count: 120,
+              min: { score: 230000, order: [12, 15, 11] },
+              median: { score: 234000, order: [15, 12, 11] },
+              max: { score: 238000, order: [11, 12, 15] },
+            },
+            bestOrder: { score: 238000, order: [11, 12, 15] },
+            levels: [{ value: 31, terms: [31, 0] }],
           },
         ],
         goal: { kind: "event" },
-        metric: { kind: "eventPoints" },
+        metric: { kind: "combined", levels: [[{ kind: "eventPoints", weight: 1 }]] },
         aggregation: "expected",
       },
     },
     { line: "intl", region: "tw", datasetId: DATASET_ID, commit: "c", patchSha256: "p" }
   );
   assert.equal(compact.status, "ok");
-  assert.equal(compact.attribution, "Team-building algorithm from Haneoka — https://haneoka.org");
+  assert.equal(
+    compact.attribution,
+    "Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck"
+  );
+  assert.equal(compact.engine.name, "ournotes-deck");
+  assert.equal(compact.engine.commit, "c");
+  assert.equal(compact.engine.source, "s");
   assert.equal(compact.result.proven, true);
+  assert.equal(compact.result.teams[0].rankCertified, true);
   assert.deepEqual(compact.result.teams[0].members, [12, 15, 11]);
   assert.deepEqual(compact.result.teams[0].snaps, [70, 51, 61]);
   assert.equal(compact.result.teams[0].payoff, 31);
   assert.deepEqual(compact.result.teams[0].payoffExact, { numerator: "3720", denominator: "120" });
+  assert.deepEqual(compact.result.teams[0].interval, { lower: 234600, upper: 234700 });
+  assert.deepEqual(compact.result.teams[0].payoffInterval, { lower: 30, upper: 32 });
   assert.equal(compact.result.teams[0].bonusPercent, 110);
+  assert.equal(compact.result.teams[0].orders.count, 120);
+  assert.deepEqual(compact.result.teams[0].bestOrder.order, [11, 12, 15]);
+  assert.equal(compact.result.teams[0].levels[0].value, 31);
+  assert.deepEqual(compact.result.levels, [[{ kind: "eventPoints", weight: 1 }]]);
+});
+
+test("compactResult derives rankCertified from proven when the engine omits it", () => {
+  const compact = compactResult(
+    {
+      status: "ok",
+      result: {
+        optimality: { proven: false },
+        teams: [
+          { rank: 1, power: 1, layout: { members: [1, 2, 3, 4, 5], snaps: [null, null, null, null, null] } },
+        ],
+      },
+    },
+    { line: "intl", region: "tw", datasetId: DATASET_ID }
+  );
+  assert.equal(compact.result.proven, false);
+  assert.equal(compact.result.teams[0].rankCertified, false);
 });
 
 test("battleLive carries rank, room and event context", () => {
@@ -294,7 +344,8 @@ test("challengeLive resolves the challenge song from the event", () => {
   );
   assert.equal(built.request.goal.kind, "challengeLive");
   assert.equal(built.request.goal.challengeMusicId, 1);
-  assert.equal(built.request.goal.musicId, 100001);
+  assert.equal(built.request.goal.difficulty, "expert");
+  assert.equal("musicId" in built.request.goal, false);
   assert.deepEqual(built.request.metric, { kind: "score" });
   assert.equal("eventContext" in built.request, false);
 });
@@ -377,6 +428,7 @@ test("challengeSkip uses the skip clock", () => {
   );
   assert.equal(built.request.goal.kind, "skip");
   assert.equal(built.request.goal.challengeMusicId, 1);
+  assert.equal("musicId" in built.request.goal, false);
   assert.deepEqual(built.request.metric, {
     kind: "eventPoints",
     eventId: 1,
@@ -411,8 +463,9 @@ test("aggregation, accuracy, constraints and time limits pass through", () => {
   assert.equal(built.request.aggregation, "maximum");
   assert.equal(built.request.limits.timeLimitMs, 120_000);
   assert.deepEqual(built.request.goal.play, {
+    kind: "pattern",
     greatFraction: 0.05,
-    justFraction: 0.95,
+    justFraction: 0,
     missEvery: 50,
   });
   assert.equal(built.request.constraints.leader, 12);
@@ -431,6 +484,60 @@ test("aggregation, accuracy, constraints and time limits pass through", () => {
       ),
     (error) => error instanceof AdapterError && error.code === "invalid_request"
   );
+});
+
+test("accuracy play drops justFraction for non-Gekisou and keeps it for Gekisou", () => {
+  const catalog = buildCatalog(dataset().data);
+  const free = buildEngineRequest(
+    { songId: 100001, goal: { kind: "score", play: { greatFraction: 0.05, justFraction: 0.95 } } },
+    dataset(),
+    catalog
+  );
+  assert.deepEqual(free.request.goal.play, { greatFraction: 0.05 });
+
+  const battle = buildEngineRequest(
+    { songId: 100001, goal: { kind: "battle", play: { greatFraction: 0.05, justFraction: 0.95 } } },
+    dataset(),
+    catalog
+  );
+  assert.deepEqual(battle.request.goal.play, { greatFraction: 0.05, justFraction: 0.95 });
+
+  const pattern = buildEngineRequest(
+    { songId: 100001, goal: { kind: "battle", play: { kind: "pattern", greatFraction: 0.05, missEvery: 20 } } },
+    dataset(),
+    catalog
+  );
+  assert.deepEqual(pattern.request.goal.play, {
+    kind: "pattern",
+    greatFraction: 0.05,
+    justFraction: 0.95,
+    missEvery: 20,
+  });
+  assert.throws(
+    () =>
+      buildEngineRequest(
+        {
+          songId: 100001,
+          goal: {
+            kind: "score",
+            accuracy: { greatFraction: 0.01 },
+            play: { kind: "stream", stream: { frames: [0], judged: [] } },
+          },
+        },
+        dataset(),
+        catalog
+      ),
+    (error) => error instanceof AdapterError
+  );
+  const stream = buildEngineRequest(
+    {
+      songId: 100001,
+      goal: { kind: "score", play: { kind: "stream", stream: { frames: [0], judged: [] } } },
+    },
+    dataset(),
+    catalog
+  );
+  assert.equal(stream.request.goal.play.kind, "stream");
 });
 
 test("cross-song mean requests set multiSong", () => {

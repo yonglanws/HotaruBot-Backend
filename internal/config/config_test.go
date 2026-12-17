@@ -13,6 +13,8 @@ func baseEnv(t *testing.T) {
 	t.Setenv("UPSTREAM_MODE", "hybrid")
 	t.Setenv("MOENOTES_API_KEY", "gateway-key")
 	t.Setenv("OPEN_PLATFORM_APP_KEY", "open-key")
+	t.Setenv("ARENA_LOOKUP_BASE", "https://haneoka.org")
+	t.Setenv("ARENA_LOOKUP_TIMEOUT", "")
 	for _, key := range []string{
 		"RANKING_BASE", "RANKING_API_KEY", "RANKING_ADMIN_KEY", "RANKING_CLIENT_TIMEOUT",
 		"RANKING_CACHE_TTL_LINE", "RANKING_CACHE_TTL_HISTORY", "RANKING_CACHE_TTL_PREDICT",
@@ -127,5 +129,58 @@ func TestRankingConfig(t *testing.T) {
 	}
 	if cfg.RankingClientTimeout != 3*time.Second || cfg.RankingCacheTTLLine != 7*time.Second {
 		t.Fatalf("durations: %v/%v", cfg.RankingClientTimeout, cfg.RankingCacheTTLLine)
+	}
+}
+
+func TestArenaLookupConfig(t *testing.T) {
+	baseEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ArenaLookupBase != "https://haneoka.org" || cfg.ArenaLookupTimeout != 10*time.Second {
+		t.Fatalf("default arena lookup: base=%q timeout=%v", cfg.ArenaLookupBase, cfg.ArenaLookupTimeout)
+	}
+
+	t.Setenv("ARENA_LOOKUP_BASE", "")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ArenaLookupBase != "" {
+		t.Fatalf("disabled arena lookup base=%q", cfg.ArenaLookupBase)
+	}
+
+	t.Setenv("ARENA_LOOKUP_BASE", "https://haneoka.example/")
+	t.Setenv("ARENA_LOOKUP_TIMEOUT", "3s")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ArenaLookupBase != "https://haneoka.example" || cfg.ArenaLookupTimeout != 3*time.Second {
+		t.Fatalf("configured arena lookup: base=%q timeout=%v", cfg.ArenaLookupBase, cfg.ArenaLookupTimeout)
+	}
+
+	t.Setenv("ARENA_LOOKUP_BASE", "not-a-url")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid ARENA_LOOKUP_BASE to fail startup")
+	}
+}
+
+func TestCloudAPIKeyRequiredUnlessDevOverride(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("CLOUD_API_KEY", "")
+	t.Setenv("ALLOW_DEV_API_KEY", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected empty CLOUD_API_KEY without ALLOW_DEV_API_KEY to fail startup")
+	}
+
+	t.Setenv("ALLOW_DEV_API_KEY", "1")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("expected ALLOW_DEV_API_KEY=1 to permit fallback: %v", err)
+	}
+	if cfg.APIKey != "dev-key-change-me" {
+		t.Fatalf("unexpected fallback key: %q", cfg.APIKey)
 	}
 }

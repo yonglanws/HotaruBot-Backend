@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"hotarubot-backend/ournotes-cloud/internal/service"
@@ -25,6 +26,30 @@ type errorBody struct {
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, service.ErrProofRequired) {
 		writeJSONError(w, http.StatusForbidden, "proof_required", "save owner proof is required")
+		return
+	}
+	if errors.Is(err, service.ErrBindingLinksDisabled) {
+		writeJSONError(w, http.StatusServiceUnavailable, "binding_links_disabled", "MoeNotes binding links are disabled")
+		return
+	}
+	var linkLimit *service.BindingLinkRateLimitError
+	if errors.As(err, &linkLimit) {
+		seconds := int((linkLimit.RetryAfter + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		writeJSONError(w, http.StatusTooManyRequests, "binding_link_rate_limited", "binding link request is too frequent; retry later")
+		return
+	}
+	var verifyLimit *service.OwnerVerifierRateLimitError
+	if errors.As(err, &verifyLimit) {
+		seconds := int((verifyLimit.RetryAfter + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		writeJSONError(w, http.StatusTooManyRequests, "owner_verifier_rate_limited", "save owner verifier is rate limited; retry later")
 		return
 	}
 	if errors.Is(err, service.ErrOwnerVerifierUnavailable) {
@@ -53,10 +78,16 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		writeJSONError(w, http.StatusServiceUnavailable, "ranking_disabled", "ranking history service is not configured")
 		return
 	}
+	if errors.Is(err, service.ErrArenaLookupDisabled) {
+		writeJSONError(w, http.StatusServiceUnavailable, "arena_lookup_disabled", "arena player lookup is not configured")
+		return
+	}
 	var upstreamErr *upstream.Error
 	if errors.As(err, &upstreamErr) {
 		status := http.StatusBadGateway
 		switch upstreamErr.Status {
+		case http.StatusBadRequest:
+			status = http.StatusBadRequest
 		case http.StatusNotFound:
 			status = http.StatusNotFound
 		case http.StatusTooManyRequests:
@@ -76,7 +107,11 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 			code = "upstream"
 		}
 		slog.Warn("upstream failure", "request_id", requestIDFrom(r), "upstream", upstreamErr.Upstream, "status", upstreamErr.Status, "code", code)
-		writeJSONError(w, status, code, upstreamErr.Message)
+		message := upstreamErr.Message
+		if privateBindingPath(r.URL.Path) {
+			message = safeUpstreamMessage(status, code)
+		}
+		writeJSONError(w, status, code, message)
 		return
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -89,6 +124,47 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 	slog.Error("request failed", "request_id", requestIDFrom(r), "error_type", fmt.Sprintf("%T", err))
 	writeJSONError(w, http.StatusInternalServerError, "internal", "internal server error")
+}
+
+// privateBindingPath covers routes whose responses surface upstream or
+// internal dependency failures to chat users. Never forward arbitrary upstream
+// error text on these paths; the machine code is the stable contract.
+func privateBindingPath(path string) bool {
+	return strings.HasPrefix(path, "/v1/binding") ||
+		strings.HasPrefix(path, "/v1/saves") ||
+		strings.HasPrefix(path, "/v1/inventory") ||
+		strings.HasPrefix(path, "/v1/deck")
+}
+
+func safeUpstreamMessage(status int, code string) string {
+	switch code {
+	case "deck_queue_full":
+		return "deck queue is full; try again shortly"
+	case "deck_user_limit":
+		return "too many active deck jobs; try again shortly"
+	case "binding_link_rate_limited", "profile_rate_limited", "save_rate_limited":
+		return "upstream request was rate limited; retry later"
+	case "binding_link_timeout", "save_timeout", "request_timeout":
+		return "upstream request timed out"
+	case "invalid_response":
+		return "upstream returned an invalid response"
+	case "invalid_save":
+		return "save format is invalid"
+	}
+	switch status {
+	case http.StatusNotFound:
+		return "not found"
+	case http.StatusBadRequest:
+		return "invalid request"
+	case http.StatusTooManyRequests:
+		return "upstream request was rate limited; retry later"
+	case http.StatusServiceUnavailable:
+		return "upstream service is unavailable"
+	case http.StatusGatewayTimeout:
+		return "upstream request timed out"
+	default:
+		return "upstream request failed"
+	}
 }
 
 func writeJSONError(w http.ResponseWriter, status int, code, message string) {

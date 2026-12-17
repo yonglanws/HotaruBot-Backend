@@ -21,6 +21,7 @@ import (
 	"hotarubot-backend/ournotes-cloud/internal/secret"
 	"hotarubot-backend/ournotes-cloud/internal/service"
 	"hotarubot-backend/ournotes-cloud/internal/store"
+	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 type stubProvider struct {
@@ -41,6 +42,12 @@ func (s *stubProvider) Favorites(context.Context, string, string) (json.RawMessa
 }
 func (s *stubProvider) EventRanking(context.Context, string, int64, []int) (json.RawMessage, error) {
 	return json.RawMessage(`{"ranking":[{"rank":1,"point":100}]}`), nil
+}
+func (s *stubProvider) MusicRanking(context.Context, string, int64) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+func (s *stubProvider) ArenaRanking(context.Context, string, int64, int64, int64, *int64) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
 }
 func (s *stubProvider) EventDeck(context.Context, string, int64, string) (json.RawMessage, error) {
 	return json.RawMessage(`{"deck":{}}`), nil
@@ -228,7 +235,7 @@ func TestOpenPlatformInvite(t *testing.T) {
 	if data["clientId"] != "app_test" {
 		t.Fatalf("unexpected clientId: %s", body)
 	}
-	if data["invite"] != "https://bdon.moe/open-platform?invite=app_test" {
+	if data["invite"] != "https://bdon.moe/account?invite=app_test" {
 		t.Fatalf("unexpected invite: %s", body)
 	}
 }
@@ -247,6 +254,21 @@ func TestRawContextErrorsUseFixedResponses(t *testing.T) {
 		var body errorBody
 		if err := json.NewDecoder(w.Body).Decode(&body); err != nil || w.Code != tc.status || body.Error.Code != tc.code {
 			t.Errorf("got HTTP %d %+v, want %d %s", w.Code, body.Error, tc.status, tc.code)
+		}
+	}
+}
+
+func TestPrivateBindingErrorsHideUpstreamMessage(t *testing.T) {
+	for _, path := range []string{"/v1/binding-links", "/v1/bindings/1/save-access", "/v1/saves/import", "/v1/inventory/1", "/v1/deck/jobs"} {
+		w := httptest.NewRecorder()
+		writeError(w, httptest.NewRequest(http.MethodPost, path, nil), &upstream.Error{
+			Status: http.StatusBadGateway, Code: "upstream_failure",
+			Message: "do-not-leak upstream diagnostic", Upstream: "gateway",
+		})
+		body := w.Body.Bytes()
+		if w.Code != http.StatusBadGateway || !bytes.Contains(body, []byte("upstream_failure")) ||
+			bytes.Contains(body, []byte("do-not-leak")) {
+			t.Errorf("%s: HTTP %d body=%s", path, w.Code, body)
 		}
 	}
 }
@@ -320,10 +342,18 @@ func TestSaveAccessAndJobRequireTheCurrentProofAndSnapshot(t *testing.T) {
 		}
 	}
 	checkAccess(0, initial)
+	group := actorHeaders(testBot, "sender", "tw", "group")
+	resp, raw = call("GET", accessPath, nil, group)
+	var groupAccess model.SaveAccess
+	if err := json.Unmarshal(raw, &groupAccess); err != nil || resp.StatusCode != 200 ||
+		groupAccess.BindingID != binding.ID || groupAccess.Region != "tw" || groupAccess.ProfileID != profileID ||
+		groupAccess.Generation != 1 || groupAccess.SnapshotVersion != 0 || groupAccess.ProofVersion != initial {
+		t.Fatalf("group save-access metadata rejected: HTTP %d %s", resp.StatusCode, raw)
+	}
 	for _, deny := range []http.Header{
 		actorHeaders(otherBot, "sender", "tw", "private"), actorHeaders(testBot, "other", "tw", "private"),
 		actorHeaders(testBot, "sender", "jp", "private"), actorHeaders(testBot, "sender", "", "private"),
-		actorHeaders(testBot, "sender", "tw", "group"), nil,
+		actorHeaders(testBot, "sender", "tw", "public"), nil,
 	} {
 		resp, raw = call("GET", accessPath, nil, deny)
 		assertProofRequired(t, resp, raw)
@@ -360,11 +390,27 @@ func TestSaveAccessAndJobRequireTheCurrentProofAndSnapshot(t *testing.T) {
 	checkStamped(resp, raw, 200, 1, initial, true)
 	for _, deny := range []http.Header{
 		actorHeaders(testBot, "sender", "jp", "private"), actorHeaders(otherBot, "sender", "", "private"),
-		actorHeaders(testBot, "other", "", "private"), actorHeaders(testBot, "sender", "tw", "group"), nil,
+		actorHeaders(testBot, "other", "", "private"), actorHeaders(testBot, "sender", "tw", "public"), nil,
 	} {
 		resp, raw = call("GET", jobPath, nil, deny)
 		assertProofRequired(t, resp, raw)
 	}
+	// Group scope may create and read the sender's own deck job, but cannot
+	// import or read private save summaries.
+	resp, raw = call("POST", "/v1/deck/jobs", post, group)
+	checkStamped(resp, raw, 202, 1, initial, true)
+	var groupJob model.DeckJob
+	if err := json.Unmarshal(raw, &groupJob); err != nil || groupJob.Status != "unavailable" || groupJob.ID == "" {
+		t.Fatalf("unexpected group deck job: HTTP %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = call("GET", "/v1/deck/jobs/"+groupJob.ID, nil, actorHeaders(testBot, "sender", "", "group"))
+	checkStamped(resp, raw, 200, 1, initial, true)
+	resp, raw = call("POST", "/v1/saves/import", post, group)
+	assertProofRequired(t, resp, raw)
+	resp, raw = call("GET", inventoryPath, nil, group)
+	assertProofRequired(t, resp, raw)
+	resp, raw = call("GET", progressPath, nil, group)
+	checkStamped(resp, raw, 200, 1, initial, false)
 	resp, raw = call("GET", progressPath+"?refresh=1", nil, actor)
 	checkStamped(resp, raw, 200, 2, initial, false)
 	resp, raw = call("GET", jobPath, nil, noRegion)
@@ -501,9 +547,7 @@ func TestBindingMetadataRespectsActorAndExplicitRegion(t *testing.T) {
 		assertProofRequired(t, resp, raw)
 	}
 	resp, raw = call("DELETE", path, nil, nil)
-	if resp.StatusCode != 404 {
-		t.Fatalf("headerless delete must not touch scoped metadata: HTTP %d %s", resp.StatusCode, raw)
-	}
+	assertProofRequired(t, resp, raw)
 	resp, raw = call("DELETE", path, nil, tw)
 	if resp.StatusCode != 200 || !bytes.Contains(raw, []byte(`"deleted":true`)) {
 		t.Fatalf("exact scoped delete rejected: HTTP %d %s", resp.StatusCode, raw)
@@ -539,6 +583,14 @@ func TestProfileAndBindingFlow(t *testing.T) {
 	resp, body = request(t, client, http.MethodPost, server.URL+"/v1/bindings", "test-key", map[string]any{
 		"platform": "qq", "platformUserId": "user-1", "region": "tw", "profileId": "21111111111",
 	})
+	assertProofRequired(t, resp, body)
+	resp, body = request(t, client, http.MethodGet, server.URL+"/v1/preferences/qq/user-1", "test-key", nil)
+	assertProofRequired(t, resp, body)
+
+	scopedUser := actorHeaders(testBot, "user-1", "tw", "group")
+	resp, body = request(t, client, http.MethodPost, server.URL+"/v1/bindings", "test-key", map[string]any{
+		"platform": testBot, "platformUserId": "user-1", "region": "tw", "profileId": "21111111111",
+	}, scopedUser)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("binding status=%d body=%s", resp.StatusCode, body)
 	}
@@ -549,15 +601,15 @@ func TestProfileAndBindingFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resp, body = request(t, client, http.MethodPost, server.URL+"/v1/saves/import", "test-key", map[string]any{"bindingId": binding.ID})
+	resp, body = request(t, client, http.MethodPost, server.URL+"/v1/saves/import", "test-key", map[string]any{"bindingId": binding.ID}, scopedUser)
 	assertProofRequired(t, resp, body)
-	resp, body = request(t, client, http.MethodGet, server.URL+"/v1/bindings/qq/user-1", "test-key", nil)
+	resp, body = request(t, client, http.MethodGet, server.URL+"/v1/bindings/"+testBot+"/user-1", "test-key", nil, scopedUser)
 	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"playerId":"player-1"`)) {
-		t.Fatalf("legacy public lookup status=%d body=%s", resp.StatusCode, body)
+		t.Fatalf("scoped metadata lookup status=%d body=%s", resp.StatusCode, body)
 	}
-	resp, body = request(t, client, http.MethodDelete, server.URL+"/v1/bindings/"+strconv.FormatInt(binding.ID, 10), "test-key", nil)
+	resp, body = request(t, client, http.MethodDelete, server.URL+"/v1/bindings/"+strconv.FormatInt(binding.ID, 10), "test-key", nil, scopedUser)
 	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"deleted":true`)) {
-		t.Fatalf("legacy public delete status=%d body=%s", resp.StatusCode, body)
+		t.Fatalf("scoped metadata delete status=%d body=%s", resp.StatusCode, body)
 	}
 }
 
@@ -895,9 +947,11 @@ func TestHTTPDistinguishes403ProofRequiredAnd503VerifierUnavailable(t *testing.T
 	if resp.StatusCode != http.StatusServiceUnavailable || !bytes.Contains(raw, []byte("owner_verifier_unavailable")) {
 		t.Fatalf("disabled verifier: want 503 owner_verifier_unavailable, got %d %s", resp.StatusCode, raw)
 	}
-	// Group scope still gets 403 proof_required at middleware.
+	// Group scope reaches the deck save-access path and fails closed on the disabled verifier too.
 	resp, raw = request(t, srvDisabled.Client(), http.MethodGet, fmt.Sprintf("%s/v1/bindings/%d/save-access", srvDisabled.URL, binding.ID), cfgDisabled.APIKey, nil, actorHeaders(testBot, "sender", "tw", "group"))
-	assertProofRequired(t, resp, raw)
+	if resp.StatusCode != http.StatusServiceUnavailable || !bytes.Contains(raw, []byte("owner_verifier_unavailable")) {
+		t.Fatalf("disabled verifier with group deck scope: want 503 owner_verifier_unavailable, got %d %s", resp.StatusCode, raw)
+	}
 
 	// Case B: HTTP verifier returning 403 -> 403 proof_required; returning 500 -> 503 owner_verifier_unavailable.
 	var upstreamStatus atomic.Int32
@@ -931,5 +985,44 @@ func TestHTTPDistinguishes403ProofRequiredAnd503VerifierUnavailable(t *testing.T
 	resp, raw = request(t, srvHTTP.Client(), http.MethodGet, fmt.Sprintf("%s/v1/bindings/%d/save-access", srvHTTP.URL, binding.ID), cfgHTTP.APIKey, nil, actor)
 	if resp.StatusCode != http.StatusServiceUnavailable || !bytes.Contains(raw, []byte("owner_verifier_unavailable")) {
 		t.Fatalf("upstream 500: want 503 owner_verifier_unavailable, got %d %s", resp.StatusCode, raw)
+	}
+}
+
+func TestHTTPMapsVerifierRateLimitTo429(t *testing.T) {
+	provider := &stubProvider{
+		profile: []byte(`{"playerProfile":{"id":"public-player"}}`),
+	}
+	verifier := testSaveVerifier(func(context.Context, model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+		return model.SaveOwnerGrant{}, &service.OwnerVerifierRateLimitError{RetryAfter: 7 * time.Second}
+	})
+	server, cfg := newTestServerWithVerifier(t, provider, verifier)
+	actor := actorHeaders(testBot, "sender", "tw", "private")
+	resp, raw := request(t, server.Client(), http.MethodPost, server.URL+"/v1/bindings", cfg.APIKey, map[string]string{
+		"platform": testBot, "platformUserId": "sender", "region": "tw", "profileId": "20000000001",
+	}, actor)
+	var binding struct{ ID int64 }
+	if err := json.Unmarshal(raw, &binding); err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("bind failed: %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = request(t, server.Client(), http.MethodGet, fmt.Sprintf("%s/v1/bindings/%d/save-access", server.URL, binding.ID), cfg.APIKey, nil, actor)
+	if resp.StatusCode != http.StatusTooManyRequests || !bytes.Contains(raw, []byte("owner_verifier_rate_limited")) || resp.Header.Get("Retry-After") != "7" {
+		t.Fatalf("rate limited verifier: got %d Retry-After=%q body=%s", resp.StatusCode, resp.Header.Get("Retry-After"), raw)
+	}
+}
+
+func TestWriteErrorMapsUpstreamBadRequestTo400(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/ranking/events/tw/42/history?step=bad", nil)
+	writeError(rec, req, &upstream.Error{
+		Status:   http.StatusBadRequest,
+		Code:     "invalid_request",
+		Message:  "bad query parameter",
+		Upstream: "ranking",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Contains(rec.Body.Bytes(), []byte(`"invalid_request"`)) {
+		t.Fatalf("unexpected error body: %s", rec.Body.String())
 	}
 }

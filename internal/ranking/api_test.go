@@ -392,3 +392,19 @@ func TestRanksLimitInQuery(t *testing.T) {
 		t.Fatalf("status %d", rec.Code)
 	}
 }
+
+func TestHandlerRecoversFromPanic(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	srv := testServer(t, store, clock)
+	srv.mux.HandleFunc("GET /v1/panic-test", func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	})
+	rec := request(t, srv.Handler(), http.MethodGet, "/v1/panic-test", "", "api-key")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on panic, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"internal"`) {
+		t.Fatalf("expected structured internal JSON error, got %s", rec.Body.String())
+	}
+}

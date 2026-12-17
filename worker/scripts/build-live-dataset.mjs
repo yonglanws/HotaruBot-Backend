@@ -1,0 +1,232 @@
+// Builds a current self-contained deck dataset by merging the published
+// nnnotes.deck-data/1 snapshot with MoeNotes' live MasterData/chart overlays.
+// The published storage snapshot can lag behind the client master data; the
+// pinned ournotes-deck engine reads 1.3.1 master tables (and newer cards/snaps),
+// so the worker must load this merged bundle instead of the stale snapshot.
+//
+//   node scripts/build-live-dataset.mjs [--out DIR] [--lines intl,jp]
+//
+// Output layout per line (loadable through MUSIC_DATA_INTL / MUSIC_DATA_JP as
+// file:///.../intl and file:///.../jp):
+//   build.json, music-data.json, replay/manifest.json, deck-data.json
+import { createHash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const args = process.argv.slice(2);
+let outRoot = path.join(root, "engine/dataset");
+let lines = ["intl", "jp"];
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--out") {
+    if (!args[i + 1]) throw new Error("--out requires a directory");
+    outRoot = path.resolve(args[++i]);
+  } else if (args[i] === "--lines") {
+    if (!args[i + 1]) throw new Error("--lines requires a comma-separated list");
+    lines = args[++i].split(",").map((line) => line.trim().toLowerCase()).filter(Boolean);
+  } else {
+    throw new Error(`Unknown option: ${args[i]}`);
+  }
+}
+for (const line of lines) {
+  if (!["intl", "jp"].includes(line)) throw new Error(`Unsupported dataset line: ${line}`);
+}
+
+const STORAGE_BASE = (process.env.OURNOTES_DATASET_STORAGE_BASE || "https://storage.bdon.moe/moenotes").replace(/\/+$/, "");
+const SITE_BASE = (process.env.OURNOTES_DATASET_SITE_BASE || "https://bdon.moe").replace(/\/+$/, "");
+const REQUIRED_NEW_TABLES = ["MasterArenaLeagueRegulation", "MasterTryMusic", "MasterTryMission"];
+const CHART_OVERLAY_BATCH = 80;
+
+const sha256Hex = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const jsonBytes = (value) => Buffer.from(JSON.stringify(value), "utf8");
+
+async function download(url, { expectBytes, expectSha256 } = {}) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(90_000) });
+  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (expectBytes !== undefined && bytes.length !== expectBytes) {
+    throw new Error(`${url}: expected ${expectBytes} bytes, got ${bytes.length}`);
+  }
+  if (expectSha256 !== undefined && sha256Hex(bytes) !== expectSha256.toLowerCase()) {
+    throw new Error(`${url}: sha256 ${sha256Hex(bytes)} != ${expectSha256}`);
+  }
+  return bytes;
+}
+
+async function readJson(url, options) {
+  const bytes = await download(url, options);
+  return { bytes, value: JSON.parse(bytes.toString("utf8")) };
+}
+
+function missingScoreIds(master, charts) {
+  const score = master.MasterLiveMusicScore;
+  const music = master.MasterLiveMusic;
+  if (!score || !music) return [];
+  const scoreIdCol = score.columns.indexOf("_id");
+  const fileCol = score.columns.indexOf("_musicScoreTextFileName");
+  if (scoreIdCol < 0 || fileCol < 0) return [];
+  const exportable = new Set();
+  for (const row of score.rows) {
+    if (!Array.isArray(row) || row.length !== score.columns.length) continue;
+    const id = row[scoreIdCol];
+    const fileName = row[fileCol];
+    if (Number.isInteger(id) && id > 0 && typeof fileName === "string" && fileName.trim()) exportable.add(id);
+  }
+  const existing = new Set(
+    charts.filter((chart) => Number.isInteger(chart?.scoreId) && chart.scoreId > 0).map((chart) => chart.scoreId)
+  );
+  const diffCols = ["_easyID", "_normalID", "_hardID", "_expertID"]
+    .map((col) => music.columns.indexOf(col))
+    .filter((index) => index >= 0);
+  const missing = new Set();
+  for (const row of music.rows) {
+    if (!Array.isArray(row) || row.length !== music.columns.length) continue;
+    for (const col of diffCols) {
+      const scoreId = row[col];
+      if (Number.isInteger(scoreId) && scoreId > 0 && exportable.has(scoreId) && !existing.has(scoreId)) {
+        missing.add(scoreId);
+      }
+    }
+  }
+  return [...missing].sort((a, b) => a - b);
+}
+
+async function fetchOverlayCharts(overlay, ids) {
+  if (ids.length === 0) return { charts: [], lengths: {} };
+  if (!overlay.chartsOverlayUrl) throw new Error("master overlay has no chartsOverlayUrl");
+  const base = new URL(overlay.chartsOverlayUrl, SITE_BASE + "/").href;
+  const charts = [];
+  const lengths = {};
+  for (let offset = 0; offset < ids.length; offset += CHART_OVERLAY_BATCH) {
+    const chunk = ids.slice(offset, offset + CHART_OVERLAY_BATCH);
+    const url = base + (base.includes("?") ? "&" : "?") + "ids=" + chunk.join(",");
+    const parsed = (await readJson(url)).value;
+    if (parsed.format !== "moenotes.deck-chart-overlay/1") {
+      throw new Error(`${url}: unexpected format ${parsed.format}`);
+    }
+    const got = new Map();
+    for (const chart of parsed.charts ?? []) {
+      const scoreId = chart?.scoreId;
+      if (!Number.isInteger(scoreId) || scoreId <= 0 || got.has(scoreId)) continue;
+      got.set(scoreId, {
+        scoreId,
+        notes: chart.notes,
+        skillEvents: chart.skillEvents,
+        fevers: chart.fevers,
+      });
+      const length = parsed.musicLengthsMs?.[String(scoreId)] ?? chart.durationMs;
+      if (Number.isInteger(length) && length > 0) lengths[String(scoreId)] = length;
+    }
+    for (const scoreId of chunk) {
+      if (!got.has(scoreId)) throw new Error(`chart overlay is missing score ${scoreId}`);
+      charts.push(got.get(scoreId));
+    }
+  }
+  return { charts, lengths };
+}
+
+async function buildLine(line) {
+  const server = line === "jp" ? "jp" : "tw";
+  const siteDir = `${STORAGE_BASE}/${line === "jp" ? "jp/music-data" : "music-data"}`;
+  const buildUrl = `${siteDir}/build.json`;
+  const { value: oldBuild } = await readJson(buildUrl);
+  const replayRef = oldBuild.replay;
+  if (!replayRef?.manifestUrl || !replayRef?.sha256) throw new Error(`${buildUrl}: no replay reference`);
+  const manifestUrl = new URL(replayRef.manifestUrl, buildUrl).href;
+  const { value: manifest } = await readJson(manifestUrl, { expectSha256: replayRef.sha256 });
+  const deckRef = manifest.deckData;
+  if (!deckRef?.url) throw new Error(`${manifestUrl}: no deckData`);
+  const deckUrl = new URL(deckRef.url, manifestUrl).href;
+  const { value: old } = await readJson(deckUrl, {
+    expectBytes: deckRef.bytes,
+    expectSha256: deckRef.sha256,
+  });
+  const metaUrl = `${siteDir}/${oldBuild.file || "music-data.json"}`;
+  const metaBytes = await download(metaUrl, {
+    expectBytes: oldBuild.bytes,
+    expectSha256: oldBuild.sha256,
+  });
+  const overlayUrl = `${SITE_BASE}/api/v1/meta/deck-master?server=${server}`;
+  const { value: overlay } = await readJson(overlayUrl);
+  if (overlay.format !== "moenotes.deck-master-overlay/1" || !overlay.master) {
+    throw new Error(`${overlayUrl}: unexpected master overlay format ${overlay.format}`);
+  }
+
+  const master = { ...old.master, ...overlay.master };
+  for (const table of REQUIRED_NEW_TABLES) {
+    if (!(table in master)) master[table] = { columns: [], rows: [] };
+  }
+  const oldCharts = Array.isArray(old.charts) ? old.charts : [];
+  const missing = missingScoreIds(master, oldCharts);
+  const hydrated = await fetchOverlayCharts(overlay, missing);
+  const charts = [...oldCharts, ...hydrated.charts].sort((a, b) => a.scoreId - b.scoreId);
+  const ids = charts.map((chart) => chart.scoreId);
+  if (new Set(ids).size !== ids.length) throw new Error(`${line}: duplicate chart score ids after merge`);
+
+  const provenance = JSON.parse(JSON.stringify(old.provenance ?? {}));
+  provenance.replay ??= {};
+  provenance.replay.musicLengthsMs = {
+    ...(provenance.replay.musicLengthsMs ?? {}),
+    ...hydrated.lengths,
+  };
+  provenance.liveOverlay = {
+    server,
+    regionVersion: overlay.regionVersion ?? null,
+    dataVersion: overlay.dataVersion ?? null,
+    sha256: overlay.sha256 ?? null,
+    hydratedCharts: hydrated.charts.length,
+  };
+
+  const deck = { format: old.format, provenance, master, charts };
+  const outDir = path.join(outRoot, line);
+  const replayDir = path.join(outDir, "replay");
+  await mkdir(replayDir, { recursive: true });
+  const deckBytes = jsonBytes(deck);
+  await writeFile(path.join(outDir, "deck-data.json"), deckBytes);
+
+  const manifestOut = {
+    format: "nnnotes.replay-manifest/1",
+    deckData: {
+      format: "nnnotes.deck-data/1",
+      url: "../deck-data.json",
+      sha256: sha256Hex(deckBytes),
+      bytes: deckBytes.length,
+    },
+  };
+  const manifestBytes = jsonBytes(manifestOut);
+  await writeFile(path.join(replayDir, "manifest.json"), manifestBytes);
+
+  await writeFile(path.join(outDir, "music-data.json"), metaBytes);
+  const musicCols = master.MasterLiveMusic?.columns ?? [];
+  const musicIdCol = musicCols.indexOf("_id");
+  const songs =
+    musicIdCol >= 0 && master.MasterLiveMusic?.rows
+      ? new Set(master.MasterLiveMusic.rows.map((row) => row[musicIdCol])).size
+      : 0;
+  const buildOut = {
+    format: "moenotes.music-data-build/1",
+    file: "music-data.json",
+    sha256: sha256Hex(metaBytes),
+    bytes: metaBytes.length,
+    replay: {
+      format: "nnnotes.replay-manifest/1",
+      manifestUrl: "replay/manifest.json",
+      sha256: sha256Hex(manifestBytes),
+      charts: charts.length,
+    },
+    songs,
+    charts: charts.length,
+    sources: {
+      oldDeckDataSha256: sha256Hex(jsonBytes(old)),
+      overlay: provenance.liveOverlay,
+    },
+  };
+  await writeFile(path.join(outDir, "build.json"), JSON.stringify(buildOut, null, 2) + "\n");
+  console.log(
+    `${line}: charts=${charts.length} hydrated=${hydrated.charts.length} tables=${Object.keys(master).length} ` +
+      `deck_bytes=${deckBytes.length} sha=${sha256Hex(deckBytes)} -> ${outDir}`
+  );
+}
+
+for (const line of lines) await buildLine(line);
