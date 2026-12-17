@@ -40,6 +40,8 @@ func TestLeaderboardProviderPaths(t *testing.T) {
 				call func() (json.RawMessage, error)
 			}{
 				{"music", "/music/42/ranking", func() (json.RawMessage, error) { return provider.MusicRanking(context.Background(), "jp", 42) }},
+				{"challenge", "/event/challenge/7/ranking", func() (json.RawMessage, error) { return provider.ChallengeRanking(context.Background(), "jp", 7) }},
+				{"challenge total", "/event/9/challenge-total-ranking", func() (json.RawMessage, error) { return provider.ChallengeTotalRanking(context.Background(), "jp", 9) }},
 				{"arena omitted", "/arena/7/ranking/1/100", func() (json.RawMessage, error) {
 					return provider.ArenaRanking(context.Background(), "jp", 7, 1, 100, nil)
 				}},
@@ -68,7 +70,7 @@ func TestLeaderboardProviderPaths(t *testing.T) {
 }
 
 func TestLeaderboardRouterFallback(t *testing.T) {
-	for _, kind := range []string{"music", "arena"} {
+	for _, kind := range []string{"music", "arena", "challenge", "challenge-total"} {
 		for _, status := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests, http.StatusNotFound} {
 			t.Run(kind+"/"+http.StatusText(status), func(t *testing.T) {
 				var gatewayHits, openHits atomic.Int32
@@ -88,6 +90,10 @@ func TestLeaderboardRouterFallback(t *testing.T) {
 				var err error
 				if kind == "music" {
 					raw, err = router.MusicRanking(context.Background(), "tw", 42)
+				} else if kind == "challenge" {
+					raw, err = router.ChallengeRanking(context.Background(), "tw", 7)
+				} else if kind == "challenge-total" {
+					raw, err = router.ChallengeTotalRanking(context.Background(), "tw", 9)
 				} else {
 					raw, err = router.ArenaRanking(context.Background(), "tw", 42, 1, 10, nil)
 				}

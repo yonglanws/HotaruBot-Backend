@@ -84,6 +84,14 @@
 
 返回上游歌曲分数排行榜的原始 JSON，不改变列表顺序或分数。`musicID` 必须为正整数。结果按区服和歌曲 ID 缓存，使用 `CACHE_TTL_EVENT`（默认 `30s`）。响应为 `{"players":[{"score":123,"playerData":{...},"highScoreDeck":{...}}]}`；各字段可因 protobuf 默认值而省略，空榜可能为 `{}`。上游不提供歌曲名次；前端参考 MoeNotes 按分数降序计算显示名次，同分共享名次。
 
+### `GET /v1/challenge/{region}/{challengeMusicID}/ranking`
+
+返回上游活动挑战歌曲分数排行榜的原始 JSON，结构与 `music/{musicID}/ranking` 相同（`{"players":[{"score":123,"playerData":{...},"highScoreDeck":{...}}]}`）。`challengeMusicID` 来自 `MasterChallengeMusic._id`（非 `musicId`），必须为正整数，使用 `CACHE_TTL_EVENT`（默认 `30s`）缓存。
+
+### `GET /v1/event/{region}/{eventID}/challenge-total-ranking`
+
+返回上游活动挑战总分排行榜的原始 JSON，结构与单曲/挑战曲榜相同（`{"players":[...]}`）。`eventID` 必须为正整数，使用 `CACHE_TTL_EVENT`（默认 `30s`）缓存。注意该路由仅国际服 1.1.0 协议（`tw`/`en`/`kr`）支持，`jp` 会由上游返回 `400 invalid_request`。
+
 ### `GET /v1/arena/{region}/{seasonID}/ranking/{rankingStart}/{rankingEnd}?bandId={bandID}`
 
 返回公开激奏舞台排行榜的原始 JSON（`{"ranking":[{"profile":{...},"deck":{...},"rank":1,"point":123}],"maxRank":"100"}`），保留上游返回的 `rank`、`point`、`maxRank` 及列表顺序。`seasonID`、`rankingStart` 必须为正整数；`rankingEnd` 必须不小于 `rankingStart`，且二者差值小于 100。名次窗口以请求边界转发，展示须依据返回的 `rank`，不依据数组下标。`bandId` 可省略；提供时只接受单个非负整数，空值或重复参数返回 `400 invalid_request`。显式 `bandId=0` 与省略参数分别转发为上游 `/band/0` 与无 band 路径，缓存也分别存储。

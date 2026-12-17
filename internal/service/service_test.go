@@ -60,6 +60,14 @@ func (f *fakeProvider) MusicRanking(context.Context, string, int64) (json.RawMes
 	return json.RawMessage(`{}`), nil
 }
 
+func (f *fakeProvider) ChallengeRanking(context.Context, string, int64) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+
+func (f *fakeProvider) ChallengeTotalRanking(context.Context, string, int64) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+
 func (f *fakeProvider) ArenaRanking(context.Context, string, int64, int64, int64, *int64) (json.RawMessage, error) {
 	return json.RawMessage(`{}`), nil
 }

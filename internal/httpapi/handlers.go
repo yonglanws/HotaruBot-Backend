@@ -118,6 +118,34 @@ func (s *Server) handleEventRanking(w http.ResponseWriter, r *http.Request) {
 	writeRawJSON(w, http.StatusOK, payload)
 }
 
+func (s *Server) handleChallengeRanking(w http.ResponseWriter, r *http.Request) {
+	challengeMusicID, err := parsePositiveInt64(r.PathValue("challengeMusicID"), "challengeMusicId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	payload, err := s.svc.ChallengeRanking(r.Context(), r.PathValue("region"), challengeMusicID)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleChallengeTotalRanking(w http.ResponseWriter, r *http.Request) {
+	eventID, err := parsePositiveInt64(r.PathValue("eventID"), "eventId")
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	payload, err := s.svc.ChallengeTotalRanking(r.Context(), r.PathValue("region"), eventID)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, payload)
+}
+
 func (s *Server) handleMusicRanking(w http.ResponseWriter, r *http.Request) {
 	musicID, err := parsePositiveInt64(r.PathValue("musicID"), "musicId")
 	if err != nil {

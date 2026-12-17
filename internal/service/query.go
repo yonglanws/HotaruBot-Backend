@@ -179,6 +179,42 @@ func (s *Service) EventRanking(ctx context.Context, region string, eventID int64
 	return json.RawMessage(payload), nil
 }
 
+func (s *Service) ChallengeRanking(ctx context.Context, region string, challengeMusicID int64) (json.RawMessage, error) {
+	r, ok := model.NormalizeRegion(region)
+	if !ok {
+		return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+	}
+	if challengeMusicID <= 0 {
+		return nil, &ValidationError{Field: "challengeMusicId", Message: "must be positive"}
+	}
+	key := cache.Key("challenge-ranking", r, fmt.Sprintf("%d", challengeMusicID))
+	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLEvent, func(ctx context.Context) ([]byte, error) {
+		return s.upstream.ChallengeRanking(ctx, r, challengeMusicID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(payload), nil
+}
+
+func (s *Service) ChallengeTotalRanking(ctx context.Context, region string, eventID int64) (json.RawMessage, error) {
+	r, ok := model.NormalizeRegion(region)
+	if !ok {
+		return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
+	}
+	if eventID <= 0 {
+		return nil, &ValidationError{Field: "eventId", Message: "must be positive"}
+	}
+	key := cache.Key("challenge-total-ranking", r, fmt.Sprintf("%d", eventID))
+	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLEvent, func(ctx context.Context) ([]byte, error) {
+		return s.upstream.ChallengeTotalRanking(ctx, r, eventID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(payload), nil
+}
+
 func (s *Service) MusicRanking(ctx context.Context, region string, musicID int64) (json.RawMessage, error) {
 	r, ok := model.NormalizeRegion(region)
 	if !ok {

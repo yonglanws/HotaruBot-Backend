@@ -42,6 +42,18 @@ func (o *OpenPlatform) EventRanking(ctx context.Context, region string, eventID 
 	return json.RawMessage(body), err
 }
 
+func (o *OpenPlatform) ChallengeRanking(ctx context.Context, region string, challengeMusicID int64) (json.RawMessage, error) {
+	path := o.moenotesPath(region) + "/event/challenge/" + strconv.FormatInt(challengeMusicID, 10) + "/ranking"
+	body, err := o.get(ctx, path, nil, "application/json")
+	return json.RawMessage(body), err
+}
+
+func (o *OpenPlatform) ChallengeTotalRanking(ctx context.Context, region string, eventID int64) (json.RawMessage, error) {
+	path := o.moenotesPath(region) + "/event/" + strconv.FormatInt(eventID, 10) + "/challenge-total-ranking"
+	body, err := o.get(ctx, path, nil, "application/json")
+	return json.RawMessage(body), err
+}
+
 func (o *OpenPlatform) MusicRanking(ctx context.Context, region string, musicID int64) (json.RawMessage, error) {
 	path := o.moenotesPath(region) + "/music/" + strconv.FormatInt(musicID, 10) + "/ranking"
 	body, err := o.get(ctx, path, nil, "application/json")

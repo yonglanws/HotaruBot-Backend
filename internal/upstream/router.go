@@ -170,6 +170,18 @@ func (r *Router) EventRanking(ctx context.Context, region string, eventID int64,
 		func() (json.RawMessage, error) { return r.open.EventRanking(ctx, region, eventID, ranks) })
 }
 
+func (r *Router) ChallengeRanking(ctx context.Context, region string, challengeMusicID int64) (json.RawMessage, error) {
+	return route(ctx, r,
+		func() (json.RawMessage, error) { return r.gateway.ChallengeRanking(ctx, region, challengeMusicID) },
+		func() (json.RawMessage, error) { return r.open.ChallengeRanking(ctx, region, challengeMusicID) })
+}
+
+func (r *Router) ChallengeTotalRanking(ctx context.Context, region string, eventID int64) (json.RawMessage, error) {
+	return route(ctx, r,
+		func() (json.RawMessage, error) { return r.gateway.ChallengeTotalRanking(ctx, region, eventID) },
+		func() (json.RawMessage, error) { return r.open.ChallengeTotalRanking(ctx, region, eventID) })
+}
+
 func (r *Router) MusicRanking(ctx context.Context, region string, musicID int64) (json.RawMessage, error) {
 	return route(ctx, r,
 		func() (json.RawMessage, error) { return r.gateway.MusicRanking(ctx, region, musicID) },

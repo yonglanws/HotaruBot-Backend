@@ -46,6 +46,12 @@ func (s *stubProvider) EventRanking(context.Context, string, int64, []int) (json
 func (s *stubProvider) MusicRanking(context.Context, string, int64) (json.RawMessage, error) {
 	return json.RawMessage(`{}`), nil
 }
+func (s *stubProvider) ChallengeRanking(context.Context, string, int64) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+func (s *stubProvider) ChallengeTotalRanking(context.Context, string, int64) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
 func (s *stubProvider) ArenaRanking(context.Context, string, int64, int64, int64, *int64) (json.RawMessage, error) {
 	return json.RawMessage(`{}`), nil
 }
@@ -1051,5 +1057,24 @@ func TestWrappedUpstreamContextErrorsUse499And504(t *testing.T) {
 				t.Fatalf("got HTTP %d %+v (err %v), want %d %s", w.Code, body.Error, err, tc.status, tc.code)
 			}
 		})
+	}
+}
+
+func TestChallengeRankingRoutes(t *testing.T) {
+	server, cfg := newTestServer(t, &stubProvider{})
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/v1/challenge/tw/1/ranking", http.StatusOK},
+		{"/v1/event/tw/7/challenge-total-ranking", http.StatusOK},
+		{"/v1/challenge/tw/0/ranking", http.StatusBadRequest},
+		{"/v1/event/tw/0/challenge-total-ranking", http.StatusBadRequest},
+		{"/v1/event/bad/7/challenge-total-ranking", http.StatusBadRequest},
+	} {
+		resp, _ := request(t, server.Client(), http.MethodGet, server.URL+tc.path, cfg.APIKey, nil, nil)
+		if resp.StatusCode != tc.status {
+			t.Fatalf("%s: got HTTP %d, want %d", tc.path, resp.StatusCode, tc.status)
+		}
 	}
 }
