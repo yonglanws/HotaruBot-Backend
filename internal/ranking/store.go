@@ -854,8 +854,14 @@ func (s *Store) HealthCounts(ctx context.Context, now int64) (HealthCounts, erro
 		return HealthCounts{}, err
 	}
 	rows, err := s.readDB.QueryContext(ctx,
-		`SELECT last_attempt_at, last_success_at, consecutive_failures, interval_seconds
-	FROM ranking_sampler_state WHERE next_due_at <> ?`, stopSamplingAt)
+		`SELECT st.last_attempt_at, st.last_success_at, st.consecutive_failures, st.interval_seconds
+	FROM ranking_sampler_state st
+	LEFT JOIN ranking_events e ON e.region = st.region AND e.event_id = st.event_id
+	WHERE st.next_due_at <> ?
+	  AND (
+	    (e.event_id IS NOT NULL AND e.ranking_enabled = 1 AND e.start_at <= ? AND e.end_at >= ?)
+	    OR (e.event_id IS NULL AND (st.next_due_at <= ? OR st.last_attempt_at > 0))
+	  )`, stopSamplingAt, now, now, now)
 	if err != nil {
 		return HealthCounts{}, err
 	}

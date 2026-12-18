@@ -186,11 +186,25 @@ func TestHealthCounts(t *testing.T) {
 		LastAttemptAt: now - 10, ConsecutiveFailures: 3, NextDueAt: stopSamplingAt, IntervalSecond: 60}); err != nil {
 		t.Fatal(err)
 	}
+	// Disabled, ended and not-yet-started calendar rows must not contribute
+	// health counts even when a leftover scheduler state row exists.
+	for _, event := range []Event{
+		{Region: "tw", EventID: 4, StartAt: now - 100, EndAt: now + 100, RankingEnabled: false},
+		{Region: "tw", EventID: 5, StartAt: now - 300, EndAt: now - 100, RankingEnabled: true},
+		{Region: "tw", EventID: 6, StartAt: now + 100, EndAt: now + 300, RankingEnabled: true},
+	} {
+		mustUpsertEvent(t, store, event)
+		if err := store.SaveState(ctx, State{Region: event.Region, EventID: event.EventID,
+			LastAttemptAt: now - 10, LastSuccessAt: now - 5, ConsecutiveFailures: 9,
+			NextDueAt: now + 50, IntervalSecond: 60}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	counts, err := store.HealthCounts(ctx, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if counts.Known != 1 || counts.Active != 1 {
+	if counts.Known != 4 || counts.Active != 1 {
 		t.Fatalf("events: %+v", counts)
 	}
 	if counts.Sampling != 2 || counts.Stale != 1 || counts.Degraded != 1 {
