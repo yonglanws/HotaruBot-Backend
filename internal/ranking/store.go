@@ -785,6 +785,52 @@ func (s *Store) SaveState(ctx context.Context, state State) error {
 	return err
 }
 
+// UpdateState atomically reads, mutates and upserts one sampler state row.
+// The mutation runs on the writer connection inside a transaction so an
+// in-flight sample completion cannot overwrite a concurrent admin stop/start
+// or interval override with a stale full-row snapshot.
+func (s *Store) UpdateState(ctx context.Context, region string, eventID int64, defaults State, mutate func(*State)) (State, error) {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return State{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	state := defaults
+	var row State
+	err = tx.QueryRowContext(ctx, `SELECT region, event_id, last_attempt_at, last_success_at,
+	       consecutive_failures, next_due_at, interval_seconds, interval_override_seconds, last_error
+	FROM ranking_sampler_state WHERE region = ? AND event_id = ?`, region, eventID).
+		Scan(&row.Region, &row.EventID, &row.LastAttemptAt, &row.LastSuccessAt,
+			&row.ConsecutiveFailures, &row.NextDueAt, &row.IntervalSecond, &row.IntervalOverride, &row.LastError)
+	if err == nil {
+		state = row
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return State{}, err
+	}
+	state.Region = region
+	state.EventID = eventID
+	mutate(&state)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO ranking_sampler_state
+	  (region, event_id, last_attempt_at, last_success_at, consecutive_failures, next_due_at, interval_seconds, interval_override_seconds, last_error)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(region, event_id) DO UPDATE SET
+	  last_attempt_at = excluded.last_attempt_at,
+	  last_success_at = excluded.last_success_at,
+	  consecutive_failures = excluded.consecutive_failures,
+	  next_due_at = excluded.next_due_at,
+	  interval_seconds = excluded.interval_seconds,
+	  interval_override_seconds = excluded.interval_override_seconds,
+	  last_error = excluded.last_error`,
+		state.Region, state.EventID, state.LastAttemptAt, state.LastSuccessAt,
+		state.ConsecutiveFailures, state.NextDueAt, state.IntervalSecond, state.IntervalOverride, state.LastError); err != nil {
+		return State{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return State{}, err
+	}
+	return state, nil
+}
+
 // HealthCounts is the aggregate used by GET /v1/health.
 type HealthCounts struct {
 	Known         int
@@ -809,7 +855,7 @@ func (s *Store) HealthCounts(ctx context.Context, now int64) (HealthCounts, erro
 	}
 	rows, err := s.readDB.QueryContext(ctx,
 		`SELECT last_attempt_at, last_success_at, consecutive_failures, interval_seconds
-	FROM ranking_sampler_state`)
+	FROM ranking_sampler_state WHERE next_due_at <> ?`, stopSamplingAt)
 	if err != nil {
 		return HealthCounts{}, err
 	}

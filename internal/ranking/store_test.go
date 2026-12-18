@@ -182,6 +182,10 @@ func TestHealthCounts(t *testing.T) {
 		LastAttemptAt: now - 10, ConsecutiveFailures: 3, NextDueAt: now + 50, IntervalSecond: 60}); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.SaveState(ctx, State{Region: "tw", EventID: 3,
+		LastAttemptAt: now - 10, ConsecutiveFailures: 3, NextDueAt: stopSamplingAt, IntervalSecond: 60}); err != nil {
+		t.Fatal(err)
+	}
 	counts, err := store.HealthCounts(ctx, now)
 	if err != nil {
 		t.Fatal(err)
@@ -192,7 +196,7 @@ func TestHealthCounts(t *testing.T) {
 	if counts.Sampling != 2 || counts.Stale != 1 || counts.Degraded != 1 {
 		t.Fatalf("sampler: %+v", counts)
 	}
-	if counts.LastSuccessAt != now-10 || counts.MaxFailures != 3 {
+	if counts.LastSuccessAt != now-10 || counts.MaxFailures != 3 || counts.TrackedEvents != 2 {
 		t.Fatalf("aggregate: %+v", counts)
 	}
 }

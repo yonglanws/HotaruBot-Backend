@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -155,5 +157,104 @@ func TestManualSamplingIntervalOverridePersistsAcrossPolls(t *testing.T) {
 	}
 	if state.IntervalSecond != 300 || state.IntervalOverride != 300 || state.ConsecutiveFailures != 1 {
 		t.Fatalf("override lost after failure: %+v", state)
+	}
+}
+
+type blockingRankingProvider struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	err     error
+	calls   atomic.Int64
+}
+
+func (p *blockingRankingProvider) EventRanking(context.Context, string, int64, []int) (json.RawMessage, error) {
+	p.calls.Add(1)
+	p.once.Do(func() { close(p.started) })
+	<-p.release
+	if p.err != nil {
+		return nil, p.err
+	}
+	return rankingJSON(map[int]int64{1: 100}), nil
+}
+
+func TestSamplerCompletionPreservesConcurrentAdminStop(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		provErr error
+	}{
+		{name: "success"},
+		{name: "failure", provErr: &upstream.Error{Status: http.StatusInternalServerError, Code: "upstream_error", Message: "boom", Upstream: "moenotes-api"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := openTestStore(t)
+			clock := newFixedClock(time.Unix(1_800_000_000, 0))
+			provider := &blockingRankingProvider{
+				started: make(chan struct{}),
+				release: make(chan struct{}),
+				err:     tc.provErr,
+			}
+			sampler := testSampler(store, provider, clock)
+			event := Event{Region: "tw", EventID: 42, StartAt: clock.Unix() - 100, EndAt: clock.Unix() + 3600}
+			done := make(chan error, 1)
+			go func() { done <- sampler.SampleEvent(context.Background(), event) }()
+			<-provider.started
+			handler := testServer(t, store, clock).Handler()
+			rec := request(t, handler, http.MethodPost, "/v1/admin/sampling/tw/42",
+				`{"action":"stop"}`, "admin-key")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("admin stop status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			close(provider.release)
+			if err := <-done; (err != nil) != (tc.provErr != nil) {
+				t.Fatalf("sample error=%v, want failure=%v", err, tc.provErr != nil)
+			}
+			state, ok, err := store.State(context.Background(), "tw", 42)
+			if err != nil || !ok {
+				t.Fatalf("state: ok=%v err=%v", ok, err)
+			}
+			if state.NextDueAt != stopSamplingAt {
+				t.Fatalf("sample completion overwrote admin stop: %+v", state)
+			}
+			if tc.provErr == nil && (state.LastSuccessAt != clock.Unix() || state.ConsecutiveFailures != 0) {
+				t.Fatalf("success state: %+v", state)
+			}
+			if tc.provErr != nil && state.ConsecutiveFailures != 1 {
+				t.Fatalf("failure count: %+v", state)
+			}
+			sampler.tick(context.Background())
+			if got := provider.calls.Load(); got != 1 {
+				t.Fatalf("stopped event was polled again: calls=%d", got)
+			}
+			_ = provider // keep test shape symmetric
+		})
+	}
+}
+
+func TestSamplerCompletionRespectsConcurrentAdminIntervalOverride(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	provider := &blockingRankingProvider{started: make(chan struct{}), release: make(chan struct{})}
+	sampler := testSampler(store, provider, clock)
+	event := Event{Region: "tw", EventID: 42, StartAt: clock.Unix() - 100, EndAt: clock.Unix() + 3600}
+	done := make(chan error, 1)
+	go func() { done <- sampler.SampleEvent(context.Background(), event) }()
+	<-provider.started
+	handler := testServer(t, store, clock).Handler()
+	rec := request(t, handler, http.MethodPost, "/v1/admin/sampling/tw/42",
+		`{"action":"start","intervalSeconds":300}`, "admin-key")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin start status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	close(provider.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	state, ok, err := store.State(context.Background(), "tw", 42)
+	if err != nil || !ok {
+		t.Fatalf("state: ok=%v err=%v", ok, err)
+	}
+	if state.IntervalOverride != 300 || state.IntervalSecond != 300 || state.NextDueAt != clock.Unix()+300 {
+		t.Fatalf("concurrent interval override lost: %+v", state)
 	}
 }

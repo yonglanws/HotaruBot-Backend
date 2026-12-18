@@ -564,34 +564,30 @@ func (s *Server) handleAdminSampling(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "intervalSeconds must be between 0 and 86400")
 		return
 	}
-	now := s.now().Unix()
-	state, found, err := s.store.State(r.Context(), region, eventID)
-	if err != nil {
-		writeServerError(w, r, err)
-		return
-	}
-	if !found {
-		state = State{Region: region, EventID: eventID,
-			IntervalSecond: int(s.cfg.SampleInterval / time.Second)}
-	}
 	action := strings.ToLower(strings.TrimSpace(body.Action))
-	switch action {
-	case "start":
-		if body.IntervalSeconds > 0 {
-			state.IntervalSecond = body.IntervalSeconds
-			state.IntervalOverride = body.IntervalSeconds
-		}
-		if state.IntervalSecond <= 0 {
-			state.IntervalSecond = 60
-		}
-		state.NextDueAt = now
-	case "stop":
-		state.NextDueAt = stopSamplingAt
-	default:
+	if action != "start" && action != "stop" {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "action must be start or stop")
 		return
 	}
-	if err := s.store.SaveState(r.Context(), state); err != nil {
+	now := s.now().Unix()
+	defaults := State{Region: region, EventID: eventID,
+		IntervalSecond: int(s.cfg.SampleInterval / time.Second)}
+	state, err := s.store.UpdateState(r.Context(), region, eventID, defaults, func(state *State) {
+		switch action {
+		case "start":
+			if body.IntervalSeconds > 0 {
+				state.IntervalSecond = body.IntervalSeconds
+				state.IntervalOverride = body.IntervalSeconds
+			}
+			if state.IntervalSecond <= 0 {
+				state.IntervalSecond = 60
+			}
+			state.NextDueAt = now
+		case "stop":
+			state.NextDueAt = stopSamplingAt
+		}
+	})
+	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}

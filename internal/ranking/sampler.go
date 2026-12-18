@@ -343,60 +343,62 @@ func (s *Sampler) recordSamples(ctx context.Context, event Event, scores map[int
 
 func (s *Sampler) recordSuccess(ctx context.Context, event Event, now int64, changed int) {
 	streak := s.bumpNoChange(event, changed)
-	existing, hasExisting, stateErr := s.store.State(ctx, event.Region, event.EventID)
-	if stateErr != nil && ctx.Err() == nil {
-		s.logger.Error("ranking: load sampler state")
-	}
-	override := 0
-	if hasExisting && existing.IntervalOverride > 0 {
-		override = existing.IntervalOverride
-	}
-	var seconds int
-	if override > 0 {
-		seconds = override
-	} else {
-		interval := NextInterval(event.EndAt, now, streak, s.cfg)
-		if s.cfg.JitterRatio > 0 {
-			spread := s.cfg.JitterRatio
-			interval = time.Duration(float64(interval) * (1 + spread*(2*rand.Float64()-1)))
-		}
-		seconds = int(interval / time.Second)
-	}
-	if seconds < 1 {
-		seconds = 1
-	}
-	state := State{
+	defaults := State{
 		Region: event.Region, EventID: event.EventID,
-		LastAttemptAt: now, LastSuccessAt: now,
-		ConsecutiveFailures: 0, NextDueAt: now + int64(seconds),
-		IntervalSecond: seconds, IntervalOverride: override,
+		IntervalSecond: int(s.cfg.DefaultInterval / time.Second),
 	}
-	if err := s.store.SaveState(ctx, state); err != nil && ctx.Err() == nil {
+	_, err := s.store.UpdateState(ctx, event.Region, event.EventID, defaults, func(state *State) {
+		stopped := state.NextDueAt == stopSamplingAt
+		override := state.IntervalOverride
+		seconds := override
+		if seconds <= 0 {
+			interval := NextInterval(event.EndAt, now, streak, s.cfg)
+			if s.cfg.JitterRatio > 0 {
+				spread := s.cfg.JitterRatio
+				interval = time.Duration(float64(interval) * (1 + spread*(2*rand.Float64()-1)))
+			}
+			seconds = int(interval / time.Second)
+		}
+		if seconds < 1 {
+			seconds = 1
+		}
+		state.LastAttemptAt = now
+		state.LastSuccessAt = now
+		state.ConsecutiveFailures = 0
+		state.LastError = ""
+		state.IntervalSecond = seconds
+		state.IntervalOverride = override
+		if !stopped {
+			state.NextDueAt = now + int64(seconds)
+		}
+	})
+	if err != nil && ctx.Err() == nil {
 		s.logger.Error("ranking: save sampler state")
 	}
 }
 
 func (s *Sampler) recordFailure(ctx context.Context, event Event, code string, now int64) {
-	state, ok, err := s.store.State(ctx, event.Region, event.EventID)
+	defaults := State{
+		Region: event.Region, EventID: event.EventID,
+		IntervalSecond: int(s.cfg.DefaultInterval / time.Second),
+	}
+	_, err := s.store.UpdateState(ctx, event.Region, event.EventID, defaults, func(state *State) {
+		stopped := state.NextDueAt == stopSamplingAt
+		state.LastAttemptAt = now
+		state.ConsecutiveFailures++
+		state.LastError = code
+		backoff := s.cfg.RetryBase
+		for i := 1; i < state.ConsecutiveFailures && backoff < 300*time.Second; i++ {
+			backoff *= 2
+		}
+		if backoff > 300*time.Second {
+			backoff = 300 * time.Second
+		}
+		if !stopped {
+			state.NextDueAt = now + int64(backoff/time.Second)
+		}
+	})
 	if err != nil && ctx.Err() == nil {
-		s.logger.Error("ranking: load sampler state")
-	}
-	if !ok {
-		state = State{Region: event.Region, EventID: event.EventID,
-			IntervalSecond: int(s.cfg.DefaultInterval / time.Second)}
-	}
-	state.LastAttemptAt = now
-	state.ConsecutiveFailures++
-	state.LastError = code
-	backoff := s.cfg.RetryBase
-	for i := 1; i < state.ConsecutiveFailures && backoff < 300*time.Second; i++ {
-		backoff *= 2
-	}
-	if backoff > 300*time.Second {
-		backoff = 300 * time.Second
-	}
-	state.NextDueAt = now + int64(backoff/time.Second)
-	if err := s.store.SaveState(ctx, state); err != nil && ctx.Err() == nil {
 		s.logger.Error("ranking: save sampler state")
 	}
 }
