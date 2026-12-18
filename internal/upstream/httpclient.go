@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/time/rate"
 )
@@ -135,6 +136,16 @@ func (c *HTTPClient) do(ctx context.Context, method, path string, query url.Valu
 	if resp.StatusCode != http.StatusOK {
 		return nil, classifyHTTP(c.name, resp.StatusCode, body, resp.Header)
 	}
+	// A 200 with an HTML error page or truncated JSON must not look like a
+	// successful query: callers would cache and return it for the full TTL.
+	if accept == "application/json" && !json.Valid(body) {
+		return nil, &Error{
+			Status:   http.StatusBadGateway,
+			Code:     "invalid_response",
+			Message:  "upstream returned invalid JSON",
+			Upstream: c.name,
+		}
+	}
 	return body, nil
 }
 
@@ -173,8 +184,8 @@ func parseErrorBody(body []byte) (code, message string) {
 		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(envelope.Error, &object); err == nil {
-		code = firstNonEmpty(object.Kind, object.Code)
-		message = object.Message
+		code = boundErrorCode(firstNonEmpty(object.Kind, object.Code))
+		message = boundErrorMessage(object.Message)
 		if code != "" || message != "" {
 			return code, message
 		}
@@ -182,9 +193,41 @@ func parseErrorBody(body []byte) (code, message string) {
 	// Open Platform form: {"error":"invalid_api_key"}
 	var text string
 	if err := json.Unmarshal(envelope.Error, &text); err == nil {
-		return text, ""
+		return boundErrorCode(text), ""
 	}
 	return "", ""
+}
+
+// Upstream error fields are caller-visible on public routes and use memory in
+// the cloud/plugin path. Bound both so a malformed error body cannot amplify a
+// small upstream failure into a multi-megabyte response.
+func boundErrorCode(value string) string {
+	value = strings.TrimSpace(value)
+	const limit = 64
+	if len(value) <= limit {
+		return value
+	}
+	return truncateUTF8(value, limit)
+}
+
+func boundErrorMessage(value string) string {
+	value = strings.TrimSpace(value)
+	const limit = 512
+	if len(value) <= limit {
+		return value
+	}
+	const ellipsis = "…" // 3 UTF-8 bytes
+	return truncateUTF8(value, limit-len(ellipsis)) + ellipsis
+}
+
+func truncateUTF8(value string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	for limit > 0 && limit < len(value) && !utf8.RuneStart(value[limit]) {
+		limit--
+	}
+	return value[:limit]
 }
 
 func defaultCode(status int) string {

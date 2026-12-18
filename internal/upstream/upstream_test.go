@@ -42,6 +42,43 @@ func TestGatewayProfilePathAndAuth(t *testing.T) {
 	}
 }
 
+func TestGatewayRejectsNonJSONSuccess(t *testing.T) {
+	for _, body := range []string{"<html>login</html>", ""} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, body)
+		}))
+		gateway := NewGateway(server.URL, "secret-key", 5, 2, 0)
+		raw, err := gateway.Profile(context.Background(), "tw", "21111111111")
+		server.Close()
+		var upstreamErr *Error
+		if raw != nil || !errors.As(err, &upstreamErr) ||
+			upstreamErr.Status != http.StatusBadGateway || upstreamErr.Code != "invalid_response" {
+			t.Fatalf("body=%q: got raw=%q err=%v, want 502 invalid_response", body, raw, err)
+		}
+	}
+}
+
+func TestHTTPClientBoundsUpstreamErrorFields(t *testing.T) {
+	huge := strings.Repeat("x", 64<<10)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]string{"kind": huge, "message": huge},
+		})
+	}))
+	defer server.Close()
+	gateway := NewGateway(server.URL, "secret-key", 5, 2, 0)
+	_, err := gateway.Profile(context.Background(), "tw", "21111111111")
+	var upstreamErr *Error
+	if !errors.As(err, &upstreamErr) || upstreamErr.Status != http.StatusBadRequest {
+		t.Fatalf("got %v, want HTTP 400 upstream error", err)
+	}
+	if len(upstreamErr.Code) > 64 || len(upstreamErr.Message) > 512 {
+		t.Fatalf("unbounded upstream error fields: code=%d message=%d", len(upstreamErr.Code), len(upstreamErr.Message))
+	}
+}
+
 func TestOpenPlatformSavePath(t *testing.T) {
 	var gotPath, gotAccept string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
