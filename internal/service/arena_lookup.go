@@ -206,7 +206,7 @@ func (s *Service) ArenaPlayer(ctx context.Context, region string, seasonID, band
 		if search.Region != r || int64(search.SeasonID) != seasonID || int64(search.BandID) != bandID {
 			return nil, arenaLookupBadResponse()
 		}
-		if strings.TrimSpace(search.ProfileID) != "" && strings.TrimSpace(search.ProfileID) != id {
+		if strings.TrimSpace(search.ProfileID) != id {
 			return nil, arenaLookupBadResponse()
 		}
 		if isJSONNull(search.Row) {
@@ -216,7 +216,7 @@ func (s *Service) ArenaPlayer(ctx context.Context, region string, seasonID, band
 		if err := json.Unmarshal(search.Row, &selfRow); err != nil {
 			return nil, arenaLookupBadResponse()
 		}
-		if strings.TrimSpace(selfRow.ProfileID) != "" && strings.TrimSpace(selfRow.ProfileID) != id {
+		if strings.TrimSpace(selfRow.ProfileID) != id {
 			return nil, arenaLookupBadResponse()
 		}
 		rank := int64(selfRow.Rank)
@@ -259,10 +259,10 @@ func (s *Service) ArenaPlayer(ctx context.Context, region string, seasonID, band
 			if position == 0 {
 				position = start + int64(index)
 			}
-			if position < start || position > windowEnd {
+			entry := normalizeArenaEntry(row, position, id)
+			if entry.Rank < start || entry.Rank > windowEnd {
 				continue
 			}
-			entry := normalizeArenaEntry(row, position, id)
 			if entry.IsSelf {
 				selfFound = true
 			}

@@ -200,6 +200,9 @@ func TestArenaPlayerRejectsMalformedOrMismatchedResponse(t *testing.T) {
 		`{"region":"jp","seasonId":"2","bandId":"1","profileId":"21111111111","row":` + arenaRowJSON(1, 1, "21111111111", "x") + `}`,
 		`{"region":"tw","seasonId":"2","bandId":"1","profileId":"21111111111","row":` + arenaRowJSON(0, 1, "21111111111", "x") + `}`,
 		`{"region":"tw","seasonId":"2","bandId":"1","profileId":"21111111111","row":` + arenaRowJSON(1, 1, "21111111116", "x") + `}`,
+		`{"region":"tw","seasonId":"2","bandId":"1","row":` + arenaRowJSON(1, 1, "21111111111", "x") + `}`,
+		`{"region":"tw","seasonId":"2","bandId":"1","profileId":"","row":` + arenaRowJSON(1, 1, "21111111111", "x") + `}`,
+		`{"region":"tw","seasonId":"2","bandId":"1","profileId":"21111111111","row":{"rank":1,"point":1}}`,
 	} {
 		lookup := &fakeArenaLookup{searchJSON: search}
 		svc, _ := newTestService(t, &fakeProvider{})
@@ -210,5 +213,32 @@ func TestArenaPlayerRejectsMalformedOrMismatchedResponse(t *testing.T) {
 			upstreamErr.Code != "arena_lookup_invalid_response" {
 			t.Fatalf("search=%s: expected invalid response, got %v", search, err)
 		}
+	}
+}
+
+func TestArenaPlayerFiltersWindowByNormalizedRank(t *testing.T) {
+	lookup := &fakeArenaLookup{
+		searchJSON: `{"region":"tw","seasonId":"2","bandId":"1","profileId":"21111111111","observedAtMs":1000,"row":` +
+			arenaRowJSON(10, 500, "21111111111", "self") + `}`,
+		windowJSON: `{"region":"tw","seasonId":"2","bandId":"1","start":5,"end":50,"maxRank":20,"observedAtMs":1000,"rows":[` +
+			arenaRowJSON(4, 506, "21111111110", "out-before") + `,` +
+			arenaRowJSON(7, 503, "21111111112", "inside") + `,` +
+			arenaRowJSON(20, 490, "21111111113", "out-after") + `]}`,
+	}
+	svc, _ := newTestService(t, &fakeProvider{})
+	svc.SetArenaLookup(lookup)
+	raw, err := svc.ArenaPlayer(context.Background(), "tw", 2, 1, "21111111111", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response ArenaPlayerResponse
+	if err := json.Unmarshal(raw, &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Ranking) != 2 || response.Ranking[0].Rank != 7 || response.Ranking[1].Rank != 10 {
+		t.Fatalf("unexpected filtered rows: %+v", response.Ranking)
+	}
+	if response.WindowStart != 5 || response.WindowEnd != 15 {
+		t.Fatalf("window=%d..%d", response.WindowStart, response.WindowEnd)
 	}
 }
