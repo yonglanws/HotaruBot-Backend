@@ -142,7 +142,7 @@
 }
 ```
 
-`ranking` 按名次升序排列，始终包含请求的本人条目（`isSelf: true`）；窗口按 `maxRank` 截断，不补行、不重排。`observedAt` 为 Unix 秒。该端点使用公开 Haneoka game-records API（`ARENA_LOOKUP_BASE`，默认 `https://haneoka.org`；置空可关闭）按 `profileId` 定位本人行并读取附近窗口，**不调用私有 `ArenaMyRank`**、不需要游戏账号会话，也不从存档推算排名。`ARENA_LOOKUP_BASE` 为空时返回 `503 arena_lookup_disabled`；本人未上榜返回 `404 arena_player_not_found`；上游不可用返回 `503 arena_lookup_unavailable`，上游响应格式异常返回 `502 arena_lookup_invalid_response`；不向调用方透传上游错误文本。
+`ranking` 按名次升序排列，始终包含请求的本人条目（`isSelf: true`）；窗口按 `maxRank` 截断，不补行、不重排。`observedAt` 为 Unix 秒。该端点使用公开 Haneoka game-records API（`ARENA_LOOKUP_BASE`，默认 `https://haneoka.org`；置空可关闭）按 `profileId` 定位本人行并读取附近窗口，**不调用私有 `ArenaMyRank`**、不需要游戏账号会话，也不从存档推算排名。`ARENA_LOOKUP_BASE` 为空时返回 `503 arena_lookup_disabled`；本人未上榜返回 `404 arena_player_not_found`；上游不可用返回 `503 arena_lookup_unavailable`，上游限流返回 `429 arena_lookup_rate_limited`（可附 `Retry-After`），超时返回 `504 arena_lookup_timeout`，上游响应格式异常返回 `502 arena_lookup_invalid_response`；不向调用方透传上游错误文本。
 
 歌曲/公开 Arena 排行接口都要求 `CLOUD_API_KEY` Bearer 鉴权（缺失或无效返回 `401`），通过现有 upstream Router 查询 gateway/Open Platform，不依赖 `RANKING_BASE`，不提供私有 `ArenaMyRank` 会话查询。区服归一化后校验为 `tw`、`jp`、`en` 或 `kr`；参数非法返回 `400 invalid_request`。成功且非空的原始 JSON 使用 `CACHE_TTL_EVENT`（默认 `30s`）缓存；歌曲缓存键包含区服与 musicID，竞技场键包含区服、seasonID、起止名次和 bandId 是否提供及其值。上游错误不缓存，沿用通用的 `404`、`429`（可附 `Retry-After`）、`502`、`503`、`504` 错误映射；hybrid 模式的重试回退与熔断行为同其他公开查询。
 
@@ -156,7 +156,7 @@
 
 ### `GET /v1/circles/{region}/search?name={name}`
 
-按名称搜索圈子的原始 JSON。`name` 去除首尾空白后必须非空、不超过 100 个字符，且不能包含 `/`、`\r` 或 `\n`，否则返回 `400 invalid_request`；转发上游时名称按 URL 路径段转义。结果使用 `CACHE_TTL_EVENT`（默认 `30s`）缓存，缓存键为 `circle-search:<region>:<name>`（去空白后的名称）。上游路径：gateway `/v1/{region}/circles/search/{escapedName}`，Open Platform `moenotes/{region}/circles/search/{escapedName}`。
+按名称搜索圈子的原始 JSON。`name` 去除首尾空白后必须非空、不超过 100 个字符，且不能包含 `/`、`\r` 或 `\n`，也不能是 `.` 或 `..`（避免形成上游 URL 点路径段），否则返回 `400 invalid_request`；转发上游时名称按 URL 路径段转义。结果使用 `CACHE_TTL_EVENT`（默认 `30s`）缓存，缓存键为 `circle-search:<region>:<name>`（去空白后的名称）。上游路径：gateway `/v1/{region}/circles/search/{escapedName}`，Open Platform `moenotes/{region}/circles/search/{escapedName}`。
 
 ### `GET /v1/event/{region}/{eventId}/deck/{playerId}`
 
@@ -197,7 +197,7 @@
 | `POST` | `/v1/ranking/events/sync` | `/v1/admin/events/import`（使用 `RANKING_ADMIN_KEY`） | — |
 
 - **`status`**：`upcoming` / `ongoing` / `ended` / `all`；`limit` 1–100（默认 20）。
-- **`step`**：`raw` / `5m` / `1h` / `1d`；`from`/`to` 接受 Unix 秒或 RFC3339；单次查询窗口上限 400 天。所有 `step` 都限制响应体积：每档最多 5000 点、所有档位合计最多 20000 点（每档上限随档位数收紧；超过时按等间隔抽稀并保留最新点，返回 `downsampled:true`）。
+- **`step`**：`raw` / `5m` / `1h` / `1d`；`from`/`to` 接受 Unix 秒或 RFC3339；单次查询窗口上限 400 天。所有 `step` 都限制响应体积：每档最多 5000 点、所有档位合计最多 20000 点（每档上限随档位数收紧；超过时按等间隔抽稀并保留最新点，返回 `downsampled:true`）。服务端按 SQLite 行流式聚合/抽稀，只保留每档抽稀后的少量点，不会把长窗口的全部原始样本载入内存。
 - **关键语义**：
   - `line.tiers[].missing=true` 表示暂无样本（`score: null`），不以邻近档位替代。
   - `stale=true` 条件：`now - lastSuccessAt > max(3 × interval, 180s)`。
@@ -278,7 +278,7 @@ X-BDON-Audience: private
 X-BDON-Platform: qq                 # 数值 QQ 发送者使用稳定平台键；旧客户端仍接受 bot:<28位十六进制>
 X-BDON-Sender: <发送者ID>
 X-BDON-Region: tw|jp|en|kr    # 仅 GET /v1/deck/jobs/{jobId} 可省略
-X-BDON-Audience: private      # 导入/进度/库存仅 private；save-access 与组卡接口允许 private 或 group
+X-BDON-Audience: private      # 导入/库存仅 private；save-access、progression 与组卡接口允许 private 或 group
 ```
 
 - **私聊专属**：`POST /v1/saves/import`、`GET /v1/inventory/{bindingId}` 要求 `X-BDON-Audience: private`；群聊或 `public` 一律返回 `403 proof_required`。
