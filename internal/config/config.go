@@ -105,6 +105,16 @@ type Config struct {
 
 func Load() (Config, error) {
 	_ = godotenv.Load()
+	for _, key := range durationEnvKeys {
+		raw := env(key, "")
+		if raw == "" {
+			continue
+		}
+		value, err := parseDurationValue(raw)
+		if err != nil || value < 0 {
+			return Config{}, fmt.Errorf("%s must be a non-negative duration (got %q)", key, raw)
+		}
+	}
 
 	cfg := Config{
 		ListenAddr:                    env("LISTEN_ADDR", ":8081"),
@@ -311,19 +321,35 @@ func overrideRPS(key string, fallback float64) (float64, error) {
 	return v, nil
 }
 
+var durationEnvKeys = []string{
+	"UPSTREAM_TIMEOUT",
+	"CACHE_TTL_PROFILE", "CACHE_TTL_EVENT", "CACHE_TTL_GACHA", "CACHE_TTL_ANNOUNCEMENT", "CACHE_TTL_CARD",
+	"ARENA_LOOKUP_TIMEOUT",
+	"RANKING_CLIENT_TIMEOUT", "RANKING_CACHE_TTL_LINE", "RANKING_CACHE_TTL_HISTORY",
+	"RANKING_CACHE_TTL_PREDICT", "RANKING_CACHE_TTL_EVENTS",
+	"OWNER_VERIFIER_TIMEOUT", "BINDING_LINK_COOLDOWN", "DECK_JOB_TTL",
+}
+
+func parseDurationValue(raw string) (time.Duration, error) {
+	if seconds, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if seconds > math.MaxInt64/int64(time.Second) || seconds < math.MinInt64/int64(time.Second) {
+			return 0, fmt.Errorf("duration overflows")
+		}
+		return time.Duration(seconds) * time.Second, nil
+	}
+	return time.ParseDuration(raw)
+}
+
 func envDuration(key string, fallback time.Duration) time.Duration {
 	raw := env(key, "")
 	if raw == "" {
 		return fallback
 	}
-	if seconds, err := strconv.Atoi(raw); err == nil {
-		return time.Duration(seconds) * time.Second
-	}
-	v, err := time.ParseDuration(raw)
-	if err != nil {
+	value, err := parseDurationValue(raw)
+	if err != nil || value < 0 {
 		return fallback
 	}
-	return v
+	return value
 }
 
 func envBool(key string, fallback bool) bool {

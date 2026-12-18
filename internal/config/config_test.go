@@ -147,6 +147,30 @@ func TestRankingConfig(t *testing.T) {
 	}
 }
 
+func TestDurationConfigRejectsInvalidValues(t *testing.T) {
+	for _, test := range []struct {
+		key, value string
+	}{
+		{"CACHE_TTL_PROFILE", "-1s"},
+		{"UPSTREAM_TIMEOUT", "abc"},
+		{"CACHE_TTL_EVENT", "999999999999999999999s"},
+		{"BINDING_LINK_COOLDOWN", "-5"},
+	} {
+		t.Run(test.key+"_"+test.value, func(t *testing.T) {
+			baseEnv(t)
+			t.Setenv(test.key, test.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected invalid %s=%q to fail startup", test.key, test.value)
+			}
+		})
+	}
+	baseEnv(t)
+	t.Setenv("CACHE_TTL_EVENT", "0")
+	if cfg, err := Load(); err != nil || cfg.CacheTTLEvent != 0 {
+		t.Fatalf("explicit zero TTL should remain accepted: cfg=%v err=%v", cfg.CacheTTLEvent, err)
+	}
+}
+
 func TestArenaLookupConfig(t *testing.T) {
 	baseEnv(t)
 	cfg, err := Load()
