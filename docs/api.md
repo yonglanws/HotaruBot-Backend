@@ -197,11 +197,12 @@
 | `POST` | `/v1/ranking/events/sync` | `/v1/admin/events/import`（使用 `RANKING_ADMIN_KEY`） | — |
 
 - **`status`**：`upcoming` / `ongoing` / `ended` / `all`；`limit` 1–100（默认 20）。
-- **`step`**：`raw` / `5m` / `1h` / `1d`；`from`/`to` 接受 Unix 秒或 RFC3339；单次查询窗口上限 400 天。所有 `step` 都限制响应体积：每档最多 5000 点、所有档位合计最多 20000 点（每档上限随档位数收紧；超过时按等间隔抽稀并保留最新点，返回 `downsampled:true`）。服务端按 SQLite 行流式聚合/抽稀，只保留每档抽稀后的少量点，不会把长窗口的全部原始样本载入内存。
+- **`step`**：`raw` / `5m` / `1h` / `1d`；`from`/`to` 接受 Unix 秒或 RFC3339；单次查询窗口上限 400 天。所有 `step` 都限制响应体积：每档最多 5000 点、所有档位合计最多 20000 点（每档上限随档位数收紧；超过时按等间隔抽稀并保留最新点，返回 `downsampled:true`）。服务端按 SQLite 行流式聚合/抽稀样本，并用 SQL 聚合 coverage 桶、流式扫描成功 poll 计算断档；`gaps` 最多返回前 4096 段，超出时返回 `gapsTruncated:true`，不会把长窗口的全部原始样本或 poll log 载入内存。
 - **关键语义**：
   - `line.tiers[].missing=true` 表示暂无样本（`score: null`），不以邻近档位替代。
   - `stale=true` 条件：`now - lastSuccessAt > max(3 × interval, 180s)`。
   - `history.gaps` 仅统计 `ranking_poll_log` 中的采样断档。
+  - `history.gapsTruncated=true` 表示断档段数超过 4096，已按时间顺序保留前 4096 段；`coverage` 仍按完整窗口计算。
 
 ---
 

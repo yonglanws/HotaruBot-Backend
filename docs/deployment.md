@@ -113,7 +113,7 @@ RANKING_CACHE_TTL_EVENTS=300s
 ```
 
 - 默认采样限速 `RANKING_MAX_RPS=0.25`，在 `gateway` 模式下为共用游戏账号的用户实时查询留出约 75% 余量；若走 `openplatform` 且开启多区采样，建议保持 `180s`–`300s` 低频间隔。
-- 管理员可在前端执行 `同步榜线活动` 导入活动日历，也可调用 `POST /v1/admin/sampling/{region}/{eventID}` 手动 `start`/`stop` 采样。
+- 管理员可在前端执行 `同步榜线活动` 导入活动日历，也可调用 `POST /v1/admin/sampling/{region}/{eventID}` 手动 `start`/`stop` 采样（`start` 可带 `intervalSeconds`，范围 0–86400，0 表示沿用当前/默认间隔）。
 
 ### 步骤 5：配置前端 AstrBot 插件并验证
 
