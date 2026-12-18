@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -193,6 +194,16 @@ func TestProfileParsesAndCaches(t *testing.T) {
 	}
 	if fake.profileHits != 1 {
 		t.Fatalf("profile should be cached, upstream hits=%d", fake.profileHits)
+	}
+}
+
+func TestProfileRejectsMismatchedProfileID(t *testing.T) {
+	fake := &fakeProvider{profileJSON: []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111116","name":"Other"}}`)}
+	svc, _ := newTestService(t, fake)
+	_, err := svc.Profile(context.Background(), "tw", "21111111111")
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) || upstreamErr.Status != http.StatusBadGateway || upstreamErr.Code != "protocol" {
+		t.Fatalf("mismatched profile = %v, want 502 protocol", err)
 	}
 }
 

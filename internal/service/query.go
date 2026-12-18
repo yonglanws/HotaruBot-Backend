@@ -452,6 +452,11 @@ func parseProfile(payload []byte, region, profileID string) (model.Profile, erro
 	if body.ProfileID == "" && body.ID == "" && body.Name == "" {
 		return model.Profile{}, &upstream.Error{Status: 404, Code: "not_found", Message: "profile not found or not public", Upstream: "upstream"}
 	}
+	if body.ProfileID != "" && strings.TrimSpace(body.ProfileID) != profileID {
+		// A cache entry keyed by one profile ID must never hold another
+		// profile's metadata; treat a mismatched response as malformed.
+		return model.Profile{}, &upstream.Error{Status: 502, Code: "protocol", Message: "profile response does not match the requested profile", Upstream: "upstream"}
+	}
 	playerID := body.ID
 	if playerID == "" {
 		playerID = profileID
