@@ -46,6 +46,9 @@ func (s *Service) CreateDeckJob(ctx context.Context, bindingID, eventID, songID 
 	if err := json.Unmarshal(goal, &probe); err != nil {
 		return model.DeckJob{}, &ValidationError{Field: "goal", Message: "must be valid JSON"}
 	}
+	if _, ok := probe.(map[string]any); !ok {
+		return model.DeckJob{}, &ValidationError{Field: "goal", Message: "must be a JSON object"}
+	}
 	snapshot := state.snapshot
 	if state.stale {
 		snapshot, err = s.importSaveSingleflight(ctx, state, true)

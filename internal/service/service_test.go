@@ -361,6 +361,31 @@ func TestDeckJobWithoutWorker(t *testing.T) {
 	}
 }
 
+func TestDeckJobRejectsNonObjectGoal(t *testing.T) {
+	fake := &fakeProvider{
+		profileJSON: []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111111","name":"Test"}}`),
+		saveGzip: gzipJSON(t, map[string]any{
+			"_player": map[string]any{"_profileId": 21111111111, "_memberCards": []any{}},
+		}),
+	}
+	svc := newTestServiceWithConfig(t, testConfig(t), fake, fixtureGrant("21111111111", "21111111111"))
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	binding, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", "21111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ImportSave(ctx, binding.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, goal := range []json.RawMessage{json.RawMessage(`[]`), json.RawMessage(`"score"`), json.RawMessage(`null`), json.RawMessage(`12`)} {
+		_, err := svc.CreateDeckJob(ctx, binding.ID, 42, 7, "expert", goal)
+		var validation *ValidationError
+		if !errors.As(err, &validation) || validation.Field != "goal" {
+			t.Fatalf("goal %s: err = %v, want goal validation error", goal, err)
+		}
+	}
+}
+
 func TestDeckJobWithWorker(t *testing.T) {
 	fake := &fakeProvider{
 		profileJSON: []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111111","name":"Test"}}`),
