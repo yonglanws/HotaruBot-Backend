@@ -72,6 +72,7 @@ cd deploy
 cp .env.example .env
 # 编辑 .env，填写 CLOUD_API_KEY、CLOUD_ADMIN_KEY、MOENOTES_API_KEY、
 # OPEN_PLATFORM_APP_KEY、OPEN_PLATFORM_CLIENT_ID、HANEOKA_WORKER_TOKEN 等
+# 模板中的 change-me / sm_live_xxxx 占位符会在启动时被拒绝，必须替换为真实随机值
 # 组卡引擎默认使用 https://bdon.moe/ournotes-deck-engine/runtime.json，可用
 # OURNOTES_DECK_RUNTIME_URL 覆盖；本地可用 worker/scripts/build-ournotes-engine.mjs 构建
 # 设置 OPEN_PLATFORM_INVITE=https://bdon.moe/account（旧模板的控制台地址会归一化）
@@ -82,13 +83,13 @@ curl -s http://127.0.0.1:8081/healthz
 curl -s http://127.0.0.1:8081/readyz
 ```
 
-> 若需启用榜线历史曲线，请另行参照 [docs/deployment.md](docs/deployment.md#3-部署-moenotes-ranking可选) 配置 `deploy/ranking.env` 并启动 `moenotes-ranking`。
+> 若需启用榜线历史曲线，可使用可选 Compose profile（`docker compose --profile ranking up -d --build`），详见 [docs/deployment.md](docs/deployment.md) 步骤 4；独立运行 `moenotes-ranking` 时配置 `deploy/ranking.env`。
 
 ### 3. 连接前端插件
 
 在 AstrBot WebUI 的 `astrbot_plugin_bdon` 配置中填写：
 
-- `cloud_base`：`http://127.0.0.1:8081`（跨机填写内网 IP）
+- `cloud_base`：同机部署填 `http://127.0.0.1:8081`。Compose 默认只把 8081 发布到宿主回环地址 `127.0.0.1`，**跨机直连不生效**；确需跨机时在 `deploy/.env` 设置 `CLOUD_BIND_ADDR=<可信内网 IP>`、重启 cloud，并配置主机防火墙只允许 AstrBot 主机访问该端口（不要在公网或 `0.0.0.0` 上暴露）。
 - `cloud_api_key`：与后端 `.env` 中的 `CLOUD_API_KEY` 一致
 - `moenotes_client_id`：可选（后端已配置 `OPEN_PLATFORM_CLIENT_ID` 时前端可自动获取邀请链接）
 
@@ -109,7 +110,7 @@ curl -s http://127.0.0.1:8081/readyz
 - **保护上游配额**：`moenotes-api` 单游戏账号仅支持约 `1 req/s`。共享数据（榜线、卡池、公告、组卡目录）全部经由 L1/L2 缓存与 `singleflight` 合并回源，可按需开启 `UPSTREAM_RPS` / `GATEWAY_RPS` 限流。
 - **敏感存档保护**：原始 `_player` 仅在内存中解析与校验，以 AES-256-GCM 密文落入 SQLite，绝不落盘明文或打入日志。请务必同时备份 `ournotes.db` 与 `save.key`。
 - **属主核验分离**：聊天公开绑定（`bindings`）与开放平台授权（`saves:read`）均不直接证明聊天发送者拥有该游戏存档。私有接口要求 `SaveOwnerVerifier`：`OWNER_VERIFIER_MODE=starmoe` 时，私聊发起一次性配对链接，用户在 MoeNotes 账号页选择自己的存档并输入确认码，云端按聊天身份伪名向 StarMoe 核验归属后自动绑定并导入；默认 `disabled` 或未配置凭据时，私有接口返回 `503 owner_verifier_unavailable` / `403 proof_required`，只开放公开查询。
-- **组卡引擎许可与署名**：`worker/` 封装代码使用 MIT 许可；运行时使用的 [StarMoe-org/ournotes-deck](https://github.com/StarMoe-org/ournotes-deck) 引擎采用 **MIT OR Apache-2.0** 双许可（许可证文本见 `worker/LICENSE-MIT`、`worker/LICENSE-APACHE`），组卡结果固定附带来源署名：
+- **组卡引擎许可与署名**：`worker/` 封装代码使用 MIT 许可（`worker/LICENSE`，与根 `LICENSE` 相同）；运行时使用的 [StarMoe-org/ournotes-deck](https://github.com/StarMoe-org/ournotes-deck) 引擎采用 **MIT OR Apache-2.0** 双许可（许可证文本见 `worker/LICENSE-MIT`、`worker/LICENSE-APACHE`），组卡结果固定附带来源署名：
   `Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck`
 
 ## 开发与校验

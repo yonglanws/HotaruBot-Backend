@@ -1,3 +1,7 @@
+.git
+.env
+.env.*
+*.env
 data/
 .engine-src/
 .engine-target/
@@ -5,3 +9,4 @@ engine/
 test/
 node_modules/
 *.log
+*.zip

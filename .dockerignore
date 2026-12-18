@@ -1,14 +1,39 @@
+# The cloud Docker build context is the repository root. Keep secrets and
+# operator-managed deployment files out of the build context entirely.
 .git
 .gitignore
+.gitattributes
+.github
+.zcode
 .venv
 .toolchain
 .pytest_cache
 .ruff_cache
 __pycache__
-data
-worker/engine
-worker/.engine-src
-worker/.engine-target
-_refs
-node_modules
+*.pyc
+*.log
 *.zip
+node_modules
+
+# Not needed by the cloud build; deploy/ contains .env, credentials-like config
+# and runtime data on operator machines, so never send it to the daemon.
+deploy
+worker
+docs
+tmp
+bin
+data
+accounts
+integration
+scripts
+
+# Defense in depth: never include environment or credential files even if a
+# future change keeps one of the directories above in the context.
+.env
+.env.*
+**/.env
+**/.env.*
+**/*.env
+!**/*.env.example
+*.pem
+*.key

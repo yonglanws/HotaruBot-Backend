@@ -96,7 +96,7 @@ cd worker
 OURNOTES_DECK_RUNTIME_URL="file:///absolute/path/to/worker/engine/runtime.json" \
 MUSIC_DATA_INTL="file:///absolute/path/to/worker/engine/dataset/intl" \
 MUSIC_DATA_JP="file:///absolute/path/to/worker/engine/dataset/jp" \
-WORKER_TOKEN=change-me DATA_DIR=./data node src/server.mjs
+WORKER_TOKEN=local-dev-token DATA_DIR=./data node src/server.mjs
 ```
 
 > 需要更新数据集时重新运行 `build-live-dataset.mjs` 并替换部署目录下的 `engine/dataset/{intl,jp}`，
@@ -106,7 +106,7 @@ WORKER_TOKEN=change-me DATA_DIR=./data node src/server.mjs
 
 ```bash
 cd worker
-WORKER_TOKEN=change-me DATA_DIR=./data node src/server.mjs
+WORKER_TOKEN=local-dev-token DATA_DIR=./data node src/server.mjs
 ```
 
 默认从 `https://bdon.moe/ournotes-deck-engine/runtime.json` 下载引擎运行时清单；
@@ -154,7 +154,7 @@ node --test "test/*.test.mjs"
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `LISTEN_ADDR` | `:8082` | 监听地址 |
-| `WORKER_TOKEN` | 空 | Bearer Token；为空时拒绝 `/v1/*` |
+| `WORKER_TOKEN` | 空 | Bearer Token；为空时拒绝 `/v1/*`；模板占位符（如 `change-me...`、`sm_live_xxxx...`）会阻止启动 |
 | `ALLOW_UNAUTHENTICATED` | `0` | 本地调试可设为 `1` 跳过 Bearer 校验 |
 | `DATA_DIR` | `./data` | 引擎与数据集缓存目录 |
 | `WORKER_DATASETS` | `intl,jp` | 加载的数据集；只跑国际/繁中服可设为 `intl` 节省内存 |
@@ -175,7 +175,7 @@ node --test "test/*.test.mjs"
 
 ## 5. 许可证与署名
 
-- 本目录封装代码采用 **MIT** 许可（见仓库根 `LICENSE`）。
+- 本目录封装代码采用 **MIT** 许可（见 `worker/LICENSE`，与仓库根 `LICENSE` 相同；容器镜像会同时携带）。
 - 运行时使用的 [StarMoe-org/ournotes-deck](https://github.com/StarMoe-org/ournotes-deck) 引擎采用
   **MIT OR Apache-2.0** 双许可；上游许可证文本随仓库放在 `worker/LICENSE-MIT` 与
   `worker/LICENSE-APACHE`，运行时包也会复制两份许可证。

@@ -4,7 +4,7 @@ services:
   # Self-hosted game query gateway. It needs outbound HTTPS to the game
   # servers and a real game account; it never needs a public inbound port.
   moenotes-api:
-    image: ghcr.io/starmoe-org/moenotes-api:0.1.0-alpha.12
+    image: ghcr.io/starmoe-org/moenotes-api:0.1.0-alpha.12@sha256:8a4a89a8a9ccca0dbb2f6f2a4d82a49f9309cd91a962f7ffb8400f0c0979984e
     restart: unless-stopped
     environment:
       MOENOTES_CONFIG: /var/lib/moenotes/config.toml
@@ -25,7 +25,7 @@ services:
     restart: unless-stopped
     env_file: .env
     ports:
-      - "127.0.0.1:8081:8081"
+      - "${CLOUD_BIND_ADDR:-127.0.0.1}:8081:8081"
     volumes:
       - ./data/cloud:/data
     depends_on:
@@ -68,6 +68,10 @@ services:
       - "127.0.0.1:8082:8082"
     volumes:
       - ./data/haneoka:/data
+      # Local engine/dataset bundles built by worker/scripts/*.mjs are loaded
+      # from /app/engine (for example file:///app/engine/runtime.json and
+      # file:///app/engine/dataset/intl); never baked into the image.
+      - ../worker/engine:/app/engine:ro
     healthcheck:
       test:
         - CMD
@@ -78,6 +82,47 @@ services:
       timeout: 5s
       retries: 20
       start_period: 120s
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [internal]
+
+  # Optional ranking history service. Enable with:
+  #   docker compose --profile ranking up -d --build moenotes-ranking
+  # cloud reaches it as http://moenotes-ranking:8083 when RANKING_BASE is set.
+  moenotes-ranking:
+    profiles: ["ranking"]
+    build:
+      context: ..
+      dockerfile: Dockerfile.ranking
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      RANKING_LISTEN_ADDR: ":8083"
+      RANKING_DATA_DIR: /data
+      RANKING_DB_PATH: /data/ranking.db
+      RANKING_GATEWAY_BASE: http://moenotes-api:8080
+      RANKING_GATEWAY_KEY: ${MOENOTES_API_KEY:-}
+      RANKING_OPEN_PLATFORM_KEY: ${OPEN_PLATFORM_APP_KEY:-}
+      RANKING_UPSTREAM_MODE: ${RANKING_UPSTREAM_MODE:-gateway}
+      RANKING_MAX_RPS: ${RANKING_MAX_RPS:-0.25}
+      RANKING_SAMPLE_WORKERS: ${RANKING_SAMPLE_WORKERS:-2}
+      RANKING_TIMEOUT: ${RANKING_TIMEOUT:-10s}
+      RANKING_RETRY_MAX: ${RANKING_RETRY_MAX:-3}
+      RANKING_HEARTBEAT: ${RANKING_HEARTBEAT:-30m}
+      RANKING_LOG_LEVEL: ${RANKING_LOG_LEVEL:-info}
+    ports:
+      - "127.0.0.1:8083:8083"
+    volumes:
+      - ./data/ranking:/data
+    depends_on:
+      moenotes-api:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8083/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     networks: [internal]
