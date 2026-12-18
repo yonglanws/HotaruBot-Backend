@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -221,5 +222,75 @@ func TestHTTPSaveOwnerVerifierMaps401And429AndIgnoresCallerDeadline(t *testing.T
 	}
 	if calls.Load() != before+1 {
 		t.Fatalf("expected one live call, got %d", calls.Load()-before)
+	}
+}
+
+func TestHTTPSaveOwnerVerifierIgnoresStaleInFlightResponses(t *testing.T) {
+	subject := model.SaveOwnerSubject{
+		AppID: "app_1", Platform: fixtureBot, Sender: "u1", Region: "tw", ProfileID: "21111111111",
+	}
+	var calls atomic.Int32
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseFirst) })
+	defer release()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			close(firstStarted)
+			<-releaseFirst
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"verified": true, "downloadAccountId": "dl-55", "proofVersion": "pv-1", "uploadedAt": 1,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	cfg := config.Config{
+		OwnerVerifierMode: "http", OwnerVerifierBase: server.URL,
+		OwnerVerifierPath: "/verify", OwnerVerifierToken: "token",
+	}
+	raw, err := NewSaveOwnerVerifier(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := raw.(*httpSaveOwnerVerifier)
+	v.threshold = 1
+	v.cooldown = time.Hour
+
+	firstResult := make(chan error, 1)
+	go func() {
+		_, err := v.VerifySaveOwner(context.Background(), subject)
+		firstResult <- err
+	}()
+	<-firstStarted
+	if _, err := v.VerifySaveOwner(context.Background(), subject); !errors.Is(err, ErrOwnerVerifierUnavailable) {
+		t.Fatalf("failure call = %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls after opening failure = %d, want 2", calls.Load())
+	}
+	if _, err := v.VerifySaveOwner(context.Background(), subject); !errors.Is(err, ErrOwnerVerifierUnavailable) {
+		t.Fatalf("open circuit call = %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("open circuit reached upstream: calls=%d", calls.Load())
+	}
+
+	release()
+	select {
+	case err := <-firstResult:
+		if err != nil {
+			t.Fatalf("in-flight success = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("in-flight request did not finish")
+	}
+	if _, err := v.VerifySaveOwner(context.Background(), subject); !errors.Is(err, ErrOwnerVerifierUnavailable) {
+		t.Fatalf("post-stale call = %v, want open circuit", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("stale in-flight success reset the cooldown: calls=%d, want 2", calls.Load())
 	}
 }

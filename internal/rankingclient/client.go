@@ -39,10 +39,11 @@ type Client struct {
 	adminKey string
 	http     *http.Client
 
-	mu        sync.Mutex
-	failures  int
-	openUntil time.Time
-	halfOpen  bool
+	mu         sync.Mutex
+	failures   int
+	openUntil  time.Time
+	halfOpen   bool
+	generation uint64
 
 	requests     atomic.Uint64
 	errors       atomic.Uint64
@@ -111,7 +112,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	if !c.Configured() {
 		return nil, ErrDisabled
 	}
-	probe, allowed := c.allow()
+	probe, allowed, generation := c.allow()
 	if !allowed {
 		c.circuitSkips.Add(1)
 		return nil, &upstream.Error{
@@ -125,20 +126,22 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	payload, err := c.call(ctx, method, path, query, body, admin)
 	if localErr := ctx.Err(); localErr != nil {
 		if probe {
-			c.releaseProbe()
+			c.releaseProbe(generation)
 		}
 		return nil, localErr
 	}
 	if err != nil {
 		c.errors.Add(1)
 	}
-	c.record(err, probe)
+	c.record(err, probe, generation)
 	return payload, err
 }
 
-func (c *Client) releaseProbe() {
+func (c *Client) releaseProbe(generation uint64) {
 	c.mu.Lock()
-	c.halfOpen = false
+	if generation == c.generation {
+		c.halfOpen = false
+	}
 	c.mu.Unlock()
 }
 
@@ -276,25 +279,31 @@ func parseRetryAfter(raw string) time.Duration {
 	return 0
 }
 
-func (c *Client) allow() (probe bool, ok bool) {
+func (c *Client) allow() (probe bool, ok bool, generation uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	generation = c.generation
 	if c.openUntil.IsZero() {
-		return false, true
+		return false, true, generation
 	}
 	if time.Now().Before(c.openUntil) {
-		return false, false
+		return false, false, generation
 	}
 	if c.halfOpen {
-		return false, false
+		return false, false, generation
 	}
 	c.halfOpen = true
-	return true, true
+	return true, true, generation
 }
 
-func (c *Client) record(err error, probe bool) {
+func (c *Client) record(err error, probe bool, generation uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// A slow response admitted before the breaker opened must not reset or
+	// extend the active cooldown.
+	if generation != c.generation {
+		return
+	}
 	if probe {
 		c.halfOpen = false
 	}
@@ -330,6 +339,7 @@ func (c *Client) record(err error, probe bool) {
 	if probe || c.failures >= breakerFailures {
 		c.openUntil = time.Now().Add(breakerCooldown)
 		c.failures = 0
+		c.generation++
 	}
 }
 

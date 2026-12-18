@@ -163,12 +163,13 @@ type httpSaveOwnerVerifier struct {
 	token      string
 	client     *http.Client
 
-	mu        sync.Mutex
-	threshold int
-	cooldown  time.Duration
-	failures  int
-	openUntil time.Time
-	halfOpen  bool
+	mu         sync.Mutex
+	threshold  int
+	cooldown   time.Duration
+	failures   int
+	openUntil  time.Time
+	halfOpen   bool
+	generation uint64
 }
 
 type verifyOwnerRequest struct {
@@ -202,25 +203,31 @@ func validSaveVersion(value string) bool {
 	return true
 }
 
-func (v *httpSaveOwnerVerifier) allow(now time.Time) (probe bool, ok bool) {
+func (v *httpSaveOwnerVerifier) allow(now time.Time) (probe bool, ok bool, generation uint64) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	generation = v.generation
 	if v.openUntil.IsZero() {
-		return false, true
+		return false, true, generation
 	}
 	if now.Before(v.openUntil) {
-		return false, false
+		return false, false, generation
 	}
 	if v.halfOpen {
-		return false, false
+		return false, false, generation
 	}
 	v.halfOpen = true
-	return true, true
+	return true, true, generation
 }
 
-func (v *httpSaveOwnerVerifier) record(probe bool, transientFailure bool, now time.Time) {
+func (v *httpSaveOwnerVerifier) record(probe bool, transientFailure bool, now time.Time, generation uint64) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	// Responses from requests admitted before the circuit opened must not
+	// close or extend the current cooldown.
+	if generation != v.generation {
+		return
+	}
 	if probe {
 		v.halfOpen = false
 	}
@@ -233,6 +240,7 @@ func (v *httpSaveOwnerVerifier) record(probe bool, transientFailure bool, now ti
 	if probe || v.failures >= v.threshold {
 		v.openUntil = now.Add(v.cooldown)
 		v.failures = 0
+		v.generation++
 	}
 }
 
@@ -250,7 +258,7 @@ func (v *httpSaveOwnerVerifier) VerifySaveOwner(ctx context.Context, subject mod
 			return model.SaveOwnerGrant{}, ErrProofRequired
 		}
 	}
-	probe, allowed := v.allow(time.Now())
+	probe, allowed, generation := v.allow(time.Now())
 	if !allowed {
 		return model.SaveOwnerGrant{}, ErrOwnerVerifierUnavailable
 	}
@@ -259,7 +267,9 @@ func (v *httpSaveOwnerVerifier) VerifySaveOwner(ctx context.Context, subject mod
 	if err != nil && (errors.Is(err, context.Canceled) || ctx.Err() != nil) {
 		if probe {
 			v.mu.Lock()
-			v.halfOpen = false
+			if generation == v.generation {
+				v.halfOpen = false
+			}
 			v.mu.Unlock()
 		}
 		if cause := ctx.Err(); cause != nil {
@@ -267,7 +277,7 @@ func (v *httpSaveOwnerVerifier) VerifySaveOwner(ctx context.Context, subject mod
 		}
 		return model.SaveOwnerGrant{}, context.Canceled
 	}
-	v.record(probe, transientFailure, time.Now())
+	v.record(probe, transientFailure, time.Now(), generation)
 	return grant, err
 }
 

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -340,5 +341,65 @@ func TestRankingClientDoesNotFollowRedirects(t *testing.T) {
 	}
 	if redirected.Load() != 0 {
 		t.Fatalf("ranking client followed redirect and forwarded bearer: hits=%d", redirected.Load())
+	}
+}
+
+func TestRankingClientIgnoresStaleInFlightResponses(t *testing.T) {
+	var calls atomic.Int32
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseFirst) })
+	defer release()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			close(firstStarted)
+			<-releaseFirst
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	client := New(server.URL, "key", "", 5*time.Second)
+	firstResult := make(chan error, 1)
+	go func() {
+		_, err := client.Get(context.Background(), "/v1/events/tw", nil)
+		firstResult <- err
+	}()
+	<-firstStarted
+	for i := 0; i < 3; i++ {
+		if _, err := client.Get(context.Background(), "/v1/events/tw", nil); err == nil {
+			t.Fatalf("failure call %d unexpectedly succeeded", i+1)
+		}
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("calls after opening failures = %d, want 4", calls.Load())
+	}
+	var upstreamErr *upstream.Error
+	if _, err := client.Get(context.Background(), "/v1/events/tw", nil); !errors.As(err, &upstreamErr) ||
+		upstreamErr.Status != http.StatusServiceUnavailable || upstreamErr.Code != "ranking_unavailable" {
+		t.Fatalf("open circuit call = %v, want 503 ranking_unavailable", err)
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("open circuit reached upstream: calls=%d", calls.Load())
+	}
+
+	release()
+	select {
+	case err := <-firstResult:
+		if err != nil {
+			t.Fatalf("in-flight success = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("in-flight request did not finish")
+	}
+	if _, err := client.Get(context.Background(), "/v1/events/tw", nil); !errors.As(err, &upstreamErr) ||
+		upstreamErr.Status != http.StatusServiceUnavailable || upstreamErr.Code != "ranking_unavailable" {
+		t.Fatalf("post-stale call = %v, want open circuit", err)
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("stale in-flight success reset the cooldown: calls=%d, want 4", calls.Load())
 	}
 }
