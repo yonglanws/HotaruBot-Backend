@@ -188,55 +188,52 @@ func (s *Service) BindingLinkStatus(ctx context.Context, ticket string) (model.B
 		return expired, context.Canceled
 	}
 	defer s.flightWG.Done()
-	ch := s.linkGroup.DoChan(digest, func() (any, error) {
-		flightCtx, cancel := context.WithTimeout(s.flightCtx, 90*time.Second)
-		defer cancel()
-		if reqID != "" {
-			flightCtx = WithRequestID(flightCtx, reqID)
-		}
-		flightCtx = WithRequestScope(flightCtx, scope)
-		link, err := s.store.BindingLink(flightCtx, scope, digest)
-		if errors.Is(err, store.ErrNotFound) || err == nil && link.State == "expired" {
-			return expired, nil
-		}
-		if err != nil {
-			return expired, err
-		}
-		if link.State == "completed" {
-			return link, nil
-		}
-		status, err := provider.SaveLinkStatus(flightCtx, s.cfg.OpenPlatformClientID, s.subjectForBindingLink(scope), ticket)
-		if err != nil {
-			return expired, privateDependencyError(err, "binding_link", http.StatusBadGateway)
-		}
-		switch status.State {
-		case "pending":
-			return model.BindingLink{State: "pending"}, nil
-		case "expired":
-			_ = s.store.ExpireBindingLink(flightCtx, scope, digest)
-			return expired, nil
-		case "approved":
-		default:
-			return expired, ErrOwnerVerifierUnavailable
-		}
-		results, err := s.processApprovedBindingLink(flightCtx, scope, digest, status.Accounts)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
+	flightKey := digest + "\x00" + scope.Platform + "\x00" + scope.Sender
+	val, err := s.linkFlights.do(ctx, s.flightCtx, flightKey, &s.flightWG,
+		func(parent context.Context) (any, error) {
+			flightCtx, cancel := context.WithTimeout(parent, 90*time.Second)
+			defer cancel()
+			if reqID != "" {
+				flightCtx = WithRequestID(flightCtx, reqID)
+			}
+			flightCtx = WithRequestScope(flightCtx, scope)
+			link, err := s.store.BindingLink(flightCtx, scope, digest)
+			if errors.Is(err, store.ErrNotFound) || err == nil && link.State == "expired" {
 				return expired, nil
 			}
-			return expired, err
-		}
-		return model.BindingLink{State: "completed", Results: results}, nil
-	})
-	select {
-	case <-ctx.Done():
-		return expired, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return expired, res.Err
-		}
-		return res.Val.(model.BindingLink), nil
+			if err != nil {
+				return expired, err
+			}
+			if link.State == "completed" {
+				return link, nil
+			}
+			status, err := provider.SaveLinkStatus(flightCtx, s.cfg.OpenPlatformClientID, s.subjectForBindingLink(scope), ticket)
+			if err != nil {
+				return expired, privateDependencyError(err, "binding_link", http.StatusBadGateway)
+			}
+			switch status.State {
+			case "pending":
+				return model.BindingLink{State: "pending"}, nil
+			case "expired":
+				_ = s.store.ExpireBindingLink(flightCtx, scope, digest)
+				return expired, nil
+			case "approved":
+			default:
+				return expired, ErrOwnerVerifierUnavailable
+			}
+			results, err := s.processApprovedBindingLink(flightCtx, scope, digest, status.Accounts)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return expired, nil
+				}
+				return expired, err
+			}
+			return model.BindingLink{State: "completed", Results: results}, nil
+		})
+	if err != nil {
+		return expired, err
 	}
+	return val.(model.BindingLink), nil
 }
 
 func (s *Service) processApprovedBindingLink(ctx context.Context, scope model.RequestScope, digest string, accounts []upstream.SaveLinkAccount) ([]model.BindingLinkResult, error) {

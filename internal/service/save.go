@@ -23,9 +23,11 @@ import (
 )
 
 const (
-	maxSaveGzipBytes = 8 << 20
-	maxSaveJSONBytes = 32 << 20
-	maxSummaryIDs    = 2000
+	maxSaveGzipBytes    = 8 << 20
+	maxSaveJSONBytes    = 32 << 20
+	maxSummaryIDs       = 2000
+	maxSummaryKeys      = 256
+	maxSummaryNameBytes = 256
 )
 
 var ErrSaveFormat = errors.New("save format is not valid")
@@ -254,37 +256,30 @@ func (s *Service) importSaveSingleflight(ctx context.Context, state authorizedSa
 		return model.SaveSnapshot{}, context.Canceled
 	}
 	defer s.flightWG.Done()
-	ch := s.importGroup.DoChan(key, func() (any, error) {
-		flightCtx, cancel := context.WithTimeout(s.flightCtx, 2*time.Minute)
-		defer cancel()
-		if hasScope {
-			flightCtx = WithRequestScope(flightCtx, scope)
-		}
-		if reqID != "" {
-			flightCtx = WithRequestID(flightCtx, reqID)
-		}
-		if err := check(flightCtx); err != nil {
-			return nil, err
-		}
-		blob, summary, downloadErr := s.downloadSave(flightCtx, snapshot)
-		// Recheck even on a failed download before returning information about it.
-		if err := check(flightCtx); err != nil {
-			return nil, err
-		}
-		if downloadErr != nil {
-			return nil, downloadErr
-		}
-		version, err := s.store.UpsertSaveImport(flightCtx, snapshot, state.currentVersion, blob, summary)
-		return version, hideStalePrivate(err)
-	})
-	var resVal any
-	var resErr error
-	select {
-	case <-ctx.Done():
-		return model.SaveSnapshot{}, ctx.Err()
-	case res := <-ch:
-		resVal, resErr = res.Val, res.Err
-	}
+	resVal, resErr := s.importFlights.do(ctx, s.flightCtx, key, &s.flightWG,
+		func(parent context.Context) (any, error) {
+			flightCtx, cancel := context.WithTimeout(parent, 2*time.Minute)
+			defer cancel()
+			if hasScope {
+				flightCtx = WithRequestScope(flightCtx, scope)
+			}
+			if reqID != "" {
+				flightCtx = WithRequestID(flightCtx, reqID)
+			}
+			if err := check(flightCtx); err != nil {
+				return nil, err
+			}
+			blob, summary, downloadErr := s.downloadSave(flightCtx, snapshot)
+			// Recheck even on a failed download before returning information about it.
+			if err := check(flightCtx); err != nil {
+				return nil, err
+			}
+			if downloadErr != nil {
+				return nil, downloadErr
+			}
+			version, err := s.store.UpsertSaveImport(flightCtx, snapshot, state.currentVersion, blob, summary)
+			return version, hideStalePrivate(err)
+		})
 	if resErr != nil {
 		return model.SaveSnapshot{}, resErr
 	}
@@ -365,18 +360,26 @@ func isPrivateTimeout(err error) bool {
 }
 
 func summarizePlayer(player map[string]any, region, profileID, saveServer, sha string, now time.Time) model.InventorySummary {
-	counts := make(map[string]int)
-	keys := make([]string, 0, len(player))
-	for key, value := range player {
+	keys := make([]string, 0, min(len(player), maxSummaryKeys))
+	for key := range player {
 		keys = append(keys, key)
-		if list, ok := value.([]any); ok {
+	}
+	sort.Strings(keys)
+	if len(keys) > maxSummaryKeys {
+		keys = keys[:maxSummaryKeys]
+	}
+	counts := make(map[string]int, len(keys))
+	for _, key := range keys {
+		if list, ok := player[key].([]any); ok {
 			counts[key] = len(list)
 		}
 	}
-	sort.Strings(keys)
 
 	accountID := scalarString(player["_profileId"])
 	name := scalarString(player["_name"])
+	if len(name) > maxSummaryNameBytes {
+		name = truncateUTF8(name, maxSummaryNameBytes)
+	}
 
 	memberList := firstList(player, "_memberCards", "memberCards", "_cards", "cards")
 	supportList := firstList(player, "_supportCards", "supportCards", "_supportCardList")

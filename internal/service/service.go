@@ -10,8 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/sync/singleflight"
-
 	"hotarubot-backend/ournotes-cloud/internal/cache"
 	"hotarubot-backend/ournotes-cloud/internal/config"
 	"hotarubot-backend/ournotes-cloud/internal/model"
@@ -89,8 +87,8 @@ type Service struct {
 	flightMu          sync.Mutex
 	flightClosed      bool
 	flightWG          sync.WaitGroup
-	importGroup       singleflight.Group
-	linkGroup         singleflight.Group
+	importFlights     sharedFlightGroup
+	linkFlights       sharedFlightGroup
 	bindingLinkLocks  keyedLocker
 	deckAdmissionLock keyedLocker
 	ownerVerifier     SaveOwnerVerifier

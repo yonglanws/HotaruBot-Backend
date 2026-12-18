@@ -358,6 +358,62 @@ func TestImportSaveSingleflightSurvivesFirstWaiterCancel(t *testing.T) {
 	}
 }
 
+func TestImportSaveFlightCancelsWhenLastWaiterLeaves(t *testing.T) {
+	const profileID = "21111111111"
+	_, digest := saveArchive(t, "CancelFlight", 101)
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	var startedOnce, canceledOnce sync.Once
+	fake := &fakeProvider{
+		profileJSON: []byte(`{"playerProfile":{"id":"public-player","name":"Public"}}`),
+		saveHook: func(ctx context.Context, _, _ string) ([]byte, error) {
+			startedOnce.Do(func() { close(started) })
+			<-ctx.Done()
+			canceledOnce.Do(func() { close(canceled) })
+			return nil, ctx.Err()
+		},
+	}
+	grant := fixtureGrant(profileID, "51")
+	grant.SaveVersion = digest
+	grant.UploadedAt = 1000
+	svc := newFixtureService(t, testConfig(t), fake, fixtureVerifierFunc(func(_ context.Context, subject model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+		if subject != grant.Subject {
+			return model.SaveOwnerGrant{}, ErrProofRequired
+		}
+		return grant, nil
+	}))
+	baseCtx := WithRequestScope(t.Context(), fixtureScope)
+	binding, err := svc.CreateBinding(baseCtx, fixtureBot, fixtureSender, "tw", profileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	callerCtx, cancel := context.WithCancel(baseCtx)
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := svc.ImportSave(callerCtx, binding.ID)
+		errCh <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("save download did not start")
+	}
+	cancel()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("save download was not canceled after the last waiter left")
+	}
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ImportSave returned %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ImportSave did not return after cancellation")
+	}
+}
+
 func TestServiceCloseWaitsForSharedFlight(t *testing.T) {
 	const profileID = "21111111111"
 	archive, digest := saveArchive(t, "CloseWait", 101)

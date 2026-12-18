@@ -252,7 +252,9 @@ func (s *Service) ArenaPlayer(ctx context.Context, region string, seasonID, band
 		if windowEnd > maxRank {
 			windowEnd = maxRank
 		}
-		entries := make([]ArenaPlayerEntry, 0, int(windowEnd-start+1))
+		// One row per rank in the requested window; a malformed upstream response
+		// with duplicate or out-of-window rows cannot amplify past this bound.
+		byRank := make(map[int64]ArenaPlayerEntry, int(windowEnd-start+1))
 		selfFound := false
 		for index, row := range board.Rows {
 			position := int64(board.Start) + int64(index)
@@ -266,11 +268,23 @@ func (s *Service) ArenaPlayer(ctx context.Context, region string, seasonID, band
 			if entry.IsSelf {
 				selfFound = true
 			}
-			entries = append(entries, entry)
+			existing, exists := byRank[entry.Rank]
+			if exists && existing.IsSelf && !entry.IsSelf {
+				continue
+			}
+			if !exists || entry.IsSelf {
+				byRank[entry.Rank] = entry
+			}
 		}
 		if !selfFound {
 			entry := normalizeArenaEntry(selfRow, rank, id)
 			entry.IsSelf = true
+			if existing, exists := byRank[rank]; !exists || !existing.IsSelf {
+				byRank[rank] = entry
+			}
+		}
+		entries := make([]ArenaPlayerEntry, 0, len(byRank))
+		for _, entry := range byRank {
 			entries = append(entries, entry)
 		}
 		sort.SliceStable(entries, func(i, j int) bool { return entries[i].Rank < entries[j].Rank })
