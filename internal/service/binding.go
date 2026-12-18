@@ -296,6 +296,9 @@ func (s *Service) saveOwnerAppID() string {
 	if strings.EqualFold(strings.TrimSpace(s.cfg.OwnerVerifierMode), "mock") {
 		return mockSaveOwnerAppID
 	}
+	if m, ok := s.ownerVerifier.(interface{ mockMode() bool }); ok && m.mockMode() {
+		return mockSaveOwnerAppID
+	}
 	return ""
 }
 

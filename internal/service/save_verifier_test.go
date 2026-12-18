@@ -86,6 +86,12 @@ func TestMockVerifierWorksWithoutOpenPlatformClientID(t *testing.T) {
 	if _, err := svc.Inventory(ctx, binding.ID); err != nil {
 		t.Fatalf("mock inventory: %v", err)
 	}
+	// The mock verifier itself also identifies mock mode when a test builds a
+	// Service directly without populating cfg.OwnerVerifierMode.
+	svc.cfg.OwnerVerifierMode = ""
+	if got := svc.saveOwnerAppID(); got != mockSaveOwnerAppID {
+		t.Fatalf("mock verifier AppID = %q, want %q", got, mockSaveOwnerAppID)
+	}
 }
 
 func TestHTTPSaveOwnerVerifierProtocolAndCircuitBreaker(t *testing.T) {

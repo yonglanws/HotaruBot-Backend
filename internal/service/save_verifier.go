@@ -136,6 +136,8 @@ type mockSaveOwnerVerifier struct {
 	proofVersion string
 }
 
+func (mockSaveOwnerVerifier) mockMode() bool { return true }
+
 func (m mockSaveOwnerVerifier) VerifySaveOwner(_ context.Context, subject model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
 	if !m.verified {
 		return model.SaveOwnerGrant{}, ErrProofRequired
