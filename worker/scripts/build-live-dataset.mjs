@@ -33,8 +33,32 @@ for (const line of lines) {
   if (!["intl", "jp"].includes(line)) throw new Error(`Unsupported dataset line: ${line}`);
 }
 
+function nonRetryable(message) {
+  const error = new Error(message);
+  error.retryable = false;
+  return error;
+}
+
+function httpRoot(value, label) {
+  let url;
+  try {
+    url = new URL(value.endsWith("/") ? value : `${value}/`);
+  } catch {
+    throw new Error(`${label}: invalid base URL`);
+  }
+  if (url.username || url.password || !["http:", "https:"].includes(url.protocol)) {
+    throw new Error(`${label}: base URL must be http(s) without credentials`);
+  }
+  if (url.search || url.hash) {
+    throw new Error(`${label}: base URL must not contain a query or fragment`);
+  }
+  return url;
+}
+
 const STORAGE_BASE = (process.env.OURNOTES_DATASET_STORAGE_BASE || "https://storage.bdon.moe/moenotes").replace(/\/+$/, "");
 const SITE_BASE = (process.env.OURNOTES_DATASET_SITE_BASE || "https://bdon.moe").replace(/\/+$/, "");
+const STORAGE_ROOT = httpRoot(STORAGE_BASE, "OURNOTES_DATASET_STORAGE_BASE");
+const SITE_ROOT = httpRoot(SITE_BASE, "OURNOTES_DATASET_SITE_BASE");
 const REQUIRED_NEW_TABLES = ["MasterArenaLeagueRegulation", "MasterTryMusic", "MasterTryMission"];
 const CHART_OVERLAY_BATCH = 80;
 
@@ -44,17 +68,63 @@ const jsonBytes = (value) => Buffer.from(JSON.stringify(value), "utf8");
 const MAX_DOWNLOAD_BYTES = 128 << 20;
 const MAX_REDIRECTS = 4;
 
-function nonRetryable(message) {
-  const error = new Error(message);
-  error.retryable = false;
-  return error;
+function decodedPathname(url, label) {
+  try {
+    return decodeURIComponent(url.pathname);
+  } catch {
+    throw nonRetryable(`${label}: invalid percent-encoding in URL path`);
+  }
 }
 
-async function download(url, { expectBytes, expectSha256 } = {}) {
+function pathWithinRoot(root, candidate, label) {
+  const rootPath = decodedPathname(root, label);
+  const prefix = rootPath.endsWith("/") ? rootPath : `${rootPath}/`;
+  const candidatePath = decodedPathname(candidate, label);
+  if (!candidatePath.startsWith(prefix)) return false;
+  const rest = candidatePath.slice(prefix.length);
+  return !rest
+    .split("/")
+    .some((segment) => segment === "." || segment === ".." || segment.includes("\\") || segment.includes("\0"));
+}
+
+function validateAllowedUrl(value, roots, label) {
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw nonRetryable(`${label}: invalid URL`);
+  }
+  if (parsed.username || parsed.password) {
+    throw nonRetryable(`${label}: URL must not contain credentials`);
+  }
+  if (!["http:", "https:"].includes(parsed.protocol)) {
+    throw nonRetryable(`${label}: unsupported URL scheme`);
+  }
+  for (const root of roots) {
+    if (parsed.origin === root.origin && pathWithinRoot(root, parsed, label)) return parsed;
+  }
+  throw nonRetryable(`${label}: URL must stay within configured dataset roots`);
+}
+
+function resolveAllowedUrl(reference, baseUrl, roots, label) {
+  if (typeof reference !== "string" || !reference) {
+    throw nonRetryable(`${label}: URL is required`);
+  }
+  let resolved;
+  try {
+    resolved = new URL(reference, baseUrl);
+  } catch {
+    throw nonRetryable(`${label}: invalid URL`);
+  }
+  return validateAllowedUrl(resolved.href, roots, label).href;
+}
+
+async function download(url, { expectBytes, expectSha256, roots = [SITE_ROOT, STORAGE_ROOT], label = url } = {}) {
+  const initial = validateAllowedUrl(url, roots, label);
   let lastError;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      let current = new URL(url);
+      let current = initial;
       for (let hops = 0; ; hops++) {
         const response = await fetch(current, {
           signal: AbortSignal.timeout(90_000),
@@ -71,10 +141,7 @@ async function download(url, { expectBytes, expectSha256 } = {}) {
           } catch {
             throw nonRetryable(`${url}: invalid redirect location`);
           }
-          if (next.username || next.password || !["http:", "https:"].includes(next.protocol)) {
-            throw nonRetryable(`${url}: unsupported redirect target`);
-          }
-          current = next;
+          current = validateAllowedUrl(next.href, roots, `${label} redirect`);
           continue;
         }
         if (!response.ok) {
@@ -107,7 +174,7 @@ async function download(url, { expectBytes, expectSha256 } = {}) {
         if (expectSha256 !== undefined && sha256Hex(bytes) !== expectSha256.toLowerCase()) {
           throw nonRetryable(`${url}: sha256 ${sha256Hex(bytes)} != ${expectSha256}`);
         }
-        return bytes;
+        return { bytes, url: current.href };
       }
     } catch (error) {
       lastError = error;
@@ -118,9 +185,9 @@ async function download(url, { expectBytes, expectSha256 } = {}) {
   throw lastError;
 }
 
-async function readJson(url, options) {
-  const bytes = await download(url, options);
-  return { bytes, value: JSON.parse(bytes.toString("utf8")) };
+async function readJson(url, options = {}) {
+  const result = await download(url, options);
+  return { bytes: result.bytes, value: JSON.parse(result.bytes.toString("utf8")), url: result.url };
 }
 
 function missingScoreIds(master, charts) {
@@ -156,20 +223,28 @@ function missingScoreIds(master, charts) {
   return [...missing].sort((a, b) => a - b);
 }
 
-async function fetchOverlayCharts(overlay, ids) {
+async function fetchOverlayCharts(overlay, overlayBaseUrl, ids) {
   if (ids.length === 0) return { charts: [], lengths: {} };
   if (!overlay.chartsOverlayUrl) throw new Error("master overlay has no chartsOverlayUrl");
-  const base = new URL(overlay.chartsOverlayUrl, SITE_BASE + "/");
+  const base = resolveAllowedUrl(
+    overlay.chartsOverlayUrl,
+    overlayBaseUrl,
+    [SITE_ROOT],
+    "master overlay chartsOverlayUrl"
+  );
   const charts = [];
   const lengths = {};
   for (let offset = 0; offset < ids.length; offset += CHART_OVERLAY_BATCH) {
     const chunk = ids.slice(offset, offset + CHART_OVERLAY_BATCH);
-    const url = new URL(base.href);
+    const url = new URL(base);
     url.searchParams.set("ids", chunk.join(","));
     url.hash = "";
-    const parsed = (await readJson(url.href)).value;
+    const chartUrl = validateAllowedUrl(url.href, [SITE_ROOT], "chart overlay URL").href;
+    const parsed = (
+      await readJson(chartUrl, { roots: [SITE_ROOT], label: "chart overlay" })
+    ).value;
     if (parsed.format !== "moenotes.deck-chart-overlay/1") {
-      throw new Error(`${url.href}: unexpected format ${parsed.format}`);
+      throw new Error(`${chartUrl}: unexpected format ${parsed.format}`);
     }
     const got = new Map();
     for (const chart of parsed.charts ?? []) {
@@ -194,27 +269,52 @@ async function fetchOverlayCharts(overlay, ids) {
 
 async function buildLine(line) {
   const server = line === "jp" ? "jp" : "tw";
-  const siteDir = `${STORAGE_BASE}/${line === "jp" ? "jp/music-data" : "music-data"}`;
-  const buildUrl = `${siteDir}/build.json`;
-  const { value: oldBuild } = await readJson(buildUrl);
+  const lineRoot = new URL(`${line === "jp" ? "jp/music-data" : "music-data"}/`, STORAGE_ROOT);
+  const roots = [lineRoot];
+  const buildUrl = new URL("build.json", lineRoot).href;
+  const buildResult = await readJson(buildUrl, { roots, label: "deck build" });
+  const oldBuild = buildResult.value;
   const replayRef = oldBuild.replay;
   if (!replayRef?.manifestUrl || !replayRef?.sha256) throw new Error(`${buildUrl}: no replay reference`);
-  const manifestUrl = new URL(replayRef.manifestUrl, buildUrl).href;
-  const { value: manifest } = await readJson(manifestUrl, { expectSha256: replayRef.sha256 });
+  const manifestUrl = resolveAllowedUrl(
+    replayRef.manifestUrl,
+    buildResult.url,
+    roots,
+    `${buildUrl}: replay.manifestUrl`
+  );
+  const manifestResult = await readJson(manifestUrl, {
+    expectSha256: replayRef.sha256,
+    roots,
+    label: "replay manifest",
+  });
+  const manifest = manifestResult.value;
   const deckRef = manifest.deckData;
   if (!deckRef?.url) throw new Error(`${manifestUrl}: no deckData`);
-  const deckUrl = new URL(deckRef.url, manifestUrl).href;
+  const deckUrl = resolveAllowedUrl(deckRef.url, manifestResult.url, roots, `${manifestUrl}: deckData.url`);
   const { bytes: oldDeckBytes, value: old } = await readJson(deckUrl, {
     expectBytes: deckRef.bytes,
     expectSha256: deckRef.sha256,
+    roots,
+    label: "deck data",
   });
-  const metaUrl = `${siteDir}/${oldBuild.file || "music-data.json"}`;
-  const metaBytes = await download(metaUrl, {
+  const metaUrl = resolveAllowedUrl(
+    oldBuild.file || "music-data.json",
+    buildResult.url,
+    roots,
+    `${buildUrl}: file`
+  );
+  const { bytes: metaBytes } = await download(metaUrl, {
     expectBytes: oldBuild.bytes,
     expectSha256: oldBuild.sha256,
+    roots,
+    label: "music metadata",
   });
-  const overlayUrl = `${SITE_BASE}/api/v1/meta/deck-master?server=${server}`;
-  const { value: overlay } = await readJson(overlayUrl);
+  const overlayUrl = new URL(`api/v1/meta/deck-master?server=${server}`, SITE_ROOT).href;
+  const overlayResult = await readJson(overlayUrl, {
+    roots: [SITE_ROOT],
+    label: "master overlay",
+  });
+  const overlay = overlayResult.value;
   if (overlay.format !== "moenotes.deck-master-overlay/1" || !overlay.master) {
     throw new Error(`${overlayUrl}: unexpected master overlay format ${overlay.format}`);
   }
@@ -225,7 +325,7 @@ async function buildLine(line) {
   }
   const oldCharts = Array.isArray(old.charts) ? old.charts : [];
   const missing = missingScoreIds(master, oldCharts);
-  const hydrated = await fetchOverlayCharts(overlay, missing);
+  const hydrated = await fetchOverlayCharts(overlay, overlayResult.url, missing);
   const charts = [...oldCharts, ...hydrated.charts].sort((a, b) => a.scoreId - b.scoreId);
   const ids = charts.map((chart) => chart.scoreId);
   if (new Set(ids).size !== ids.length) throw new Error(`${line}: duplicate chart score ids after merge`);

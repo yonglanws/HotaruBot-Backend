@@ -79,7 +79,7 @@ node scripts/build-ournotes-engine.mjs --out /tmp/ournotes-engine --source /path
 
 脚本会读取已发布快照，再合并 MoeNotes 的实时 MasterData overlay
 （`https://bdon.moe/api/v1/meta/deck-master?server=tw|jp`）与缺失谱面 overlay
-（`/api/v1/meta/deck-charts`），补齐缺失的 1.3.1 空表后输出自包含数据集：
+（`/api/v1/meta/deck-charts`），补齐缺失的 1.3.1 空表后输出自包含数据集；相对引用按重定向后的最终响应 URL 解析，重定向与 overlay 地址只能停留在已配置的数据集/站点根内：
 
 ```bash
 cd worker
