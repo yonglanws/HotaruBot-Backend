@@ -25,12 +25,12 @@ func newLeaderboardServer(t *testing.T, handler http.HandlerFunc) (*httptest.Ser
 	t.Cleanup(remote.Close)
 	dir := t.TempDir()
 	cfg := config.Config{
-		DataDir:           dir,
-		DBPath:            filepath.Join(dir, "test.db"),
-		APIKey:            "change-me",
-		UpstreamMode:      "gateway",
-		CacheTTLEvent:     time.Minute,
-		CacheTTLProfile:   time.Minute,
+		DataDir:         dir,
+		DBPath:          filepath.Join(dir, "test.db"),
+		APIKey:          "change-me",
+		UpstreamMode:    "gateway",
+		CacheTTLEvent:   time.Minute,
+		CacheTTLProfile: time.Minute,
 	}
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
