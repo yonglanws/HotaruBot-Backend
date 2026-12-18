@@ -122,7 +122,7 @@ func TestLocalCapacity(t *testing.T) {
 	cfg := config.Config{APIKey: newRequestID(), AdminKey: newRequestID(), UpstreamMode: "gateway", OpenPlatformClientID: subject.AppID,
 		CacheTTLProfile: 10 * time.Minute, RankingBase: rankAPI.URL, RankingAPIKey: rankingKey,
 		RankingCacheTTLLine: 10 * time.Second, RankingCacheTTLHistory: time.Minute,
-		HaneokaWorkerURL: worker.URL, DeckQueueSize: 4, DeckMaxConcurrent: 1}
+		HaneokaWorkerURL: worker.URL, DeckQueueSize: 4, DeckMaxConcurrent: 1, DeckMaxPendingPerUser: 16}
 	router := upstream.NewRouter(cfg.UpstreamMode, upstream.NewGateway(gateway.URL, newRequestID(), 4, 8, 1), nil)
 	svc := service.NewWithSaveOwnerVerifier(cfg, st, cache.New(st), box, router, fixedSaveGrant(subject, account))
 	t.Cleanup(svc.Close)
