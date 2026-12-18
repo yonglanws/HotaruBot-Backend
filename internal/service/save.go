@@ -182,7 +182,7 @@ func decodeJSONObject(data []byte) (map[string]any, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	var root map[string]any
-	if err := decoder.Decode(&root); err != nil {
+	if err := decoder.Decode(&root); err != nil || root == nil {
 		return nil, fmt.Errorf("%w: not a JSON object", ErrSaveFormat)
 	}
 	return root, nil

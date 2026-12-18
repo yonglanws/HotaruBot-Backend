@@ -9,6 +9,7 @@ func FuzzDecodeJSONObject(f *testing.F) {
 	f.Add([]byte(`{"_player":{"_profileId":20000000001,"_memberCards":[]}}`))
 	f.Add([]byte(`{"_player":{"_name":"fixture","_score":123}}`))
 	f.Add([]byte(`[]`))
+	f.Add([]byte(`null`))
 	f.Add([]byte(`{"a":`))
 	f.Add([]byte(`{"_player":null}`))
 
