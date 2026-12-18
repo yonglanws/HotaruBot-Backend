@@ -19,6 +19,19 @@ var (
 	highScoreKeys   = []string{"_highScore", "highScore", "_highScoreOnEasy", "_highScoreEasy", "_highScoreOnNormal", "_highScoreNormal", "_highScoreOnHard", "_highScoreHard", "_highScoreOnExpert", "_highScoreExpert"}
 )
 
+// A verified save can decompress to 32 MiB, so every collection copied into
+// the JSON progression response is capped independently of the input size.
+// Real game saves contain a few hundred songs/cards and at most five bands.
+const (
+	maxProgressionEntries    = 5000
+	maxProgressionCharacters = 500
+	maxProgressionInputRows  = 50000
+	maxProgressionSubRows    = 32
+	maxProgressionDecks      = 200
+	maxProgressionArenaBands = 256
+	maxProgressionCategories = 256
+)
+
 func buildSaveProgression(player map[string]any, summary model.InventorySummary) model.SaveProgression {
 	arenaRanks, arenaLP := extractArenaProgress(player)
 	return model.SaveProgression{
@@ -47,8 +60,8 @@ func extractDeckProgress(player map[string]any) *model.DeckProgress {
 		if row == nil {
 			return nil
 		}
-		memberIDs := int64List(row["_memberCardIDs"])
-		supportIDs := int64List(row["_supportCardIDs"])
+		memberIDs := int64List(row["_memberCardIDs"], 5)
+		supportIDs := int64List(row["_supportCardIDs"], 5)
 		if len(memberIDs) == 0 {
 			return nil
 		}
@@ -98,7 +111,10 @@ func extractDeckProgress(player map[string]any) *model.DeckProgress {
 	}
 	decks, _ := player["_decks"].([]any)
 	var first *model.DeckProgress
-	for _, item := range decks {
+	for index, item := range decks {
+		if index >= maxProgressionDecks {
+			break
+		}
 		row, ok := item.(map[string]any)
 		if !ok {
 			continue
@@ -117,10 +133,13 @@ func extractDeckProgress(player map[string]any) *model.DeckProgress {
 	return first
 }
 
-func int64List(value any) []int64 {
+func int64List(value any, limit int) []int64 {
 	items, ok := value.([]any)
 	if !ok {
 		return nil
+	}
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
 	}
 	out := make([]int64, 0, len(items))
 	for _, item := range items {
@@ -144,7 +163,10 @@ func extractCharacterExps(player map[string]any) map[string]int64 {
 	if !ok {
 		return out
 	}
-	for _, item := range entries {
+	for index, item := range entries {
+		if index >= maxProgressionInputRows {
+			break
+		}
 		row, ok := item.(map[string]any)
 		if !ok {
 			continue
@@ -155,7 +177,11 @@ func extractCharacterExps(player map[string]any) map[string]int64 {
 		}
 		exp := scalarInt64(row["_exp"])
 		key := strconv.FormatInt(cid, 10)
-		if prev, exists := out[key]; !exists || exp > prev {
+		prev, exists := out[key]
+		if !exists && len(out) >= maxProgressionCharacters {
+			continue
+		}
+		if !exists || exp > prev {
 			out[key] = exp
 		}
 	}
@@ -277,16 +303,24 @@ func extractSongProgress(player map[string]any) []model.SongProgressEntry {
 			return
 		}
 		k := key{musicID: musicID, difficulty: diff}
+		if _, exists := best[k]; !exists && len(best) >= maxProgressionEntries {
+			return
+		}
 		if status > best[k] {
 			best[k] = status
 		}
 	}
+	rowsSeen := 0
 	for _, listKey := range songListKeys {
 		entries, ok := player[listKey].([]any)
 		if !ok {
 			continue
 		}
 		for _, item := range entries {
+			if rowsSeen >= maxProgressionInputRows {
+				break
+			}
+			rowsSeen++
 			row, ok := item.(map[string]any)
 			if !ok {
 				continue
@@ -315,6 +349,9 @@ func extractSongProgress(player map[string]any) []model.SongProgressEntry {
 			}
 			if subList != nil {
 				for idx, subItem := range subList {
+					if idx >= maxProgressionSubRows {
+						break
+					}
 					subRow, ok := subItem.(map[string]any)
 					if !ok {
 						continue
@@ -367,17 +404,25 @@ func extractHighScores(player map[string]any) map[string]int64 {
 		}
 		if best > 0 {
 			sk := strconv.FormatInt(songID, 10)
+			if _, exists := out[sk]; !exists && len(out) >= maxProgressionEntries {
+				return
+			}
 			if best > out[sk] {
 				out[sk] = best
 			}
 		}
 	}
+	rowsSeen := 0
 	for _, listKey := range songListKeys {
 		entries, ok := player[listKey].([]any)
 		if !ok {
 			continue
 		}
 		for _, item := range entries {
+			if rowsSeen >= maxProgressionInputRows {
+				break
+			}
+			rowsSeen++
 			row, ok := item.(map[string]any)
 			if !ok {
 				continue
@@ -392,7 +437,10 @@ func extractHighScores(player map[string]any) map[string]int64 {
 				if !ok {
 					continue
 				}
-				for _, subItem := range subList {
+				for index, subItem := range subList {
+					if index >= maxProgressionSubRows {
+						break
+					}
 					if subRow, ok := subItem.(map[string]any); ok {
 						consider(songID, subRow)
 					}
@@ -410,7 +458,10 @@ func extractTopHighScoreRatings(player map[string]any) map[string]int64 {
 		return out
 	}
 	keys := append(append([]string(nil), ratingKeys...), "_rating")
-	for _, item := range entries {
+	for index, item := range entries {
+		if index >= maxProgressionInputRows {
+			break
+		}
 		row, ok := item.(map[string]any)
 		if !ok {
 			continue
@@ -419,6 +470,9 @@ func extractTopHighScoreRatings(player map[string]any) map[string]int64 {
 		rating := scalarInt64(firstPresent(row, keys...))
 		if songID > 0 && rating > 0 {
 			sk := strconv.FormatInt(songID, 10)
+			if _, exists := out[sk]; !exists && len(out) >= maxProgressionEntries {
+				continue
+			}
 			if rating > out[sk] {
 				out[sk] = rating
 			}
@@ -429,12 +483,17 @@ func extractTopHighScoreRatings(player map[string]any) map[string]int64 {
 
 func extractSongHighScoreRatings(player map[string]any) map[string]int64 {
 	out := make(map[string]int64)
+	rowsSeen := 0
 	for _, listKey := range songListKeys {
 		entries, ok := player[listKey].([]any)
 		if !ok {
 			continue
 		}
 		for _, item := range entries {
+			if rowsSeen >= maxProgressionInputRows {
+				break
+			}
+			rowsSeen++
 			row, ok := item.(map[string]any)
 			if !ok {
 				continue
@@ -446,7 +505,10 @@ func extractSongHighScoreRatings(player map[string]any) map[string]int64 {
 			rating := scalarInt64(firstPresent(row, ratingKeys...))
 			for _, subKey := range songSubListKeys {
 				if subList, ok := row[subKey].([]any); ok {
-					for _, subItem := range subList {
+					for index, subItem := range subList {
+						if index >= maxProgressionSubRows {
+							break
+						}
 						if subRow, ok := subItem.(map[string]any); ok {
 							if subRating := scalarInt64(firstPresent(subRow, ratingKeys...)); subRating > rating {
 								rating = subRating
@@ -458,6 +520,9 @@ func extractSongHighScoreRatings(player map[string]any) map[string]int64 {
 			}
 			if rating > 0 {
 				sk := strconv.FormatInt(songID, 10)
+				if _, exists := out[sk]; !exists && len(out) >= maxProgressionEntries {
+					continue
+				}
 				if rating > out[sk] {
 					out[sk] = rating
 				}
@@ -473,13 +538,19 @@ func extractOwnedCardsProgress(player map[string]any, key string, withAwake bool
 		return []model.OwnedCardProgress{}
 	}
 	byID := make(map[int64]model.OwnedCardProgress)
-	for _, item := range entries {
+	for index, item := range entries {
+		if index >= maxProgressionInputRows {
+			break
+		}
 		row, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
 		masterID := scalarInt64(firstPresent(row, "_masterId", "_id"))
 		if masterID <= 0 {
+			continue
+		}
+		if _, exists := byID[masterID]; !exists && len(byID) >= maxSummaryIDs {
 			continue
 		}
 		exp := scalarInt64(row["_exp"])
@@ -537,6 +608,11 @@ func extractArenaProgress(player map[string]any) (map[string]int64, map[string]i
 			return
 		}
 		bk := strconv.FormatInt(bandID, 10)
+		_, rankExists := ranks[bk]
+		_, pointExists := points[bk]
+		if !rankExists && !pointExists && len(ranks) >= maxProgressionArenaBands {
+			return
+		}
 		rank := scalarInt64(firstPresent(row, "_rank", "_rankId", "_arenaRank", "_arenaRankId", "_leagueRank", "_tier", "_grade"))
 		val := scalarInt64(firstPresent(row, "_lp", "_point", "_arenaPoint", "_leaguePoint", "_ap", "_arenaAp", "_gekisouPoint"))
 		if rank > 0 && rank > ranks[bk] {
@@ -546,13 +622,21 @@ func extractArenaProgress(player map[string]any) (map[string]int64, map[string]i
 			points[bk] = val
 		}
 	}
+	arenaKeys := 0
 	for key, value := range player {
 		if !strings.Contains(strings.ToLower(key), "arena") {
 			continue
 		}
+		if arenaKeys >= maxProgressionArenaBands {
+			break
+		}
+		arenaKeys++
 		switch v := value.(type) {
 		case []any:
-			for _, item := range v {
+			for index, item := range v {
+				if index >= maxProgressionInputRows {
+					break
+				}
 				if row, ok := item.(map[string]any); ok {
 					take(row, "")
 				}
@@ -575,7 +659,10 @@ func extractMissionStageCounts(player map[string]any) map[string]int {
 	if !ok {
 		return counts
 	}
-	for _, item := range entries {
+	for index, item := range entries {
+		if index >= maxProgressionInputRows {
+			break
+		}
 		row, ok := item.(map[string]any)
 		if !ok {
 			continue
@@ -585,6 +672,9 @@ func extractMissionStageCounts(player map[string]any) map[string]int {
 			bandID = 0
 		}
 		bk := strconv.FormatInt(bandID, 10)
+		if _, exists := counts[bk]; !exists && len(counts) >= maxProgressionCategories {
+			continue
+		}
 		counts[bk]++
 	}
 	return counts
