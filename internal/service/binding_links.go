@@ -184,6 +184,10 @@ func (s *Service) BindingLinkStatus(ctx context.Context, ticket string) (model.B
 		return expired, err
 	}
 	reqID := requestIDFromContext(ctx)
+	if !s.beginFlight() {
+		return expired, context.Canceled
+	}
+	defer s.flightWG.Done()
 	ch := s.linkGroup.DoChan(digest, func() (any, error) {
 		flightCtx, cancel := context.WithTimeout(s.flightCtx, 90*time.Second)
 		defer cancel()

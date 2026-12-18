@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"hotarubot-backend/ournotes-cloud/internal/model"
 	"hotarubot-backend/ournotes-cloud/internal/store"
@@ -354,5 +355,63 @@ func TestImportSaveSingleflightSurvivesFirstWaiterCancel(t *testing.T) {
 	close(release)
 	if err := <-secondResCh; err != nil {
 		t.Fatalf("second waiter failed after first waiter canceled: %v", err)
+	}
+}
+
+func TestServiceCloseWaitsForSharedFlight(t *testing.T) {
+	const profileID = "21111111111"
+	archive, digest := saveArchive(t, "CloseWait", 101)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	fake := &fakeProvider{
+		profileJSON: []byte(`{"playerProfile":{"id":"public-player","name":"Public"}}`),
+		saveHook: func(_ context.Context, _, _ string) ([]byte, error) {
+			startedOnce.Do(func() { close(started) })
+			<-release
+			return archive, nil
+		},
+	}
+	grant := fixtureGrant(profileID, "51")
+	grant.SaveVersion = digest
+	grant.UploadedAt = 1000
+	svc := newFixtureService(t, testConfig(t), fake, fixtureVerifierFunc(func(_ context.Context, subject model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+		if subject != grant.Subject {
+			return model.SaveOwnerGrant{}, ErrProofRequired
+		}
+		return grant, nil
+	}))
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	binding, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", profileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flightDone := make(chan error, 1)
+	go func() {
+		_, err := svc.ImportSave(ctx, binding.ID)
+		flightDone <- err
+	}()
+	<-started
+
+	closed := make(chan struct{})
+	go func() {
+		svc.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("Service.Close returned while a shared flight was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Service.Close did not return after the shared flight ended")
+	}
+	select {
+	case <-flightDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shared flight caller did not return after close")
 	}
 }

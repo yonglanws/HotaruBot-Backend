@@ -250,6 +250,10 @@ func (s *Service) importSaveSingleflight(ctx context.Context, state authorizedSa
 		}
 		return nil
 	}
+	if !s.beginFlight() {
+		return model.SaveSnapshot{}, context.Canceled
+	}
+	defer s.flightWG.Done()
 	ch := s.importGroup.DoChan(key, func() (any, error) {
 		flightCtx, cancel := context.WithTimeout(s.flightCtx, 2*time.Minute)
 		defer cancel()

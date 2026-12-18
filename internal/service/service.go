@@ -86,6 +86,9 @@ type Service struct {
 	deckWG            sync.WaitGroup
 	flightCtx         context.Context
 	flightCancel      context.CancelFunc
+	flightMu          sync.Mutex
+	flightClosed      bool
+	flightWG          sync.WaitGroup
 	importGroup       singleflight.Group
 	linkGroup         singleflight.Group
 	bindingLinkLocks  keyedLocker
@@ -148,8 +151,22 @@ func NewWithSaveOwnerVerifier(cfg config.Config, st Store, c *cache.Cache, box *
 	return s
 }
 
-// Close stops the deck worker pool and waits for active jobs to exit.
+func (s *Service) beginFlight() bool {
+	s.flightMu.Lock()
+	defer s.flightMu.Unlock()
+	if s.flightClosed {
+		return false
+	}
+	s.flightWG.Add(1)
+	return true
+}
+
+// Close stops the deck worker pool and waits for active jobs and shared
+// singleflight calls to exit before the caller closes the store.
 func (s *Service) Close() {
+	s.flightMu.Lock()
+	s.flightClosed = true
+	s.flightMu.Unlock()
 	if s.flightCancel != nil {
 		s.flightCancel()
 	}
@@ -157,6 +174,7 @@ func (s *Service) Close() {
 		s.deckCancel()
 	}
 	s.deckWG.Wait()
+	s.flightWG.Wait()
 }
 
 type Status struct {
