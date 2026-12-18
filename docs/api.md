@@ -70,7 +70,7 @@
 
 ### `GET /v1/profiles/{region}?accountIds=id1,id2`
 
-批量查询玩家基础信息（含 `level`、`avatarId`、`playerId`），最多 100 个 ID。后端会在入缓存键前对 `accountIds` 排序去重。
+批量查询玩家基础信息（含 `level`、`avatarId`、`playerId`），最多 100 个 ID，原始 `accountIds` 不超过 4096 字节。后端会在入缓存键前对 `accountIds` 排序去重，并在解析到第 101 个不同 ID 时立即拒绝。
 
 ### `GET /v1/player/{region}/{playerId}/favorites`
 
@@ -78,7 +78,7 @@
 
 ### `GET /v1/event/{region}/{eventId}/ranking?ranks=1,10,100`
 
-返回上游实时榜线 JSON（`{"ranking":[{"rank":1,"point":123,"profile":{...}}]}`）。`ranks` 最多 100 个正整数，默认 `1,10,100`；后端会在缓存前对 `ranks` 排序去重，调用方应按每条记录的 `rank` 字段匹配，不依赖数组顺序。
+返回上游实时榜线 JSON（`{"ranking":[{"rank":1,"point":123,"profile":{...}}]}`）。`ranks` 最多 100 个正整数，原始参数不超过 4096 字节，默认 `1,10,100`；参数格式错误只返回固定文案，不回显输入。后端会在缓存前对 `ranks` 排序去重，调用方应按每条记录的 `rank` 字段匹配，不依赖数组顺序。
 
 ### `GET /v1/music/{region}/{musicID}/ranking`
 
@@ -307,7 +307,7 @@ X-BDON-Audience: private      # 导入/库存仅 private；save-access、progres
 
 ### `GET /v1/saves/progression/{bindingId}?autoImport=1&refresh=0`
 
-在内存中解密存档并提取角色经验、歌曲通关/FC/AP、高分评级、激奏进度与当前编队摘要（`deck`：`name`、`memberCardIds`、`supportCardIds`、`leaderMemberCardId`、`source`，供前端渲染 1160×688 资料卡、歌曲进度页及活动卡组接口不可用时的当前编队兜底）；接受私聊或群聊作用域，群聊仍按发送者本人属主核验与快照校验。`autoImport=1` 时，无可用快照**或**来源版本已变化（stale）会自动触发导入；`refresh=1` 强制重新拉取。`autoImport=0` 且快照 stale 时拒绝返回旧数据（`403 proof_required`），需更新快照后重试。
+在内存中解密存档并提取角色经验、歌曲通关/FC/AP、高分评级、激奏进度与当前编队摘要（`deck`：`name`、`memberCardIds`、`supportCardIds`、`leaderMemberCardId`、`source`，供前端渲染 1160×688 资料卡、歌曲进度页及活动卡组接口不可用时的当前编队兜底）；输出集合有上限：歌曲进度/高分/评级各最多 5000 条、角色经验最多 500 条、持有卡牌最多 2000 条、激奏档位与类别各最多 256 个、编队成员/支援卡各最多 5 个，超出部分截断以保证内存与响应有界。接受私聊或群聊作用域，群聊仍按发送者本人属主核验与快照校验。`autoImport=1` 时，无可用快照**或**来源版本已变化（stale）会自动触发导入；`refresh=1` 强制重新拉取。`autoImport=0` 且快照 stale 时拒绝返回旧数据（`403 proof_required`），需更新快照后重试。
 
 ---
 
