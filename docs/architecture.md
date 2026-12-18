@@ -108,6 +108,7 @@ moenotes-ranking 采样器 ──(仅走 gateway，默认 0.25 rps)──▶ ran
 
 ## 6. 可观测性
 
+- **HTTP 边界**：`ournotes-cloud` 与 `moenotes-ranking` 的 API server 均设置 `ReadHeaderTimeout`、`ReadTimeout`、`WriteTimeout`、`IdleTimeout` 与 `MaxHeaderBytes=64 KiB`；JSON 请求体由 `http.MaxBytesReader` 限制（cloud 普通请求 1 MiB、绑定配对 1 KiB，ranking 1 MiB）。
 - **健康探针**：`GET /healthz`（进程存活）、`GET /readyz`（SQLite `Ping`）。
 - **状态摘要**：`GET /v1/status` / `GET /v1/admin/status` 暴露缓存命中、队列深度、上游请求/熔断计数。
 - **Prometheus 指标**：
