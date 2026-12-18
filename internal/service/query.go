@@ -55,7 +55,16 @@ func (s *Service) Profile(ctx context.Context, region, profileID string) (model.
 	key := cache.Key("profile", r, id)
 	payload, err := s.cache.FetchJSONWithNegative(ctx, key, s.cfg.CacheTTLProfile, profileNegativeTTL,
 		func(ctx context.Context) ([]byte, error) {
-			return s.upstream.Profile(ctx, r, id)
+			raw, err := s.upstream.Profile(ctx, r, id)
+			if err != nil {
+				return nil, err
+			}
+			// Validate before publishing to L1/L2 so a malformed or wrong-profile
+			// 200 response is never cached for the full profile TTL.
+			if _, err := parseProfile(raw, r, id); err != nil {
+				return nil, err
+			}
+			return raw, nil
 		},
 		upstream.IsNotFound,
 	)

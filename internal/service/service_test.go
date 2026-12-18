@@ -207,6 +207,22 @@ func TestProfileRejectsMismatchedProfileID(t *testing.T) {
 	}
 }
 
+func TestProfileDoesNotCacheInvalidResponses(t *testing.T) {
+	fake := &fakeProvider{profileJSON: []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111116","name":"Other"}}`)}
+	svc, _ := newTestService(t, fake)
+	ctx := context.Background()
+	_, err := svc.Profile(ctx, "tw", "21111111111")
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) || upstreamErr.Status != http.StatusBadGateway || upstreamErr.Code != "protocol" {
+		t.Fatalf("mismatched profile = %v, want 502 protocol", err)
+	}
+	fake.profileJSON = []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111111","name":"Fixed"}}`)
+	profile, err := svc.Profile(ctx, "tw", "21111111111")
+	if err != nil || profile.Name != "Fixed" || fake.profileHits != 2 {
+		t.Fatalf("recovered profile = %+v hits=%d err=%v; invalid response must not be cached", profile, fake.profileHits, err)
+	}
+}
+
 func TestProfileRejectsBadID(t *testing.T) {
 	svc, _ := newTestService(t, &fakeProvider{})
 	if _, err := svc.Profile(context.Background(), "tw", "123"); err == nil {
