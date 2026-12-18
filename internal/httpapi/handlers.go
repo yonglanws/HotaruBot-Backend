@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -677,14 +678,37 @@ func (s *Server) handleAdminPurge(w http.ResponseWriter, r *http.Request) {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil {
+		return fmt.Errorf("invalid JSON body: %w", io.EOF)
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	decoder := json.NewDecoder(r.Body)
-	decoder.UseNumber()
-	if err := decoder.Decode(dst); err != nil {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
 		return fmt.Errorf("invalid JSON body: %w", err)
 	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("invalid JSON body: trailing data")
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return fmt.Errorf("invalid JSON body: %w", io.EOF)
+	}
+	// A JSON object is required. In particular top-level null would decode
+	// into a zero struct and silently clear preferences or trigger actions.
+	if trimmed[0] != '{' {
+		return errors.New("invalid JSON body: expected a JSON object")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return fmt.Errorf("invalid JSON body: %w", err)
+	}
+	// Reject explicit null values for top-level fields: {"field":null}
+	// otherwise decodes identically to an omitted field and could clear a
+	// preference or bypass required-field validation.
+	for name, value := range fields {
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return fmt.Errorf("invalid JSON body: field %q must not be null", name)
+		}
+	}
+	if err := json.Unmarshal(trimmed, dst); err != nil {
+		return fmt.Errorf("invalid JSON body: %w", err)
 	}
 	return nil
 }

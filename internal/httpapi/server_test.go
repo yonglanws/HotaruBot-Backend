@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -637,6 +638,56 @@ func TestAdminKey(t *testing.T) {
 	resp, body := request(t, server.Client(), http.MethodGet, server.URL+"/v1/admin/status", "admin-key", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("admin status=%d body=%s", resp.StatusCode, body)
+	}
+}
+
+func TestJSONNullAndNonObjectRequestsRejected(t *testing.T) {
+	server, cfg := newTestServer(t, &stubProvider{})
+	actor := actorHeaders(testBot, "user-1", "tw", "private")
+	rawCall := func(method, path, body string, headers http.Header, token string) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, server.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		for name, values := range headers {
+			for _, value := range values {
+				req.Header.Add(name, value)
+			}
+		}
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, raw
+	}
+	checkBad := func(label, method, path, body string, headers http.Header, token string) {
+		t.Helper()
+		resp, raw := rawCall(method, path, body, headers, token)
+		if resp.StatusCode != http.StatusBadRequest || !bytes.Contains(raw, []byte("invalid_body")) {
+			t.Fatalf("%s: HTTP %d %s, want 400 invalid_body", label, resp.StatusCode, raw)
+		}
+	}
+	for _, body := range []string{"null", "[]", `"text"`, `{"defaultRegion":null}`} {
+		checkBad("preference "+body, http.MethodPut, "/v1/preferences/"+testBot+"/user-1", body, actor, cfg.APIKey)
+	}
+	checkBad("purge null", http.MethodPost, "/v1/admin/cache/purge", "null", nil, cfg.AdminKey)
+	checkBad("purge prefix null", http.MethodPost, "/v1/admin/cache/purge", `{"prefix":null}`, nil, cfg.AdminKey)
+	checkBad("import null", http.MethodPost, "/v1/saves/import", "null", actor, cfg.APIKey)
+	checkBad("import bindingId null", http.MethodPost, "/v1/saves/import", `{"bindingId":null}`, actor, cfg.APIKey)
+	checkBad("deck null", http.MethodPost, "/v1/deck/jobs", "null", actor, cfg.APIKey)
+	checkBad("deck goal null", http.MethodPost, "/v1/deck/jobs", `{"bindingId":1,"goal":null}`, actor, cfg.APIKey)
+
+	resp, raw := request(t, server.Client(), http.MethodGet, server.URL+"/v1/preferences/"+testBot+"/user-1", cfg.APIKey, nil, actor)
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(raw, []byte(`"defaultRegion":""`)) {
+		t.Fatalf("preference changed by rejected null body: HTTP %d %s", resp.StatusCode, raw)
 	}
 }
 
