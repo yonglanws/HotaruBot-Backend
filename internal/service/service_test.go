@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -454,6 +456,51 @@ func TestDeckJobWithWorker(t *testing.T) {
 		}
 		if current.Status == "failed" {
 			t.Fatalf("job failed: %s", current.Error)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("deck job did not finish")
+}
+
+func TestDeckJobWorkerRequestTimeoutMapsToTimeout(t *testing.T) {
+	fake := &fakeProvider{
+		profileJSON: []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111111","name":"Test"}}`),
+		saveGzip: gzipJSON(t, map[string]any{
+			"_player": map[string]any{"_profileId": 21111111111, "_memberCards": []any{map[string]any{"_masterId": 1}}},
+		}),
+	}
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusRequestTimeout)
+		_, _ = io.WriteString(w, `{"error":{"code":"request_timeout","message":"cannot read JSON body: request timed out"}}`)
+	}))
+	defer worker.Close()
+	cfg := testConfig(t)
+	cfg.HaneokaWorkerURL = worker.URL
+	svc := newTestServiceWithConfig(t, cfg, fake, fixtureGrant("21111111111", "21111111111"))
+
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	binding, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", "21111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ImportSave(ctx, binding.ID); err != nil {
+		t.Fatal(err)
+	}
+	job, err := svc.CreateDeckJob(ctx, binding.ID, 42, 7, "expert", json.RawMessage(`{"objective":"score"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		current, err := svc.DeckJob(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.Status == "failed" {
+			if current.Error != "deck worker timed out" {
+				t.Fatalf("408 worker error mapped to %q, want timeout", current.Error)
+			}
+			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

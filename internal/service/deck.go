@@ -291,7 +291,7 @@ func (s *Service) runDeckJob(task deckTask) {
 	case http.StatusTooManyRequests:
 		fail("deck worker is busy; try again shortly")
 		return
-	case http.StatusGatewayTimeout:
+	case http.StatusGatewayTimeout, http.StatusRequestTimeout:
 		fail("deck worker timed out")
 		return
 	case http.StatusBadRequest:
