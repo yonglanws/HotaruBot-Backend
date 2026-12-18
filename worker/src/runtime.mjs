@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const MAX_DOWNLOAD = 64 << 20;
 const HEX64 = /^[0-9a-f]{64}$/i;
@@ -278,11 +278,11 @@ async function fetchWithRedirects(url, config, options = {}) {
       error.retryable = retryable;
       throw error;
     }
-    return await readResponseBytes(response, url);
+    return { bytes: await readResponseBytes(response, url), url: current.href };
   }
 }
 
-async function download(url, config, options = {}) {
+async function downloadWithUrl(url, config, options = {}) {
   // Local bundles built by scripts/build-ournotes-engine.mjs use file:// URLs.
   // They still pass through the same size/SHA-256 verification as downloads.
   if (url.startsWith("file:")) {
@@ -313,13 +313,13 @@ async function download(url, config, options = {}) {
     } catch (error) {
       throw new RuntimeError("network", `${url}: ${error?.message || "cannot read file"}`);
     }
-    return verifyBytes(url, bytes, options);
+    return { bytes: verifyBytes(url, bytes, options), url: parsed.href };
   }
   let lastError;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const bytes = await fetchWithRedirects(url, config, options);
-      return verifyBytes(url, bytes, options);
+      const result = await fetchWithRedirects(url, config, options);
+      return { bytes: verifyBytes(url, result.bytes, options), url: result.url };
     } catch (error) {
       lastError = error;
       if (
@@ -338,13 +338,21 @@ async function download(url, config, options = {}) {
     : new RuntimeError("network", `${url}: ${lastError?.message || "download failed"}`);
 }
 
-async function readJson(url, config, options = {}) {
-  const bytes = await download(url, config, options);
+async function download(url, config, options = {}) {
+  return (await downloadWithUrl(url, config, options)).bytes;
+}
+
+async function readJsonWithUrl(url, config, options = {}) {
+  const result = await downloadWithUrl(url, config, options);
   try {
-    return JSON.parse(bytes.toString("utf8"));
+    return { value: JSON.parse(result.bytes.toString("utf8")), url: result.url };
   } catch {
     throw new RuntimeError("format", `${url}: invalid JSON`);
   }
+}
+
+async function readJson(url, config, options = {}) {
+  return (await readJsonWithUrl(url, config, options)).value;
 }
 
 async function pruneOldCache(file) {
@@ -463,15 +471,17 @@ export async function loadRuntime(config) {
   } catch {
     throw new RuntimeError("format", "runtime descriptor URL is invalid");
   }
-  const descriptor = await readJson(descriptorUrl, config);
+  const descriptorResult = await readJsonWithUrl(descriptorUrl, config);
+  const descriptor = descriptorResult.value;
+  const descriptorBaseUrl = descriptorResult.url;
   validateRuntimeDescriptor(descriptorUrl, descriptor);
   const resolve = (entry, label) => {
-    const absolute = resolveAgainst(descriptorUrl, entry.url, label);
-    return validateRuntimeEntryUrl(descriptorUrl, absolute, label);
+    const absolute = resolveAgainst(descriptorBaseUrl, entry.url, label);
+    return validateRuntimeEntryUrl(descriptorBaseUrl, absolute, label);
   };
   const jsUrl = resolve(descriptor.js, "js").href;
   const wasmUrl = resolve(descriptor.wasm, "wasm").href;
-  const descriptorParsed = parseUrl(descriptorUrl, "runtime descriptor");
+  const descriptorParsed = parseUrl(descriptorBaseUrl, "runtime descriptor");
   const localBaseDir =
     descriptorParsed.protocol === "file:"
       ? path.dirname(path.resolve(filePathOf(descriptorParsed, "runtime descriptor")))
@@ -483,7 +493,7 @@ export async function loadRuntime(config) {
   const jsFile = path.join(runtimeDir, `solver-${descriptor.js.sha256}.mjs`);
   const wasmFile = path.join(runtimeDir, `ournotes-deck-${descriptor.wasm.sha256}.wasm`);
   const entryOptions = (label) => ({
-    validateUrl: (href) => validateRuntimeEntryUrl(descriptorUrl, href, label).href,
+    validateUrl: (href) => validateRuntimeEntryUrl(descriptorBaseUrl, href, label).href,
     validateLocalPath,
   });
 
@@ -500,7 +510,12 @@ export async function loadRuntime(config) {
     }),
   ]);
 
-  const module = await import(`${pathToFileURL(jsFile).href}?v=${descriptor.js.sha256}`);
+  // Import the verified bytes directly from a data: URL so a later file
+  // replacement cannot swap the code between integrity verification and
+  // evaluation (the disk cache remains only a cache).
+  const module = await import(
+    `data:text/javascript;base64,${solverBytes.toString("base64")}#${descriptor.js.sha256}`
+  );
   await module.default({ module_or_path: wasmBytes });
 
   const model = descriptor.model ?? {};
@@ -549,10 +564,12 @@ async function resolveReplay(entry, baseUrl, config, rootUrl) {
     manifestLabel
   ).href;
   await assertLocalUrlWithin(rootUrl, manifestUrl, manifestLabel);
-  const manifest = await readJson(manifestUrl, config, {
+  const manifestResult = await readJsonWithUrl(manifestUrl, config, {
     expectSha256: entry.sha256,
     ...datasetOptions(rootUrl, `${manifestUrl}: replay manifest`),
   });
+  const manifest = manifestResult.value;
+  const manifestBaseUrl = manifestResult.url;
   if (manifest.format !== "nnnotes.replay-manifest/1") {
     throw new RuntimeError("format", `${manifestUrl}: unexpected format ${manifest.format}`);
   }
@@ -575,11 +592,11 @@ async function resolveReplay(entry, baseUrl, config, rootUrl) {
   const deckLabel = `${manifestUrl}: deckData.url`;
   const deckUrl = resolveDatasetUrl(
     rootUrl,
-    resolveAgainst(manifestUrl, deckData.url, deckLabel),
+    resolveAgainst(manifestBaseUrl, deckData.url, deckLabel),
     deckLabel
   ).href;
   await assertLocalUrlWithin(rootUrl, deckUrl, deckLabel);
-  return { manifestUrl, deckUrl, deckData };
+  return { manifestUrl: manifestBaseUrl, deckUrl, deckData };
 }
 
 export async function loadMusicMeta(line, config) {
@@ -589,8 +606,11 @@ export async function loadMusicMeta(line, config) {
   const buildUrl = resolveAgainst(rootUrl, "build.json", `${line}: build.json`);
   const options = datasetOptions(rootUrl, `${line}: metadata`);
   let build = null;
+  let buildBaseUrl = buildUrl;
   try {
-    build = await readJson(buildUrl, config, options);
+    const result = await readJsonWithUrl(buildUrl, config, options);
+    build = result.value;
+    buildBaseUrl = result.url;
   } catch (error) {
     // build.json is optional for metadata; only a missing manifest falls back.
     if (!isMissingResource(error)) throw error;
@@ -615,10 +635,13 @@ export async function loadMusicMeta(line, config) {
     if (build.sha256 !== undefined && build.bytes === undefined) {
       throw new RuntimeError("format", `${buildUrl}: bytes is required with sha256`);
     }
+    if (build.bytes !== undefined && build.sha256 === undefined) {
+      throw new RuntimeError("format", `${buildUrl}: sha256 is required with bytes`);
+    }
   }
   const url = resolveDatasetUrl(
     rootUrl,
-    resolveAgainst(rootUrl, file, `${buildUrl}: file`),
+    resolveAgainst(buildBaseUrl, file, `${buildUrl}: file`),
     `${buildUrl}: file`
   ).href;
   await assertLocalUrlWithin(rootUrl, url, `${buildUrl}: file`);
@@ -673,8 +696,11 @@ export async function loadDataset(line, config) {
   const buildUrl = resolveAgainst(rootUrl, "build.json", `${line}: build.json`);
   const options = datasetOptions(rootUrl, `${line}: dataset`);
   let build = null;
+  let buildBaseUrl = buildUrl;
   try {
-    build = await readJson(buildUrl, config, options);
+    const result = await readJsonWithUrl(buildUrl, config, options);
+    build = result.value;
+    buildBaseUrl = result.url;
   } catch (error) {
     if (!isMissingResource(error)) throw error;
     log(config, "warn", "build.json unavailable, falling back to music-data.json", {
@@ -688,14 +714,15 @@ export async function loadDataset(line, config) {
       throw new RuntimeError("format", `${buildUrl}: build manifest must be an object`);
     }
     if (build.replay !== undefined) {
-      source = await resolveReplay(build.replay, buildUrl, config, rootUrl);
+      source = await resolveReplay(build.replay, buildBaseUrl, config, rootUrl);
     }
   }
   if (!source) {
     const musicUrl = resolveAgainst(rootUrl, "music-data.json", `${line}: music-data.json`);
-    const music = await readJson(musicUrl, config, options);
+    const musicResult = await readJsonWithUrl(musicUrl, config, options);
+    const music = musicResult.value;
     if (!music.replay) throw new RuntimeError("format", `${musicUrl}: no replay manifest`);
-    source = await resolveReplay(music.replay, musicUrl, config, rootUrl);
+    source = await resolveReplay(music.replay, musicResult.url, config, rootUrl);
   }
   const resolved = await source;
   const deckFile = path.join(

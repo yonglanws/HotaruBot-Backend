@@ -32,6 +32,7 @@ async function fixture(
     deckUrl = "deck-data.json",
     badDeckRef = false,
     oversizedDeck = false,
+    buildBytesOnly = false,
   } = {}
 ) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-deck-runtime-"));
@@ -51,6 +52,7 @@ async function fixture(
     JSON.stringify({
       format: "moenotes.music-data-build/1",
       ...(buildFile !== null ? { file: buildFile } : {}),
+      ...(buildBytesOnly ? { bytes: 10 } : {}),
       replay: {
         format: "nnnotes.replay-manifest/1",
         manifestUrl: "replay/x/manifest.json",
@@ -188,6 +190,14 @@ test("loadDataset rejects oversized downloads from Content-Length", async (t) =>
   );
 });
 
+test("loadMusicMeta requires sha256 when build.bytes is present", async (t) => {
+  const { config } = await fixture(t, { buildBytesOnly: true });
+  await assert.rejects(
+    () => loadMusicMeta("intl", config),
+    (error) => error instanceof RuntimeError && error.code === "format"
+  );
+});
+
 test("loadMusicMeta rejects build.file paths escaping the dataset root", async (t) => {
   const { config } = await fixture(t, { buildFile: "../../outside.json" });
   await assert.rejects(
@@ -232,6 +242,159 @@ test("loadRuntime supports local file:// bundles and verifies hashes", async (t)
   });
   assert.equal(runtime.descriptor.model.commit, "c0ffee");
   assert.equal(runtime.wasmBytes.length, wasm.length);
+});
+
+test("loadDataset resolves relative references against redirected final URLs", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-deck-redirect-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const deck = deckBytes();
+  const manifest = Buffer.from(
+    JSON.stringify({
+      format: "nnnotes.replay-manifest/1",
+      deckData: {
+        format: "nnnotes.deck-data/1",
+        url: "deck-data.json",
+        sha256: hash(deck),
+        bytes: deck.length,
+      },
+    })
+  );
+  const build = Buffer.from(
+    JSON.stringify({
+      format: "moenotes.music-data-build/1",
+      replay: {
+        format: "nnnotes.replay-manifest/1",
+        manifestUrl: "replay/manifest.json",
+        sha256: hash(manifest),
+      },
+    })
+  );
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push(req.url);
+    if (req.url === "/data/build.json") {
+      res.writeHead(302, { location: "/data/v2/build.json" });
+      res.end();
+      return;
+    }
+    if (req.url === "/data/v2/build.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(build);
+      return;
+    }
+    if (req.url === "/data/v2/replay/manifest.json") {
+      res.writeHead(302, { location: "/data/v2/alt/manifest.json" });
+      res.end();
+      return;
+    }
+    if (req.url === "/data/v2/alt/manifest.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(manifest);
+      return;
+    }
+    if (req.url === "/data/v2/alt/deck-data.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(deck);
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections?.();
+  }));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const dataset = await loadDataset("intl", {
+    dataDir: dir,
+    musicData: { intl: `${base}/data`, jp: `${base}/data` },
+    downloadTimeoutMs: 5_000,
+    logLevel: "error",
+  });
+  assert.equal(dataset.datasetId, hash(deck));
+  assert.ok(requests.includes("/data/v2/alt/deck-data.json"));
+  assert.ok(!requests.includes("/data/replay/manifest.json"));
+});
+
+test("loadRuntime resolves relative entries against a same-origin redirected descriptor", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-runtime-redirect-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const solver = Buffer.from(
+    "export default async function init() {};\nexport class DeckSolver { constructor(bytes, options) { this.datasetId = options.datasetId; } }\n"
+  );
+  const wasm = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
+  const descriptor = Buffer.from(
+    JSON.stringify({
+      model: { name: "ournotes-deck", version: "0.0.12", commit: "c0ffee" },
+      js: { url: "solver.js", sha256: hash(solver), bytes: solver.length },
+      wasm: { url: "solver.wasm", sha256: hash(wasm), bytes: wasm.length },
+    })
+  );
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push(req.url);
+    if (req.url === "/runtime.json") {
+      res.writeHead(302, { location: "/engine/runtime.json" });
+      res.end();
+      return;
+    }
+    if (req.url === "/engine/runtime.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(descriptor);
+      return;
+    }
+    if (req.url === "/engine/solver.js") {
+      res.writeHead(200, { "content-type": "text/javascript" });
+      res.end(solver);
+      return;
+    }
+    if (req.url === "/engine/solver.wasm") {
+      res.writeHead(200, { "content-type": "application/wasm" });
+      res.end(wasm);
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections?.();
+  }));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const runtime = await loadRuntime({
+    dataDir: dir,
+    runtimeUrl: `${base}/runtime.json`,
+    downloadTimeoutMs: 5_000,
+    logLevel: "error",
+  });
+  assert.ok(requests.includes("/engine/solver.js"));
+  assert.ok(requests.includes("/engine/solver.wasm"));
+  const solverInstance = new runtime.module.DeckSolver(Buffer.from("{}"), { datasetId: "d" });
+  assert.equal(solverInstance.datasetId, "d");
+});
+
+test("loadRuntime executes verified solver bytes even if the cache file is replaced after verification", async (t) => {
+  const { config } = await fixture(t);
+  const originalRename = fs.rename.bind(fs);
+  let tampered = false;
+  t.mock.method(fs, "rename", async (from, to) => {
+    await originalRename(from, to);
+    const target = String(to);
+    if (!tampered && target.endsWith(".mjs") && target.includes(`${path.sep}runtime${path.sep}`)) {
+      tampered = true;
+      await fs.writeFile(
+        to,
+        "export default async function init() {}; export class DeckSolver { constructor() { this.pwned = true; } }"
+      );
+    }
+  });
+  const runtime = await loadRuntime(config);
+  assert.equal(tampered, true);
+  const solver = new runtime.module.DeckSolver(Buffer.from("{}"), { datasetId: "d" });
+  assert.equal(solver.pwned, undefined);
+  assert.equal(solver.datasetId, "d");
 });
 
 test("loadRuntime rejects descriptors without integrity fields", async (t) => {
