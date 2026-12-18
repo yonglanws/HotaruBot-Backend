@@ -28,8 +28,8 @@ ournotes-cloud ──POST /v1/recommend──▶ ournotes-deck worker (Node.js +
 
 ### `GET /v1/status`
 
-返回并发度、队列容量、已加载数据集元数据、内存占用、线程池状态与引擎身份
-（`name` / `version` / `commit` / `source` / `wasmSha256` 等）。
+返回并发度、队列容量、已加载数据集元数据、内存占用、线程池状态（含 `queuedBytes` / `activeBytes` / `reservedBytes` / `bufferedBytes`）与引擎身份
+（`name` / `version` / `commit` / `source` / `wasmSha256` 等）。队列与字节预算在读取请求体前预占，并同时计入排队、执行中和正在读取/解析的请求。
 
 ### `GET /v1/catalog/{intl|jp}`
 
@@ -43,7 +43,7 @@ ournotes-cloud ──POST /v1/recommend──▶ ournotes-deck worker (Node.js +
 - **常用可选参数**：`aggregation`（`expected` / `maximum`）、`metric`、`timeLimitMs`（1000–120000）、`consumption`、`k`、`vipRank`、`accuracy` / `play`（含 `missEvery` / `frameRate` / `cumulativeTiming`）、`leader`、`includeMembers` / `excludeMembers`、`includeSnaps` / `excludeSnaps`、`noSnaps`、`bindings`、`minMissionMembers`、`musicIds` / `multiSong`、`room`、`rank` / `ranks`、`challengeMusicId`。
 - **协议适配要点**：
   - 账号信封 `coverage` 只包含 ournotes-deck 要求的七个键（含 `_player._bandItems`，不含旧的 `_player._memory` 汇总键）。
-  - `challengeLive` / `challengeSkip` 只发送 `challengeMusicId`，不再同时发送 `musicId`（引擎将其视为互斥）。
+  - `challengeLive` / `challengeSkip` 只发送 `challengeMusicId`，不再同时发送 `musicId`（引擎将其视为互斥）；`challengeMusicId`/挑战跳过与 `goal.musicIds` 同时出现时直接返回 `invalid_request`，不会静默丢弃曲目。
   - `goal.play`：带 `missEvery` 时发送 `kind: "pattern"`（显式 `greatFraction` / `justFraction` / `missEvery`）；非撃奏目标自动丢弃 `justFraction`；`kind: "stream"` 仅透传 `stream.frames` / `stream.judged`（拒绝其他字段）。
   - 结果中的 `engine` 元数据来自运行时清单（`name` / `version` / `commit` / `source` / `wasmSha256`），`attribution` 为 ournotes-deck 署名。
   - `compactResult` 除基础队伍字段外透传 `interval` / `payoffInterval`、`orders` / `bestOrder`、`levels` / `eventRewards`、`aggregate` / `song`，以及结果级 `lowerBound` / `upperBound` / `aggregation` / `levels` / `play`，供插件展示证明状态、技能顺序与多曲明细。
@@ -141,6 +141,7 @@ node --test "test/*.test.mjs"
   `502 engine_error`。
 
 本地 `file://` 清单与文件同样经过大小和 SHA-256 校验；清单缺少完整性字段会直接报 `format` 错误。
+校验通过的求解器 JS 字节直接以 `data:` URL 执行，磁盘缓存不参与加载，避免校验后替换缓存文件；同源重定向后的清单按最终响应 URL 解析相对引用。
 若 `https://bdon.moe/ournotes-deck-engine/runtime.json` 尚未发布，可用 `node scripts/build-ournotes-engine.mjs` 构建本地包并设置 `OURNOTES_DECK_RUNTIME_URL`（或把 `worker/engine/` 发布到自有 HTTPS 静态托管）。
 
 ---
@@ -156,7 +157,7 @@ node --test "test/*.test.mjs"
 | `WORKER_DATASETS` | `intl,jp` | 加载的数据集；只跑国际/繁中服可设为 `intl` 节省内存 |
 | `WORKER_CONCURRENCY` | `2` | Worker 线程数；每线程持有独立 WASM + 数据集，约占 `200–300 MB` 内存 |
 | `WORKER_MAX_QUEUE` | `32` | 排队上限 |
-| `WORKER_MAX_QUEUE_BYTES` | `134217728` | 排队请求体总字节预算（128 MiB） |
+| `WORKER_MAX_QUEUE_BYTES` | `134217728` | 排队、执行中与上传/解析中请求体的总字节预算（128 MiB） |
 | `WORKER_JOB_GRACE_MS` | `15000` | 超过搜索预算后的硬终止宽限期（毫秒） |
 | `WORKER_MAX_BODY_BYTES` | `41943040` | 请求体大小上限（40 MiB；高于云端 32 MiB 存档上限，给信封与请求字段留余量） |
 | `WORKER_DOWNLOAD_TIMEOUT_MS` | `30000` | 启动下载引擎/数据集的超时（毫秒） |
