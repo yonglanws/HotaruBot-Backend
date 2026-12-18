@@ -50,7 +50,7 @@
 
 ```text
 历史曲线链路：
-moenotes-ranking 采样器 ──(仅走 gateway，默认 0.25 rps)──▶ ranking.db（变化样本 + 30m 心跳 + poll_log）
+moenotes-ranking 采样器 ──(默认 gateway，支持 openplatform/hybrid，默认 0.25 rps)──▶ ranking.db（变化样本 + 30m 心跳 + poll_log）
 前端插件 → cloud /v1/ranking/*（L1/L2 缓存 + 熔断代理）──▶ moenotes-ranking /v1/events/.../line|history
 
 实时兜底链路：
@@ -90,7 +90,7 @@ moenotes-ranking 采样器 ──(仅走 gateway，默认 0.25 rps)──▶ ran
 ```
 
 - **启动与清理**：`ournotes-cloud` 启动时将遗留的 `queued`/`running` 任务收尾为 `failed`；后台维护循环每 10 分钟清理过期缓存与过期配对票据/回执，每小时清理超过 `DECK_JOB_TTL` 的终态任务并按每绑定最多保留 `DECK_JOB_KEEP` 条封顶；解绑时同一事务删除该绑定的 `deck_jobs`，全部绑定解绑后清理 `user_preferences`。
-- **作用域**：组卡请求可由私聊或群聊（`X-BDON-Audience: group`）发起；群聊结果由插件发到群内，存档导入、歌曲进度与私有摘要仍仅限私聊。
+- **作用域**：组卡请求可由私聊或群聊（`X-BDON-Audience: group`）发起；群聊结果由插件发到群内。导入与库存仍仅限私聊；`save-access`、`progression`（仅用于发送者本人 `/查资料` 资料卡展示）与组卡支持私聊或群聊，群聊仍按发送者本人校验属主与快照。
 - **引擎与署名**：worker 从 `OURNOTES_DECK_RUNTIME_URL`（默认 `https://bdon.moe/ournotes-deck-engine/runtime.json`）下载并校验 StarMoe-org/ournotes-deck WASM（固定 commit 见 `worker/src/engine-pin.mjs`），返回中固定附带 `attribution: "Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck"` 与 `engine` 元数据，透传至前端结果图与文本展示。
 
 ## 4. 上游路由、限速与熔断

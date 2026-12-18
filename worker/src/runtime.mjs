@@ -3,7 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const MAX_DOWNLOAD = 64 << 20;
+export const MAX_DOWNLOAD_BYTES = 64 << 20;
+const MAX_DOWNLOAD = MAX_DOWNLOAD_BYTES;
 const HEX64 = /^[0-9a-f]{64}$/i;
 const MAX_REDIRECTS = 4;
 const CACHE_KEEP = 3;

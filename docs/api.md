@@ -218,7 +218,8 @@ X-BDON-Sender: <稳定非空发送者ID，不得为 default>
 X-BDON-Region: tw|jp|en|kr
 ```
 
-- **`POST /v1/bindings`**：请求体 `{"platform","platformUserId","region","profileId"}`，`region` 与范围头必须一致。会尽力查询公开 profile 补全 `playerId` / `displayName`（上游 404 拒绝创建）。同区同 `profileId` 幂等刷新公开元数据，保留 `bindingId`、`generation` 与已有存档快照；同区不同 `profileId` 新建槽位（受 `MAX_BINDINGS_PER_REGION` 限制），不替换旧槽位。`slotOrder` 恒为同区连续的 `1..N`（新增或解绑后自动重排），即用户槽位 `uN`。换绑需先 `DELETE /v1/bindings/{bindingId}` 再 `POST /v1/bindings`，新行不复用旧快照并需重新导入存档。
+- **`POST /v1/bindings`**：请求体 `{"platform","platformUserId","region","profileId"}`，可选 `"setPrimary": true`（布尔值，默认 `false`）在同一区服内把该绑定原子切换为主号；`region` 与范围头必须一致。会尽力查询公开 profile 补全 `playerId` / `displayName`（上游 404 拒绝创建）。同区同 `profileId` 幂等刷新公开元数据，保留 `bindingId`、`generation` 与已有存档快照；同区不同 `profileId` 新建槽位（受 `MAX_BINDINGS_PER_REGION` 限制），不替换旧槽位。`slotOrder` 恒为同区连续的 `1..N`（新增或解绑后自动重排），即用户槽位 `uN`。换绑需先 `DELETE /v1/bindings/{bindingId}` 再 `POST /v1/bindings`，新行不复用旧快照并需重新导入存档。
+- **`PATCH /v1/bindings/{bindingId}/primary`**：需要与 `POST /v1/bindings` 相同的三组范围头（`X-BDON-Platform`、`X-BDON-Sender`、`X-BDON-Region`），请求体可为空或 `{}`。只允许操作当前发送者在同一区服内的绑定：把该绑定设为该区服唯一主号（同区其他绑定清除主号标记，其他区服不受影响），返回更新后的完整绑定 JSON（含 `isPrimary: true`）。绑定不存在、属于他人或区服不匹配返回 `403 proof_required`；缺少范围头或 `bindingId` 非法返回 `400 invalid_request`。`DELETE /v1/bindings/{bindingId}` 删除主号后会由剩余绑定中 `slotOrder` 最小者自动递补。
 - **`GET /v1/bindings/{platform}/{userId}`**：`X-BDON-Region` 存在时按区服过滤，省略时返回该发送者全部区服的绑定列表。
 - **`DELETE /v1/bindings/{bindingId}`**：必须同时匹配平台、发送者与区服。成功删除对应公开绑定并级联删除本地存档快照；**不撤销 Open Platform 上的授权**，但会同时作废该发送者尚未完成的配对票据和完成回执。
 - **`GET /v1/preferences/{platform}/{userId}`**：读取该发送者的默认区服偏好，响应 `{"defaultRegion":"jp"}`；未设置时返回空字符串 `""`（不创建记录）。路径中的 `platform` / `userId` 必须与 `X-BDON-Platform` / `X-BDON-Sender` 范围头一致，否则返回 `403 proof_required`。`metadataScope` 接受 private/group/public audience，响应带 `Cache-Control: no-store`。

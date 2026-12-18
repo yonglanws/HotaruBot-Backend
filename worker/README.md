@@ -143,7 +143,7 @@ node --test "test/*.test.mjs"
   （通过 `MUSIC_DATA_INTL` / `MUSIC_DATA_JP` 指向 `file://` 目录），否则 `/v1/recommend` 会返回
   `502 engine_error`。
 
-本地 `file://` 清单与文件同样经过大小和 SHA-256 校验；清单缺少完整性字段会直接报 `format` 错误。
+本地 `file://` 清单与文件同样经过大小和 SHA-256 校验；清单缺少完整性字段会直接报 `format` 错误。单个下载/数据文件上限为 64 MiB，`scripts/build-live-dataset.mjs` 与运行时共用同一上限，避免生成运行时拒绝加载的数据集。
 校验通过的求解器 JS 字节直接以 `data:` URL 执行，磁盘缓存不参与加载，避免校验后替换缓存文件；同源重定向后的清单按最终响应 URL 解析相对引用。
 若 `https://bdon.moe/ournotes-deck-engine/runtime.json` 尚未发布，可用 `node scripts/build-ournotes-engine.mjs` 构建本地包并设置 `OURNOTES_DECK_RUNTIME_URL`（或把 `worker/engine/` 发布到自有 HTTPS 静态托管）。
 
@@ -157,8 +157,8 @@ node --test "test/*.test.mjs"
 | `WORKER_TOKEN` | 空 | Bearer Token；为空时拒绝 `/v1/*`；模板占位符（如 `change-me...`、`sm_live_xxxx...`）会阻止启动 |
 | `ALLOW_UNAUTHENTICATED` | `0` | 本地调试可设为 `1` 跳过 Bearer 校验 |
 | `DATA_DIR` | `./data` | 引擎与数据集缓存目录 |
-| `WORKER_DATASETS` | `intl,jp` | 加载的数据集；只跑国际/繁中服可设为 `intl` 节省内存 |
-| `WORKER_CONCURRENCY` | `2` | Worker 线程数；每线程持有独立 WASM + 数据集，约占 `200–300 MB` 内存 |
+| `WORKER_DATASETS` | `intl,jp` | 加载的数据集；只跑国际/繁中服可设为 `intl` 节省内存。Compose 中通过 `deploy/.env` 设置（兼容旧变量名 `HANEOKA_WORKER_DATASETS`，`WORKER_DATASETS` 优先） |
+| `WORKER_CONCURRENCY` | `2` | Worker 线程数；每线程持有独立 WASM + 数据集（实测单线程满载 RSS 约 210 MB，2 线程约 256 MB，见 `docs/worker-benchmark.md`）。启动阶段初始化失败会先按退避重试；全部重试耗尽后进程以非零退出码退出，供 Compose 等重启策略重新拉起 |
 | `WORKER_MAX_QUEUE` | `32` | 排队上限 |
 | `WORKER_MAX_QUEUE_BYTES` | `134217728` | 排队、执行中与上传/解析中请求体的总字节预算（128 MiB） |
 | `WORKER_JOB_GRACE_MS` | `15000` | 超过搜索预算后的硬终止宽限期（毫秒） |

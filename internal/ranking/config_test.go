@@ -12,7 +12,7 @@ import (
 func clearRankingEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
-		"RANKING_DATA_DIR", "RANKING_DB_PATH", "RANKING_ADMIN_KEY", "RANKING_UPSTREAM_MODE",
+		"RANKING_LISTEN_ADDR", "RANKING_DATA_DIR", "RANKING_DB_PATH", "RANKING_ADMIN_KEY", "RANKING_UPSTREAM_MODE",
 		"RANKING_GATEWAY_BASE", "RANKING_GATEWAY_KEY", "RANKING_OPEN_PLATFORM_BASE",
 		"RANKING_OPEN_PLATFORM_KEY", "RANKING_MAX_RPS", "RANKING_SAMPLE_WORKERS", "RANKING_TIMEOUT",
 		"RANKING_RETRY_MAX", "RANKING_SAMPLE_INTERVAL", "RANKING_SAMPLE_FAST_INTERVAL",
@@ -30,6 +30,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	cfg, err := LoadConfig()
 	if err != nil {
 		t.Fatalf("load: %v", err)
+	}
+	if cfg.ListenAddr != "127.0.0.1:8083" {
+		t.Fatalf("standalone default listen must stay loopback-only, got %q", cfg.ListenAddr)
 	}
 	if cfg.MaxRPS != 0.25 || cfg.SampleWorkers != 2 {
 		t.Fatalf("sampler defaults: %+v", cfg)

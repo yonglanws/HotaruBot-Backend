@@ -97,3 +97,45 @@ setTimeout(() => process.emit("SIGTERM"), 600);`
     `second signal did not force exit promptly (${result.elapsed}ms)`
   );
 });
+
+test("startup failure exhausts retries and exits non-zero instead of staying unhealthy", { timeout: 12_000 }, async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-startup-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const port = await freePort();
+  const child = spawn(process.execPath, [serverPath], {
+    cwd: workerDir,
+    env: {
+      ...process.env,
+      LISTEN_ADDR: `127.0.0.1:${port}`,
+      WORKER_TOKEN: "test-token",
+      WORKER_CONCURRENCY: "1",
+      WORKER_DATASETS: "intl",
+      MUSIC_DATA_INTL: "file:///nonexistent/music-data",
+      MUSIC_DATA_JP: "file:///nonexistent/music-data",
+      OURNOTES_DECK_RUNTIME_URL: pathToFileURL(path.join(dir, "missing-runtime.json")).href,
+      DATA_DIR: path.join(dir, "data"),
+      LOG_LEVEL: "error",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString("utf8");
+  });
+  const started = Date.now();
+  const result = await new Promise((resolve) => {
+    const guard = setTimeout(() => child.kill(), 9_000);
+    guard.unref?.();
+    child.on("exit", (code, signal) => {
+      clearTimeout(guard);
+      resolve({ code, signal, elapsed: Date.now() - started });
+    });
+  });
+  assert.equal(
+    result.code,
+    1,
+    `expected startup failure exit, got code=${result.code} signal=${result.signal} ` +
+      `elapsed=${result.elapsed} stderr=${stderr}`
+  );
+  assert.match(stderr, /worker pool could not start after retries/);
+});

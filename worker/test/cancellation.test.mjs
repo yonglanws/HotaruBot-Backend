@@ -589,6 +589,7 @@ test("catalog endpoint reports unavailable datasets and enriches loaded catalogs
   assert.deepEqual(loaded.body.characters, []);
   assert.deepEqual(loaded.body.bands, []);
   assert.equal(loaded.body.musics[0].id, 100001);
+  assert.deepEqual(loaded.body.musics[0].scoreIds, { expert: 10000103 });
   assert.equal(loaded.body.musics[0].title, null);
 });
 

@@ -78,6 +78,12 @@ cp .env.example .env
 # 设置 OPEN_PLATFORM_INVITE=https://bdon.moe/account（旧模板的控制台地址会归一化）
 # 私聊配对与存档属主核验：模板已设 OWNER_VERIFIER_MODE=starmoe（需 OPEN_PLATFORM_CLIENT_ID 与 OPEN_PLATFORM_APP_KEY）
 
+# 容器数据目录与属主：cloud/ranking 以 UID 65532 运行，worker 以 UID 1000 运行
+# （Linux/Docker 主机；Windows / Docker Desktop 请使用 Docker Volume 或容器内调整权限）
+mkdir -p data/cloud data/haneoka data/ranking
+sudo chown -R 65532:65532 data/cloud data/ranking
+sudo chown -R 1000:1000 data/haneoka
+
 docker compose up -d --build
 curl -s http://127.0.0.1:8081/healthz
 curl -s http://127.0.0.1:8081/readyz

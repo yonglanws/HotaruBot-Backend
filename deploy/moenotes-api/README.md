@@ -9,8 +9,10 @@
 在 `deploy/` 目录下执行：
 
 ```bash
-mkdir -p data/moenotes-api data/cloud accounts/international
-chmod 700 data/moenotes-api data/cloud accounts accounts/international
+mkdir -p data/moenotes-api accounts/international
+chmod 700 data/moenotes-api accounts accounts/international
+# cloud / ranking / haneoka-worker 的数据目录另行创建并按各自容器 UID 授权：
+# data/cloud、data/ranking -> 65532:65532；data/haneoka -> 1000:1000（见 docs/deployment.md）
 ```
 
 > 准备配置文件与账号文件时可用当前用户写入；启动容器前必须把配置目录与账号目录交给容器 UID/GID 65532（见步骤 4），否则 `moenotes-api` 读不到 `config.toml` 或 `accounts/`。Windows / Docker Desktop 环境下建议使用 Docker Volume 或在容器内调整权限，NTFS ACL 无法直接映射 Unix `0600`。

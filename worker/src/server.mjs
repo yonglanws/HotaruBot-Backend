@@ -489,6 +489,19 @@ try {
   log("info", "worker pool ready", pool.status());
 } catch (error) {
   log("error", "worker pool failed to start", { error: error.message });
+  // The pool retries initial slot failures in the background. Wait for either a
+  // recovered serving slot or retry exhaustion; an unrecoverable worker must
+  // exit non-zero so the container/orchestrator restarts it instead of staying
+  // alive and permanently unhealthy on /healthz.
+  const outcome = await pool.startupOutcome();
+  if (outcome.ok) {
+    log("info", "worker pool recovered during startup retries", pool.status());
+  } else {
+    log("error", "worker pool could not start after retries", {
+      error: outcome.error.message,
+    });
+    await shutdown("startup_failure", 1);
+  }
 }
 
 metaPromise.then((results) => {
@@ -501,7 +514,7 @@ metaPromise.then((results) => {
   log("info", "music metadata ready", { lines: Object.keys(meta) });
 });
 
-async function shutdown(signal) {
+async function shutdown(signal, exitCode = 0) {
   if (shuttingDown) {
     log("warn", "received second signal, forcing exit", { signal });
     server.closeAllConnections?.();
@@ -527,5 +540,5 @@ async function shutdown(signal) {
   await Promise.allSettled([pool.close(), serverClosed]);
   clearTimeout(forceTimer);
   server.closeIdleConnections?.();
-  process.exit(0);
+  process.exit(exitCode);
 }

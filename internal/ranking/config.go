@@ -84,7 +84,7 @@ func isPlaceholderSecret(value string) bool {
 func LoadConfig() (Config, error) {
 	dataDir := envString("RANKING_DATA_DIR", "./data")
 	cfg := Config{
-		ListenAddr:       envString("RANKING_LISTEN_ADDR", ":8083"),
+		ListenAddr:       envString("RANKING_LISTEN_ADDR", "127.0.0.1:8083"),
 		MetricsAddr:      envString("RANKING_METRICS_ADDR", ""),
 		DataDir:          dataDir,
 		DBPath:           envString("RANKING_DB_PATH", filepath.Join(dataDir, "ranking.db")),

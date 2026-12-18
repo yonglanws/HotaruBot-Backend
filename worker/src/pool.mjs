@@ -41,6 +41,7 @@ export class Pool {
       this.resolveReady = resolve;
       this.rejectReady = reject;
     });
+    this.startupWaiters = [];
     this.settled = 0;
     for (let index = 0; index < size; index++) {
       this.slots.push(this.createSlot(index));
@@ -132,6 +133,38 @@ export class Pool {
     else this.rejectReady(new PoolError("unavailable", failureMessage));
   }
 
+  startupError() {
+    return new PoolError(
+      "unavailable",
+      this.slots.find((slot) => slot.fatal)?.fatal || "no ournotes-deck worker thread is available"
+    );
+  }
+
+  startupExhausted() {
+    return this.slots.every((slot) => slot.dead && !slot.restartTimer);
+  }
+
+  // After readyPromise rejects on an initial failure the pool may still be
+  // retrying slots in the background. Resolve once either a slot is serving
+  // again or every slot has exhausted its restart budget.
+  startupOutcome() {
+    if (this.slots.some((slot) => this.isServing(slot))) return Promise.resolve({ ok: true });
+    if (this.startupExhausted()) return Promise.resolve({ ok: false, error: this.startupError() });
+    return new Promise((resolve) => this.startupWaiters.push(resolve));
+  }
+
+  notifyStartupWaiters() {
+    if (this.startupWaiters.length === 0) return;
+    if (this.slots.some((slot) => this.isServing(slot))) {
+      for (const resolve of this.startupWaiters.splice(0)) resolve({ ok: true });
+      return;
+    }
+    if (this.startupExhausted()) {
+      const error = this.startupError();
+      for (const resolve of this.startupWaiters.splice(0)) resolve({ ok: false, error });
+    }
+  }
+
   clearInitTimer(slot) {
     if (!slot.initTimer) return;
     clearTimeout(slot.initTimer);
@@ -197,6 +230,7 @@ export class Pool {
       }
       this.markInitialSettled(slot);
       this.settleInitialReady(slot.fatal || "no ournotes-deck worker thread is available");
+      this.notifyStartupWaiters();
       this.pump();
       return;
     }
@@ -226,6 +260,7 @@ export class Pool {
         else if (!this.slots.some((entry) => entry.dead && entry.restartTimer)) {
           this.settleInitialReady(fatalMessage);
         }
+        this.notifyStartupWaiters();
         return;
       }
       this.onSlotFailure(slot, new Error(fatalMessage), {
@@ -284,6 +319,7 @@ export class Pool {
     else if (!this.slots.some((entry) => entry.dead && entry.restartTimer)) {
       this.settleInitialReady(message);
     }
+    this.notifyStartupWaiters();
     this.pump();
   }
 
@@ -321,6 +357,7 @@ export class Pool {
         new PoolError("unavailable", slot.fatal || "no ournotes-deck worker thread is available")
       );
     }
+    this.notifyStartupWaiters();
     this.pump();
   }
 

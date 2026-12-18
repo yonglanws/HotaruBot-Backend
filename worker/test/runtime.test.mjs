@@ -6,11 +6,22 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { loadDataset, loadMusicMeta, loadRuntime, sha256, RuntimeError } from "../src/runtime.mjs";
+import {
+  loadDataset,
+  loadMusicMeta,
+  loadRuntime,
+  MAX_DOWNLOAD_BYTES,
+  sha256,
+  RuntimeError,
+} from "../src/runtime.mjs";
 
 function hash(bytes) {
   return crypto.createHash("sha256").update(bytes).digest("hex");
 }
+
+test("download cap is the shared 64 MiB runtime/builder limit", () => {
+  assert.equal(MAX_DOWNLOAD_BYTES, 64 << 20);
+});
 
 function deckBytes() {
   return Buffer.from(

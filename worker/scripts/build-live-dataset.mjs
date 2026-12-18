@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { MAX_DOWNLOAD_BYTES } from "../src/runtime.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
@@ -66,7 +67,8 @@ const sha256Hex = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const jsonBytes = (value) => Buffer.from(JSON.stringify(value), "utf8");
 const HEX64 = /^[0-9a-f]{64}$/i;
 
-const MAX_DOWNLOAD_BYTES = 128 << 20;
+// Match the worker runtime's per-file download cap so a dataset that builds
+// here is always loadable by worker startup.
 const MAX_REDIRECTS = 4;
 
 function decodedPathname(url, label) {

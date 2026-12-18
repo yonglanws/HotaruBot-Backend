@@ -74,6 +74,7 @@ cd deploy
 | | `OURNOTES_DECK_RUNTIME_URL` | 可选；默认 `https://bdon.moe/ournotes-deck-engine/runtime.json`。Compose 将宿主机 `worker/engine/` 只读挂载到 `/app/engine`，容器内本地运行时填 `file:///app/engine/runtime.json`；本机二进制填 `file:///绝对路径/.../runtime.json` |
 | | `MUSIC_DATA_INTL` / `MUSIC_DATA_JP` | 可选；数据集基址。线上发布快照可能缺少当前引擎所需的 1.3.1 表/新卡，建议执行 `cd worker && node scripts/build-live-dataset.mjs --out engine/dataset`，Compose 会将其只读挂载到 `/app/engine`，再用 `file:///app/engine/dataset/intl` 与 `file:///app/engine/dataset/jp` 指向本地合并数据集 |
 | | `HANEOKA_WORKER_CONCURRENCY` | Worker 线程数（默认 `2`，每线程约 200–300 MB 内存） |
+| | `WORKER_DATASETS` | worker 加载的数据集（`intl` / `jp`，逗号分隔，默认 `intl,jp`）；Compose 从 `deploy/.env` 读取，兼容旧变量名 `HANEOKA_WORKER_DATASETS`（`WORKER_DATASETS` 优先） |
 | | `DECK_MAX_CONCURRENT` / `DECK_QUEUE_SIZE` | cloud 发往 worker 的并发数与有界队列深度（建议前者 `<=` Worker 线程数） |
 | | `DECK_MAX_PENDING_PER_USER` | 单个发送者允许同时处于 `queued`/`running` 的组卡任务上限（默认 `4`）；超出返回 `429 deck_user_limit` |
 | | `DECK_JOB_TTL` / `DECK_JOB_KEEP` | 旧组卡任务清理周期与每绑定保留条数（默认 `168h` / `20`；负数会阻止启动） |
@@ -123,11 +124,15 @@ docker compose --profile ranking up -d --build moenotes-ranking
 docker compose up -d --force-recreate cloud   # 让 cloud 读取 RANKING_* 变更
 ```
 
-`moenotes-ranking` 的端口只发布到宿主 `127.0.0.1:8083`，cloud 通过容器内网 `http://moenotes-ranking:8083` 访问；Compose 将 `MOENOTES_API_KEY` / `OPEN_PLATFORM_APP_KEY` 映射给 ranking 的上游 Key，并把数据目录固定为 `/data`。如需 Prometheus 指标，在 `deploy/.env` 设置 `RANKING_METRICS_ADDR` 为容器内私有监听地址并确保只在内网抓取，不发布宿主端口。
+`moenotes-ranking` 的端口只发布到宿主 `127.0.0.1:8083`，cloud 通过容器内网 `http://moenotes-ranking:8083` 访问；Compose 不使用 `env_file: .env`，只显式映射 ranking 自己的 `RANKING_*` 变量并把 `MOENOTES_API_KEY` / `OPEN_PLATFORM_APP_KEY` 映射给 ranking 的上游 Key（不会把 `SAVE_ENCRYPTION_KEY`、`HANEOKA_WORKER_TOKEN` 等无关 cloud 密钥传入 ranking 容器），数据目录固定为 `/data`。如需 Prometheus 指标，在 `deploy/.env` 设置 `RANKING_METRICS_ADDR` 为容器内私有监听地址并确保只在内网抓取，不发布宿主端口。
 
 **方式 B：独立二进制（同机或本机开发）**
 
 ```bash
+# 以下命令从仓库根目录执行（若上一步仍在 deploy/ 内，先 cd ..）
+# 首次运行先复制模板并替换其中的占位符密钥（RANKING_API_KEY / RANKING_ADMIN_KEY / RANKING_GATEWAY_KEY 等）
+cp deploy/ranking.env.example deploy/ranking.env
+mkdir -p data
 go build -trimpath -ldflags="-s -w" -o bin/moenotes-ranking ./cmd/moenotes-ranking
 # Windows 下输出 bin/moenotes-ranking.exe
 set -a; . deploy/ranking.env; set +a
@@ -167,11 +172,16 @@ set -a; . deploy/ranking.env; set +a
 
 ```bash
 # 启动 cloud（CLOUD_API_KEY 必填；仅本地开发可显式用 ALLOW_DEV_API_KEY=1 允许开发回退密钥）
+# 默认 UPSTREAM_MODE=hybrid 需要同时配置网关与开放平台凭据；仅本地联调可显式选 gateway 并设置 MOENOTES_API_KEY
+# （需与本地 moenotes-api config.toml 的 api_key 一致；仅验证启动可先用随机非占位符值）。
 export GOTOOLCHAIN=local
+export UPSTREAM_MODE=gateway
 export CLOUD_API_KEY="$(openssl rand -hex 24)"
+export MOENOTES_API_KEY="$(openssl rand -hex 24)"
 ./.toolchain/go/bin/go.exe run ./cmd/ournotes-cloud
 
-# 启动 worker（另一终端）
+# 启动 worker（另一终端；组卡联调时在 cloud 侧设置
+# HANEOKA_WORKER_URL=http://127.0.0.1:8082 与 HANEOKA_WORKER_TOKEN=dev-token）
 cd worker
 WORKER_TOKEN=dev-token DATA_DIR=./data node src/server.mjs
 ```
@@ -224,11 +234,11 @@ BDON_CONTRACT_PLUGIN_DIR=/absolute/path/to/astrbot_plugin_bdon bash scripts/chec
 | `/healthz` 返回 200 但查询返回 503 | 检查 `http://127.0.0.1:8080/v1/status`；确认游戏账号、SDK 同意状态与客户端版本号 |
 | 接口返回 401 | 核对前端 `cloud_api_key` 与后端 `CLOUD_API_KEY` 是否一致 |
 | 服务启动即报 `still contains a placeholder value` | 仍在使用模板占位符（如 `change-me...`、`sm_live_xxxx...`）；把对应变量替换为真实随机值/密钥后重启，不要复用示例值 |
-| 私有接口返回 403 `proof_required` | 作用域头不匹配（导入/进度仅私聊，组卡支持私聊或群聊）、存档配对已过期/被撤销，或核验器拒绝当前聊天身份；确认已设 `OWNER_VERIFIER_MODE=starmoe`，并在私聊发送「绑定 MoeNotes」重新完成一次性配对（不要走账号页手动授权） |
+| 私有接口返回 403 `proof_required` | 作用域头不匹配（导入/库存仅私聊；`save-access`/`progression`/组卡支持私聊或群聊，群聊仍核验发送者本人）、存档配对已过期/被撤销，或核验器拒绝当前聊天身份；确认已设 `OWNER_VERIFIER_MODE=starmoe`，并在私聊发送「绑定 MoeNotes」重新完成一次性配对（不要走账号页手动授权） |
 | 私有接口返回 429 `owner_verifier_rate_limited` | StarMoe `verify-owner` 配额/限流耗尽；按 `Retry-After` 退避，检查 Open Platform 应用配额与调用放大 |
 | `POST /v1/binding-links` 返回 `503 binding_links_disabled` | 未启用 `OWNER_VERIFIER_MODE=starmoe`，或缺少 `OPEN_PLATFORM_CLIENT_ID` / `OPEN_PLATFORM_APP_KEY` |
 | `POST /v1/binding-links` 或 `/status` 返回 `503 binding_link_unavailable` / `429 binding_link_rate_limited` | 同一发送者在上一个待确认票据仍有效时发起过快（`BINDING_LINK_COOLDOWN`，默认 30s；已完成的配对不阻塞下一次发起），或 StarMoe Open Platform 配对接口不可用、配额不足或应用凭据错误；按 `Retry-After` 退避，冷却拒绝不会替换当前有效票据 |
 | 活动编队接口返回 502 | StarMoe Open Platform `/moenotes/{region}/event/{eventId}/deck/{playerId}` 当前对有效请求直接返回 502（与 cloud 路径/参数形状无关；profile、ranking 等接口正常）。插件资料页会自动回退到本人存档中的当前编队，并对 502/503/504 做 180 秒全局退避；`查卡组` 查询本人时也会回退到存档当前编队。 |
 | 组卡状态为 `unavailable` | 未设置 `HANOEKA_WORKER_URL` 或 ournotes-deck worker 未配置 |
 | 组卡 `failed` 且提示 `deck engine ...` | 活动/歌曲不在当前数据集、难度不存在或加成参数越界；先用 `组卡活动` / `组卡歌曲` 核对 |
-| `haneoka-worker`（ournotes-deck）`/healthz` 持续 503 | 查看 `docker compose logs -f haneoka-worker`；若报 `integrity` 删掉 `deploy/data/haneoka` 重试；确认 `OURNOTES_DECK_RUNTIME_URL` 可访问 |
+| `haneoka-worker`（ournotes-deck）`/healthz` 持续 503 | 查看 `docker compose logs -f haneoka-worker`；初始化失败会按退避重试，耗尽后进程以非零退出码退出并由 Compose 的 `restart: unless-stopped` 拉起；若报 `integrity` 删掉 `deploy/data/haneoka` 重试；确认 `OURNOTES_DECK_RUNTIME_URL` 可访问 |

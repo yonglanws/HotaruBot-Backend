@@ -27,7 +27,7 @@ if (!Number.isInteger(listen.port) || listen.port <= 0 || listen.port > 65535) {
 
 const datasetLines = [
   ...new Set(
-    (process.env.WORKER_DATASETS || "intl,jp")
+    (process.env.WORKER_DATASETS || process.env.HANEOKA_WORKER_DATASETS || "intl,jp")
       .split(",")
       .map((line) => line.trim().toLowerCase())
       .filter(Boolean)

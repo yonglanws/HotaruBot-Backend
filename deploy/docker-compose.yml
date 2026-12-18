@@ -57,7 +57,10 @@ services:
       DATA_DIR: /data
       WORKER_TOKEN: ${HANEOKA_WORKER_TOKEN:?set HANEOKA_WORKER_TOKEN in deploy/.env}
       WORKER_CONCURRENCY: ${HANEOKA_WORKER_CONCURRENCY:-2}
-      WORKER_DATASETS: ${HANEOKA_WORKER_DATASETS:-intl,jp}
+      # WORKER_DATASETS is the worker-native name; HANEOKA_WORKER_DATASETS is
+      # kept as a legacy override (worker falls back to it when unset).
+      WORKER_DATASETS: ${WORKER_DATASETS:-}
+      HANEOKA_WORKER_DATASETS: ${HANEOKA_WORKER_DATASETS:-}
       # Optional override; empty uses https://bdon.moe/ournotes-deck-engine/runtime.json
       OURNOTES_DECK_RUNTIME_URL: ${OURNOTES_DECK_RUNTIME_URL:-}
       # Optional local dataset directories (worker/scripts/build-live-dataset.mjs)
@@ -95,20 +98,34 @@ services:
       context: ..
       dockerfile: Dockerfile.ranking
     restart: unless-stopped
-    env_file: .env
+    # No env_file: expose only the ranking inputs and upstream keys instead of
+    # handing every cloud secret (SAVE_ENCRYPTION_KEY, worker token, etc.) to
+    # this service. Values are read from deploy/.env by Compose interpolation.
     environment:
       RANKING_LISTEN_ADDR: ":8083"
+      RANKING_METRICS_ADDR: ${RANKING_METRICS_ADDR:-}
       RANKING_DATA_DIR: /data
       RANKING_DB_PATH: /data/ranking.db
+      RANKING_API_KEY: ${RANKING_API_KEY:-}
+      RANKING_ADMIN_KEY: ${RANKING_ADMIN_KEY:-}
       RANKING_GATEWAY_BASE: http://moenotes-api:8080
       RANKING_GATEWAY_KEY: ${MOENOTES_API_KEY:-}
+      RANKING_OPEN_PLATFORM_BASE: ${OPEN_PLATFORM_BASE:-https://passport.bdon.moe/api/open/v1}
       RANKING_OPEN_PLATFORM_KEY: ${OPEN_PLATFORM_APP_KEY:-}
       RANKING_UPSTREAM_MODE: ${RANKING_UPSTREAM_MODE:-gateway}
       RANKING_MAX_RPS: ${RANKING_MAX_RPS:-0.25}
       RANKING_SAMPLE_WORKERS: ${RANKING_SAMPLE_WORKERS:-2}
       RANKING_TIMEOUT: ${RANKING_TIMEOUT:-10s}
       RANKING_RETRY_MAX: ${RANKING_RETRY_MAX:-3}
+      RANKING_SAMPLE_INTERVAL: ${RANKING_SAMPLE_INTERVAL:-}
+      RANKING_SAMPLE_FAST_INTERVAL: ${RANKING_SAMPLE_FAST_INTERVAL:-}
+      RANKING_SAMPLE_FINAL_INTERVAL: ${RANKING_SAMPLE_FINAL_INTERVAL:-}
+      RANKING_MIN_INTERVAL: ${RANKING_MIN_INTERVAL:-}
+      RANKING_MAX_INTERVAL: ${RANKING_MAX_INTERVAL:-}
       RANKING_HEARTBEAT: ${RANKING_HEARTBEAT:-30m}
+      RANKING_RETENTION_RAW: ${RANKING_RETENTION_RAW:-}
+      RANKING_RETENTION_POLL_LOG: ${RANKING_RETENTION_POLL_LOG:-}
+      RANKING_TIERS: ${RANKING_TIERS:-}
       RANKING_LOG_LEVEL: ${RANKING_LOG_LEVEL:-info}
     ports:
       - "127.0.0.1:8083:8083"

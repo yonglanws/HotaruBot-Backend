@@ -3,9 +3,17 @@ name: Prometheus rules
 on:
   push:
     branches: [main, master]
-    paths: ['deploy/prometheus/**', '.github/workflows/alerts.yml']
+    paths:
+      - 'deploy/prometheus/**'
+      - '.github/workflows/alerts.yml'
+      - 'internal/httpapi/metrics.go'
+      - 'internal/ranking/metrics.go'
   pull_request:
-    paths: ['deploy/prometheus/**', '.github/workflows/alerts.yml']
+    paths:
+      - 'deploy/prometheus/**'
+      - '.github/workflows/alerts.yml'
+      - 'internal/httpapi/metrics.go'
+      - 'internal/ranking/metrics.go'
 
 permissions:
   contents: read
