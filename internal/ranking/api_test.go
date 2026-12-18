@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -377,6 +378,26 @@ func TestAdminSampling(t *testing.T) {
 	if rec := request(t, handler, http.MethodPost, "/v1/admin/sampling/tw/99",
 		`{"action":"nope"}`, "admin-key"); rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad action: %d", rec.Code)
+	}
+	for _, interval := range []string{"-1", "86401"} {
+		if rec := request(t, handler, http.MethodPost, "/v1/admin/sampling/tw/99",
+			`{"action":"start","intervalSeconds":`+interval+`}`, "admin-key"); rec.Code != http.StatusBadRequest {
+			t.Fatalf("interval %s: status %d", interval, rec.Code)
+		}
+	}
+}
+
+func TestLineSpeedAndDeltaDoNotOverflow(t *testing.T) {
+	delta, speed, hasSpeed, ok := lineDeltaAndSpeed(500, 400, 60)
+	if !ok || !hasSpeed || delta != 100 || speed != 6000 {
+		t.Fatalf("normal delta=%d speed=%d hasSpeed=%v ok=%v", delta, speed, hasSpeed, ok)
+	}
+	if _, _, _, ok := lineDeltaAndSpeed(math.MinInt64, 1, 60); ok {
+		t.Fatal("overflowing delta was accepted")
+	}
+	speed, ok = speedPerHour(math.MaxInt64, 7200)
+	if !ok || speed != math.MaxInt64/2 {
+		t.Fatalf("large speed=%d ok=%v", speed, ok)
 	}
 }
 

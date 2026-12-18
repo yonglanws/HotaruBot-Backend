@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -313,12 +315,15 @@ func (s *Server) handleLine(w http.ResponseWriter, r *http.Request) {
 		if ok && previous.SampledAt < at {
 			prevScore := previous.Score
 			prevAt := previous.SampledAt
-			delta := score - prevScore
+			delta, speed, hasSpeed, deltaOK := lineDeltaAndSpeed(score, prevScore, at-prevAt)
+			if !deltaOK {
+				response.Tiers = append(response.Tiers, tier)
+				continue
+			}
 			tier.PrevScore = &prevScore
 			tier.PrevScoreAt = &prevAt
 			tier.Delta = &delta
-			if at > prevAt {
-				speed := delta * 3600 / (at - prevAt)
+			if hasSpeed {
 				tier.SpeedPerHour = &speed
 			}
 		}
@@ -532,6 +537,10 @@ func (s *Server) handleAdminSampling(w http.ResponseWriter, r *http.Request) {
 		IntervalSeconds int    `json:"intervalSeconds"`
 	}
 	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if body.IntervalSeconds < 0 || body.IntervalSeconds > 86400 {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "intervalSeconds must be between 1 and 86400")
 		return
 	}
 	now := s.now().Unix()
@@ -833,6 +842,42 @@ func coverageAndGaps(logs []PollLog, from, to int64) (float64, []Gap, bool) {
 		}
 	}
 	return coverage, gaps, true
+}
+
+// lineDeltaAndSpeed computes the score delta and hourly speed without
+// overflowing int64. hasSpeed is false when seconds is not positive or the
+// hourly speed itself cannot be represented.
+func lineDeltaAndSpeed(score, prevScore, seconds int64) (delta, speed int64, hasSpeed, ok bool) {
+	if (prevScore > 0 && score < math.MinInt64+prevScore) ||
+		(prevScore < 0 && score > math.MaxInt64+prevScore) {
+		return 0, 0, false, false
+	}
+	delta = score - prevScore
+	if seconds <= 0 {
+		return delta, 0, false, true
+	}
+	speed, hasSpeed = speedPerHour(delta, seconds)
+	return delta, speed, hasSpeed, true
+}
+
+func speedPerHour(delta, seconds int64) (int64, bool) {
+	if seconds <= 0 {
+		return 0, false
+	}
+	if delta == 0 {
+		return 0, true
+	}
+	if delta > math.MinInt64/3600 && delta < math.MaxInt64/3600 {
+		return delta * 3600 / seconds, true
+	}
+	var numerator, denominator big.Int
+	numerator.Mul(big.NewInt(delta), big.NewInt(3600))
+	denominator.SetInt64(seconds)
+	numerator.Quo(&numerator, &denominator)
+	if !numerator.IsInt64() {
+		return 0, false
+	}
+	return numerator.Int64(), true
 }
 
 // pollGap follows the history API's strict threshold, using the larger of the

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -835,7 +836,13 @@ func boolInt(value bool) int {
 
 // staleWindow is max(3*interval, 180s), in seconds.
 func staleWindow(intervalSeconds int) int64 {
-	window := int64(3 * intervalSeconds)
+	if intervalSeconds <= 0 {
+		return 180
+	}
+	if int64(intervalSeconds) > math.MaxInt64/3 {
+		return math.MaxInt64
+	}
+	window := 3 * int64(intervalSeconds)
 	if window < 180 {
 		window = 180
 	}

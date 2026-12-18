@@ -255,6 +255,24 @@ func TestParseRankingRoundsAndSkipsMissing(t *testing.T) {
 	}
 }
 
+func TestParseRankingRejectsNegativeAndOutOfRangePoints(t *testing.T) {
+	raw := []byte(`{"ranking":[
+		{"rank":1,"point":-5},
+		{"rank":2,"point":1e300},
+		{"rank":3,"point":9223372036854775808},
+		{"rank":4,"point":123.5},
+		{"rank":5,"point":1e19},
+		{"rank":9223372036854775808,"point":10}
+	]}`)
+	scores, anomalies, err := parseRanking(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scores) != 1 || scores[4] != 124 || anomalies[4] != "rounded_point" {
+		t.Fatalf("unexpected scores=%v anomalies=%v", scores, anomalies)
+	}
+}
+
 func TestNextInterval(t *testing.T) {
 	cfg := SamplerConfig{
 		DefaultInterval: 60 * time.Second,

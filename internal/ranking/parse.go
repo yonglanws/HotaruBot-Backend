@@ -32,19 +32,28 @@ func parseRanking(raw []byte) (map[int]int64, map[int]string, error) {
 			continue
 		}
 		rank := int(rankValue)
+		if int64(rank) != rankValue || rank <= 0 {
+			continue
+		}
 		text := item.Point.String()
 		if text == "" {
 			continue
 		}
 		if score, err := item.Point.Int64(); err == nil {
-			scores[rank] = score
+			if score >= 0 {
+				scores[rank] = score
+			}
 			continue
 		}
 		value, err := item.Point.Float64()
-		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
 			continue
 		}
-		scores[rank] = int64(math.Round(value))
+		rounded := math.Round(value)
+		if rounded < 0 || rounded >= 9223372036854775808.0 {
+			continue
+		}
+		scores[rank] = int64(rounded)
 		anomalies[rank] = "rounded_point"
 	}
 	return scores, anomalies, nil
