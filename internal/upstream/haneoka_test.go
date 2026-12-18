@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -112,4 +113,26 @@ func TestHaneokaTransportFailuresMapToUnavailableOrTimeout(t *testing.T) {
 			t.Fatalf("got %v", err)
 		}
 	})
+}
+
+func TestHaneokaDoesNotFollowRedirects(t *testing.T) {
+	var redirected atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirected.Add(1)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer target.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/internal", http.StatusFound)
+	}))
+	defer server.Close()
+	client := NewHaneoka(server.URL, time.Second)
+	_, err := client.ArenaPlayer(context.Background(), "tw", 2, 1, "21111111111")
+	var upstreamErr *Error
+	if !errors.As(err, &upstreamErr) || upstreamErr.Status != http.StatusBadGateway || upstreamErr.Code != "arena_lookup_failed" {
+		t.Fatalf("redirect returned %v, want 502 arena_lookup_failed", err)
+	}
+	if redirected.Load() != 0 {
+		t.Fatalf("Haneoka client followed redirect to another target: hits=%d", redirected.Load())
+	}
 }

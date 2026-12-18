@@ -29,8 +29,15 @@ func NewHaneoka(base string, timeout time.Duration) *Haneoka {
 		timeout = 10 * time.Second
 	}
 	return &Haneoka{
-		base:    strings.TrimRight(strings.TrimSpace(base), "/"),
-		client:  &http.Client{Timeout: timeout},
+		base: strings.TrimRight(strings.TrimSpace(base), "/"),
+		client: &http.Client{
+			Timeout: timeout,
+			// Public lookup responses must not redirect the cloud to another
+			// target (including loopback or internal addresses).
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		maxBody: haneokaMaxBody,
 	}
 }
