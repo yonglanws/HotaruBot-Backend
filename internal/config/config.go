@@ -103,6 +103,28 @@ type Config struct {
 	LogLevel string
 }
 
+func isPlaceholderSecret(value string) bool {
+	lower := strings.ToLower(strings.TrimSpace(value))
+	if lower == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"change-me", "changeme", "replace-me", "replace_me", "placeholder",
+		"your-secret", "your-api-key", "your-token",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	if strings.HasPrefix(lower, "sm_live_") {
+		rest := strings.TrimPrefix(lower, "sm_live_")
+		if rest != "" && strings.Trim(rest, "x") == "" {
+			return true
+		}
+	}
+	return false
+}
+
 func Load() (Config, error) {
 	_ = godotenv.Load()
 	for _, key := range durationEnvKeys {
@@ -184,6 +206,23 @@ func Load() (Config, error) {
 		cfg.ArenaLookupBase = strings.TrimRight(strings.TrimSpace(raw), "/")
 	} else {
 		cfg.ArenaLookupBase = "https://haneoka.org"
+	}
+	for _, secret := range []struct {
+		name  string
+		value string
+	}{
+		{"CLOUD_API_KEY", cfg.APIKey},
+		{"CLOUD_ADMIN_KEY", cfg.AdminKey},
+		{"MOENOTES_API_KEY", cfg.MoenotesAPIKey},
+		{"OPEN_PLATFORM_APP_KEY", cfg.OpenPlatformAppKey},
+		{"OWNER_VERIFIER_TOKEN", cfg.OwnerVerifierToken},
+		{"RANKING_API_KEY", cfg.RankingAPIKey},
+		{"RANKING_ADMIN_KEY", cfg.RankingAdminKey},
+		{"HANEOKA_WORKER_TOKEN", cfg.HaneokaWorkerToken},
+	} {
+		if secret.value != "" && isPlaceholderSecret(secret.value) {
+			return cfg, fmt.Errorf("%s still contains a placeholder value; replace it before starting", secret.name)
+		}
 	}
 	if cfg.ArenaLookupBase != "" {
 		u, err := url.Parse(cfg.ArenaLookupBase)

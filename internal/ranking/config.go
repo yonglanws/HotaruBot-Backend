@@ -50,6 +50,28 @@ type Config struct {
 	LogLevel string
 }
 
+func isPlaceholderSecret(value string) bool {
+	lower := strings.ToLower(strings.TrimSpace(value))
+	if lower == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"change-me", "changeme", "replace-me", "replace_me", "placeholder",
+		"your-secret", "your-api-key", "your-token",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	if strings.HasPrefix(lower, "sm_live_") {
+		rest := strings.TrimPrefix(lower, "sm_live_")
+		if rest != "" && strings.Trim(rest, "x") == "" {
+			return true
+		}
+	}
+	return false
+}
+
 // LoadConfig reads RANKING_* environment variables. Invalid numbers fail
 // startup instead of silently degrading the sampler to an unsafe default.
 func LoadConfig() (Config, error) {
@@ -69,6 +91,19 @@ func LoadConfig() (Config, error) {
 		LogLevel:         envString("RANKING_LOG_LEVEL", "info"),
 	}
 
+	for _, secret := range []struct {
+		name  string
+		value string
+	}{
+		{"RANKING_API_KEY", cfg.APIKey},
+		{"RANKING_ADMIN_KEY", cfg.AdminKey},
+		{"RANKING_GATEWAY_KEY", cfg.GatewayKey},
+		{"RANKING_OPEN_PLATFORM_KEY", cfg.OpenPlatformKey},
+	} {
+		if secret.value != "" && isPlaceholderSecret(secret.value) {
+			return Config{}, fmt.Errorf("%s still contains a placeholder value; replace it before starting", secret.name)
+		}
+	}
 	if cfg.APIKey == "" {
 		return Config{}, fmt.Errorf("RANKING_API_KEY is required")
 	}

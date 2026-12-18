@@ -37,15 +37,41 @@ if (datasetLines.length === 0 || datasetLines.some((line) => !["intl", "jp"].inc
   throw new Error("WORKER_DATASETS must be a comma-separated subset of intl,jp");
 }
 
+function isPlaceholderSecret(value) {
+  const lower = String(value ?? "").trim().toLowerCase();
+  if (!lower) return false;
+  for (const marker of [
+    "change-me",
+    "changeme",
+    "replace-me",
+    "replace_me",
+    "placeholder",
+    "your-secret",
+    "your-api-key",
+    "your-token",
+  ]) {
+    if (lower.includes(marker)) return true;
+  }
+  if (lower.startsWith("sm_live_")) {
+    const rest = lower.slice("sm_live_".length);
+    return rest.length > 0 && /^x+$/.test(rest);
+  }
+  return false;
+}
+
 const requestTimeoutMs = intEnv("WORKER_REQUEST_TIMEOUT_MS", 30_000);
 if (requestTimeoutMs <= 0) {
   throw new Error("WORKER_REQUEST_TIMEOUT_MS must be a positive integer");
+}
+const workerToken = process.env.WORKER_TOKEN || "";
+if (workerToken && isPlaceholderSecret(workerToken)) {
+  throw new Error("WORKER_TOKEN still contains a placeholder value; replace it before starting");
 }
 
 export const config = {
   listen,
   dataDir: path.resolve(process.env.DATA_DIR || "data"),
-  workerToken: process.env.WORKER_TOKEN || "",
+  workerToken,
   allowUnauthenticated: process.env.ALLOW_UNAUTHENTICATED === "1",
   // ournotes-deck runtime descriptor (model/js/wasm with bytes + sha256).
   // Local builds can use a file:// URL; see scripts/build-ournotes-engine.mjs.
