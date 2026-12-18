@@ -49,6 +49,9 @@ cp moenotes-api/config.example.toml data/moenotes-api/config.toml
 ## 4. 校验并启动
 
 ```bash
+# 在 deploy/ 目录执行。首次部署需先创建 Compose 环境文件（整个 compose 文件会做变量插值）
+[ -f .env ] || cp .env.example .env
+
 # 容器以 UID/GID 65532 运行；配置与账号目录须对该用户可读
 sudo chown -R 65532:65532 data/moenotes-api accounts
 docker compose up -d moenotes-api
@@ -56,6 +59,8 @@ docker compose exec moenotes-api moenotes-server check-config
 docker compose restart moenotes-api
 curl -s http://127.0.0.1:8080/healthz
 ```
+
+> 启动 `cloud` / `haneoka-worker` 前必须把 `deploy/.env` 中的占位符替换为真实随机值/密钥（对应服务会拒绝占位符）。
 
 `/healthz` 仅表示进程存活，首次受保护请求才会触发登录并建立游戏会话。可通过状态接口诊断槽位与错误：
 

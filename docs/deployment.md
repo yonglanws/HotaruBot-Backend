@@ -17,6 +17,7 @@
 
 ```bash
 cd deploy
+[ -f .env ] || cp .env.example .env   # Compose 对整个 compose 文件做变量插值，首次需先创建；占位符在启动 cloud/worker 前替换
 mkdir -p data/moenotes-api data/cloud data/haneoka accounts/international
 cp moenotes-api/config.example.toml data/moenotes-api/config.toml
 # 填写 api_key（至少 32 位随机字符）、区服、origin、client_version 与设备/SDK 参数
@@ -48,7 +49,7 @@ curl -s http://127.0.0.1:8080/healthz
 
 ```bash
 cd deploy
-cp .env.example .env
+# .env 已在步骤 1 创建；如跳过步骤 1，先执行 [ -f .env ] || cp .env.example .env
 ```
 
 关键环境变量说明（完整模板见 [deploy/.env.example](../deploy/.env.example)）：
@@ -70,7 +71,7 @@ cp .env.example .env
 | | `UPSTREAM_RPS` / `GATEWAY_RPS` / `OPEN_PLATFORM_RPS` | 客户端令牌桶速率（req/s，0 关闭；非数字、NaN/Inf 或负值会阻止启动） |
 | 个人激奏排行 | `ARENA_LOOKUP_BASE` / `ARENA_LOOKUP_TIMEOUT` | 公开 Haneoka game-records API 基址（默认 `https://haneoka.org`，置空关闭个人排行查询并返回 `503 arena_lookup_disabled`）与超时（默认 `10s`）；仅用于 `/v1/arena/{region}/{seasonID}/player/{profileID}`，不需要密钥或游戏账号；客户端受 `UPSTREAM_MAX_CONCURRENCY` 并发上限与 `UPSTREAM_RPS` 可选令牌桶限制 |
 | 组卡 Worker | `HANEOKA_WORKER_URL` / `HANEOKA_WORKER_TOKEN` | 兼容变量名（指向 ournotes-deck worker）；Compose 内为 `http://haneoka-worker:8082`，Token 与 worker 一致 |
-| | `OURNOTES_DECK_RUNTIME_URL` | 可选；默认 `https://bdon.moe/ournotes-deck-engine/runtime.json`。Compose 将宿主机 `worker/engine/` 只读挂载到 `/app/engine`，容器内本地运行时填 `file:///app/engine/runtime.json`；本机二进制填绝对路径 |
+| | `OURNOTES_DECK_RUNTIME_URL` | 可选；默认 `https://bdon.moe/ournotes-deck-engine/runtime.json`。Compose 将宿主机 `worker/engine/` 只读挂载到 `/app/engine`，容器内本地运行时填 `file:///app/engine/runtime.json`；本机二进制填 `file:///绝对路径/.../runtime.json` |
 | | `MUSIC_DATA_INTL` / `MUSIC_DATA_JP` | 可选；数据集基址。线上发布快照可能缺少当前引擎所需的 1.3.1 表/新卡，建议执行 `cd worker && node scripts/build-live-dataset.mjs --out engine/dataset`，Compose 会将其只读挂载到 `/app/engine`，再用 `file:///app/engine/dataset/intl` 与 `file:///app/engine/dataset/jp` 指向本地合并数据集 |
 | | `HANEOKA_WORKER_CONCURRENCY` | Worker 线程数（默认 `2`，每线程约 200–300 MB 内存） |
 | | `DECK_MAX_CONCURRENT` / `DECK_QUEUE_SIZE` | cloud 发往 worker 的并发数与有界队列深度（建议前者 `<=` Worker 线程数） |
@@ -93,7 +94,7 @@ curl -s http://127.0.0.1:8081/v1/status -H "Authorization: Bearer $CLOUD_API_KEY
 curl -s http://127.0.0.1:8082/healthz
 ```
 
-> `ournotes-deck-worker`（Compose 服务名 `haneoka-worker`）首次启动会下载并校验 ournotes-deck 引擎（约 7.6 MB WASM + JS glue）与数据集/元数据，完成后 `/healthz` 返回 200；若使用旧版线上数据集，可能因缺少 1.3.1 master 表（`MasterArenaLeagueRegulation` / `MasterTryMusic` / `MasterTryMission`）或新卡而让所有组卡返回 `502 engine_error`，请按 `worker/README.md` 用 `scripts/build-live-dataset.mjs` 生成合并数据集并通过 `MUSIC_DATA_INTL` / `MUSIC_DATA_JP` 指向容器内 `file:///app/engine/dataset/{intl,jp}`（Compose 已把宿主 `worker/engine` 只读挂载到 `/app/engine`）；若未启动 worker，cloud 仍可正常启动，组卡任务将返回 `unavailable`。若默认的 `https://bdon.moe/ournotes-deck-engine/runtime.json` 尚未发布，可先执行 `cd worker && node scripts/build-ournotes-engine.mjs` 并设置 `OURNOTES_DECK_RUNTIME_URL`：Compose 内填 `file:///app/engine/runtime.json`（本机二进制填绝对路径），或发布到自有 HTTPS 静态托管。
+> `ournotes-deck-worker`（Compose 服务名 `haneoka-worker`）首次启动会下载并校验 ournotes-deck 引擎（约 7.6 MB WASM + JS glue）与数据集/元数据，完成后 `/healthz` 返回 200；若使用旧版线上数据集，可能因缺少 1.3.1 master 表（`MasterArenaLeagueRegulation` / `MasterTryMusic` / `MasterTryMission`）或新卡而让所有组卡返回 `502 engine_error`，请按 `worker/README.md` 用 `scripts/build-live-dataset.mjs` 生成合并数据集并通过 `MUSIC_DATA_INTL` / `MUSIC_DATA_JP` 指向容器内 `file:///app/engine/dataset/{intl,jp}`（Compose 已把宿主 `worker/engine` 只读挂载到 `/app/engine`）；若未启动 worker，cloud 仍可正常启动，组卡任务将返回 `unavailable`。若默认的 `https://bdon.moe/ournotes-deck-engine/runtime.json` 尚未发布，可先执行 `cd worker && node scripts/build-ournotes-engine.mjs` 并设置 `OURNOTES_DECK_RUNTIME_URL`：Compose 内填 `file:///app/engine/runtime.json`（本机二进制填 `file:///绝对路径/.../runtime.json`），或发布到自有 HTTPS 静态托管。
 
 ### 步骤 4：部署 `moenotes-ranking`（可选，榜线历史服务）
 
