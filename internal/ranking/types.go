@@ -115,4 +115,5 @@ type HistoryResponse struct {
 	Series        []HistorySeries `json:"series"`
 	Gaps          []Gap           `json:"gaps"`
 	GapsAvailable bool            `json:"gapsAvailable"`
+	GapsTruncated bool            `json:"gapsTruncated"`
 }

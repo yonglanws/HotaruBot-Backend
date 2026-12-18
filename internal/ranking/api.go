@@ -29,6 +29,8 @@ const (
 	maxHistoryWindowSeconds  = 400 * 24 * 60 * 60
 	historyPointLimitPerRank = 5000
 	maxHistoryPoints         = 20000
+	coverageBucketSeconds    = int64(300)
+	maxHistoryGaps           = 4096
 )
 
 // historyPointLimit bounds the total points returned in one history response,
@@ -421,12 +423,31 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		response.Series = append(response.Series, HistorySeries{Rank: rank, Points: points})
 	}
 
-	logs, err := s.store.PollLogs(r.Context(), region, eventID, from, to)
+	totalLogs, successBuckets, err := s.store.PollLogStats(r.Context(), region, eventID, from, to)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}
-	response.Coverage, response.Gaps, response.GapsAvailable = coverageAndGaps(logs, from, to)
+	if totalLogs == 0 {
+		response.Gaps = []Gap{}
+	} else if successBuckets == 0 {
+		response.Gaps = []Gap{{From: from, To: to}}
+		response.GapsAvailable = true
+	} else {
+		response.Coverage = historyCoverage(successBuckets, from, to)
+		collector := gapCollector{}
+		if err := s.store.StreamSuccessfulPolls(r.Context(), region, eventID, from, to, collector.add); err != nil {
+			writeServerError(w, r, err)
+			return
+		}
+		if collector.seen == 0 {
+			response.Gaps = []Gap{{From: from, To: to}}
+		} else {
+			response.Gaps = collector.gaps
+		}
+		response.GapsAvailable = true
+		response.GapsTruncated = collector.truncated
+	}
 	if response.Gaps == nil {
 		response.Gaps = []Gap{}
 	}
@@ -540,7 +561,7 @@ func (s *Server) handleAdminSampling(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.IntervalSeconds < 0 || body.IntervalSeconds > 86400 {
-		writeJSONError(w, http.StatusBadRequest, "invalid_request", "intervalSeconds must be between 1 and 86400")
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "intervalSeconds must be between 0 and 86400")
 		return
 	}
 	now := s.now().Unix()
@@ -803,45 +824,46 @@ func downsample(points []HistoryPoint, limit int) ([]HistoryPoint, bool) {
 	return out, true
 }
 
-// coverageAndGaps derives coverage and gaps from the poll log. A gap is a
-// stretch between successful polls longer than 3×interval; tier heartbeats do
-// not affect it.
-func coverageAndGaps(logs []PollLog, from, to int64) (float64, []Gap, bool) {
-	const bucket = int64(300)
+// historyCoverage turns successful 5-minute poll buckets into the coverage
+// fraction for the requested window.
+func historyCoverage(successBuckets, from, to int64) float64 {
 	span := to - from
-	total := span / bucket
-	if span%bucket != 0 {
+	total := span / coverageBucketSeconds
+	if span%coverageBucketSeconds != 0 {
 		total++
 	}
 	if total <= 0 {
 		total = 1
 	}
-	successes := make([]PollLog, 0, len(logs))
-	seen := make(map[int64]struct{})
-	for _, entry := range logs {
-		if entry.Result != "ok" {
-			continue
-		}
-		successes = append(successes, entry)
-		seen[entry.PolledAt-entry.PolledAt%bucket] = struct{}{}
-	}
-	coverage := float64(len(seen)) / float64(total)
+	coverage := float64(successBuckets) / float64(total)
 	if coverage > 1 {
 		coverage = 1
 	}
-	if len(logs) == 0 {
-		return 0, []Gap{}, false
-	}
-	if len(successes) == 0 {
-		return 0, []Gap{{From: from, To: to}}, true
-	}
-	gaps := make([]Gap, 0)
-	for i := 1; i < len(successes); i++ {
-		if pollGap(successes[i-1], successes[i]) {
-			gaps = append(gaps, Gap{From: successes[i-1].PolledAt, To: successes[i].PolledAt})
+	return coverage
+}
+
+// gapCollector derives gaps incrementally from streamed successful polls. The
+// cap keeps malformed or extremely dense poll logs from producing oversized
+// history responses; truncated reports that older tail gaps were omitted.
+type gapCollector struct {
+	previous    PollLog
+	hasPrevious bool
+	seen        int
+	gaps        []Gap
+	truncated   bool
+}
+
+func (c *gapCollector) add(entry PollLog) {
+	if c.hasPrevious && pollGap(c.previous, entry) {
+		if len(c.gaps) < maxHistoryGaps {
+			c.gaps = append(c.gaps, Gap{From: c.previous.PolledAt, To: entry.PolledAt})
+		} else {
+			c.truncated = true
 		}
 	}
-	return coverage, gaps, true
+	c.previous = entry
+	c.hasPrevious = true
+	c.seen++
 }
 
 // lineDeltaAndSpeed computes the score delta and hourly speed without

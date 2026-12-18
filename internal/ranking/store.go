@@ -654,7 +654,7 @@ func (s *Store) PollLogs(ctx context.Context, region string, eventID int64, from
 	rows, err := s.readDB.QueryContext(ctx, `SELECT polled_at, interval_seconds, result, error_code
 	FROM ranking_poll_log
 	WHERE region = ? AND event_id = ? AND polled_at >= ? AND polled_at <= ?
-	ORDER BY polled_at`, region, eventID, from, to)
+	ORDER BY polled_at, id`, region, eventID, from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -668,6 +668,39 @@ func (s *Store) PollLogs(ctx context.Context, region string, eventID int64, from
 		out = append(out, log)
 	}
 	return out, rows.Err()
+}
+
+// PollLogStats keeps history coverage bounded: it counts all attempts and
+// distinct 5-minute buckets with at least one successful poll without loading
+// the rows into memory.
+func (s *Store) PollLogStats(ctx context.Context, region string, eventID int64, from, to int64) (total int64, successBuckets int64, err error) {
+	err = s.readDB.QueryRowContext(ctx, `SELECT COUNT(*),
+	  COUNT(DISTINCT CASE WHEN result = 'ok' THEN polled_at / 300 END)
+	FROM ranking_poll_log
+	WHERE region = ? AND event_id = ? AND polled_at >= ? AND polled_at <= ?`,
+		region, eventID, from, to).Scan(&total, &successBuckets)
+	return total, successBuckets, err
+}
+
+// StreamSuccessfulPolls visits successful attempts inside [from, to] oldest
+// first without buffering the whole poll log.
+func (s *Store) StreamSuccessfulPolls(ctx context.Context, region string, eventID int64, from, to int64, visit func(PollLog)) error {
+	rows, err := s.readDB.QueryContext(ctx, `SELECT polled_at, interval_seconds
+	FROM ranking_poll_log
+	WHERE region = ? AND event_id = ? AND polled_at >= ? AND polled_at <= ? AND result = 'ok'
+	ORDER BY polled_at, id`, region, eventID, from, to)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		log := PollLog{Region: region, EventID: eventID, Result: "ok"}
+		if err := rows.Scan(&log.PolledAt, &log.IntervalSecond); err != nil {
+			return err
+		}
+		visit(log)
+	}
+	return rows.Err()
 }
 
 // previousSuccessfulPoll returns the successful log preceding the one just

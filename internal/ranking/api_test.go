@@ -203,6 +203,116 @@ func TestHistoryGapsFromPollLog(t *testing.T) {
 	if response.Coverage < 0.66 || response.Coverage > 0.67 {
 		t.Fatalf("coverage: %v", response.Coverage)
 	}
+	if response.GapsTruncated {
+		t.Fatal("normal gap list must not be marked truncated")
+	}
+}
+
+func TestPollLogStatsAndStream(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	base := int64(1_800_000_000)
+	for _, entry := range []PollLog{
+		{Region: "tw", EventID: 42, PolledAt: base, IntervalSecond: 60, Result: "ok"},
+		{Region: "tw", EventID: 42, PolledAt: base + 30, IntervalSecond: 60, Result: "error", ErrorCode: "parse"},
+		{Region: "tw", EventID: 42, PolledAt: base + 60, IntervalSecond: 60, Result: "ok"},
+		{Region: "tw", EventID: 42, PolledAt: base + 90, IntervalSecond: 60, Result: "error", ErrorCode: "timeout"},
+		{Region: "tw", EventID: 42, PolledAt: base + 300, IntervalSecond: 60, Result: "ok"},
+	} {
+		if err := store.InsertPollLog(ctx, entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	total, buckets, err := store.PollLogStats(ctx, "tw", 42, base, base+300)
+	if err != nil || total != 5 || buckets != 2 {
+		t.Fatalf("poll stats total=%d buckets=%d err=%v", total, buckets, err)
+	}
+	var streamed []PollLog
+	if err := store.StreamSuccessfulPolls(ctx, "tw", 42, base, base+300, func(entry PollLog) {
+		streamed = append(streamed, entry)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(streamed) != 3 || streamed[0].PolledAt != base ||
+		streamed[1].PolledAt != base+60 || streamed[2].PolledAt != base+300 {
+		t.Fatalf("streamed=%+v", streamed)
+	}
+	for _, entry := range streamed {
+		if entry.Result != "ok" || entry.Region != "tw" || entry.EventID != 42 {
+			t.Fatalf("unexpected streamed row: %+v", entry)
+		}
+	}
+	if coverage := historyCoverage(buckets, base, base+600); coverage != 1 {
+		t.Fatalf("coverage=%v, want 1", coverage)
+	}
+}
+
+func TestGapCollectorCapsAndFlagsTruncation(t *testing.T) {
+	collector := gapCollector{}
+	base := int64(1_800_000_000)
+	count := maxHistoryGaps + 3
+	for i := 0; i < count; i++ {
+		collector.add(PollLog{Region: "tw", EventID: 42,
+			PolledAt: base + int64(i)*300, IntervalSecond: 60, Result: "ok"})
+	}
+	if collector.seen != count || len(collector.gaps) != maxHistoryGaps || !collector.truncated {
+		t.Fatalf("seen=%d gaps=%d truncated=%v", collector.seen, len(collector.gaps), collector.truncated)
+	}
+	last := collector.gaps[len(collector.gaps)-1]
+	if last.From != base+int64(maxHistoryGaps-1)*300 || last.To != base+int64(maxHistoryGaps)*300 {
+		t.Fatalf("last gap=%+v", last)
+	}
+}
+
+func TestHistoryCapsGapList(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	ctx := context.Background()
+	base := clock.Unix()
+	count := maxHistoryGaps + 3
+	tx, err := store.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO ranking_poll_log
+	  (region, event_id, polled_at, interval_seconds, result) VALUES (?, ?, ?, ?, ?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < count; i++ {
+		if _, err := stmt.ExecContext(ctx, "tw", 42, base+int64(i)*300, 60, "ok"); err != nil {
+			_ = stmt.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	to := base + int64(count-1)*300
+	clock.Advance(time.Duration(to-base+300) * time.Second)
+	path := "/v1/events/tw/42/history?ranks=1&step=raw&from=" +
+		strconv.FormatInt(base, 10) + "&to=" + strconv.FormatInt(to, 10)
+	rec := request(t, testServer(t, store, clock).Handler(), http.MethodGet, path, "", "api-key")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	var response HistoryResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.GapsAvailable || !response.GapsTruncated || len(response.Gaps) != maxHistoryGaps {
+		t.Fatalf("available=%v truncated=%v gaps=%d",
+			response.GapsAvailable, response.GapsTruncated, len(response.Gaps))
+	}
+	if response.Coverage != 1 {
+		t.Fatalf("coverage=%v, want 1", response.Coverage)
+	}
+	if response.Gaps[0].From != base || response.Gaps[0].To != base+300 {
+		t.Fatalf("first gap=%+v", response.Gaps[0])
+	}
 }
 
 func TestHistoryWithoutPollLogMarksGapsUnavailable(t *testing.T) {
@@ -384,6 +494,14 @@ func TestAdminSampling(t *testing.T) {
 			`{"action":"start","intervalSeconds":`+interval+`}`, "admin-key"); rec.Code != http.StatusBadRequest {
 			t.Fatalf("interval %s: status %d", interval, rec.Code)
 		}
+	}
+	if rec := request(t, handler, http.MethodPost, "/v1/admin/sampling/tw/99",
+		`{"action":"start","intervalSeconds":0}`, "admin-key"); rec.Code != http.StatusOK {
+		t.Fatalf("zero interval should keep current: %d %s", rec.Code, rec.Body.String())
+	}
+	state, found, err := store.State(ctx, "tw", 99)
+	if err != nil || !found || state.IntervalSecond != 60 {
+		t.Fatalf("state after zero interval: %+v found=%v err=%v", state, found, err)
 	}
 }
 
