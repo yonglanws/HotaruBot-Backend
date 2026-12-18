@@ -33,6 +33,7 @@ async function fixture(
     badDeckRef = false,
     oversizedDeck = false,
     buildBytesOnly = false,
+    buildNull = false,
   } = {}
 ) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-deck-runtime-"));
@@ -86,7 +87,7 @@ async function fixture(
     };
     switch (req.url) {
       case "/music-data/build.json":
-        return send(build);
+        return send(buildNull ? Buffer.from("null") : build);
       case "/music-data/replay/x/manifest.json":
         return send(manifest);
       case "/music-data/replay/x/deck-data.json":
@@ -196,6 +197,56 @@ test("loadMusicMeta requires sha256 when build.bytes is present", async (t) => {
     () => loadMusicMeta("intl", config),
     (error) => error instanceof RuntimeError && error.code === "format"
   );
+});
+
+test("build.json containing JSON null is rejected as malformed", async (t) => {
+  const { config, requests } = await fixture(t, { buildNull: true });
+  await assert.rejects(
+    () => loadDataset("intl", config),
+    (error) => error instanceof RuntimeError && error.code === "format"
+  );
+  await assert.rejects(
+    () => loadMusicMeta("intl", config),
+    (error) => error instanceof RuntimeError && error.code === "format"
+  );
+  assert.ok(!requests.includes("/music-data/music-data.json"));
+});
+
+test("a 500 on a path containing ENOENT is not treated as a missing manifest", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-enoent-url-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push(req.url);
+    if (req.url === "/ENOENT/music-data/build.json") {
+      res.writeHead(500);
+      res.end("boom");
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections?.();
+  }));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const config = {
+    dataDir: dir,
+    musicData: { intl: `${base}/ENOENT/music-data`, jp: `${base}/ENOENT/music-data` },
+    downloadTimeoutMs: 2_000,
+    logLevel: "error",
+  };
+  await assert.rejects(
+    () => loadDataset("intl", config),
+    (error) => error instanceof RuntimeError && error.code === "network"
+  );
+  await assert.rejects(
+    () => loadMusicMeta("intl", config),
+    (error) => error instanceof RuntimeError && error.code === "network"
+  );
+  assert.ok(!requests.includes("/ENOENT/music-data/music-data.json"));
 });
 
 test("loadMusicMeta rejects build.file paths escaping the dataset root", async (t) => {
@@ -394,6 +445,56 @@ test("loadRuntime executes verified solver bytes even if the cache file is repla
   assert.equal(tampered, true);
   const solver = new runtime.module.DeckSolver(Buffer.from("{}"), { datasetId: "d" });
   assert.equal(solver.pwned, undefined);
+  assert.equal(solver.datasetId, "d");
+});
+
+test("loadRuntime replaces a corrupt cache file when rename cannot overwrite it", async (t) => {
+  const { config } = await fixture(t);
+  const first = await loadRuntime(config);
+  const jsFile = path.join(config.dataDir, "runtime", `solver-${first.descriptor.js.sha256}.mjs`);
+  await fs.writeFile(jsFile, "corrupt cache contents");
+  const originalRename = fs.rename.bind(fs);
+  let blocked = 0;
+  t.mock.method(fs, "rename", async (from, to) => {
+    const target = String(to);
+    if (target === jsFile) {
+      let exists = false;
+      try {
+        await fs.stat(to);
+        exists = true;
+      } catch {
+        exists = false;
+      }
+      if (exists) {
+        blocked += 1;
+        const error = new Error("EEXIST: target exists");
+        error.code = "EEXIST";
+        throw error;
+      }
+    }
+    return originalRename(from, to);
+  });
+  const runtime = await loadRuntime(config);
+  assert.equal(blocked, 1);
+  assert.equal(sha256(await fs.readFile(jsFile)), first.descriptor.js.sha256);
+  assert.equal(typeof runtime.module.DeckSolver, "function");
+});
+
+test("loadRuntime still runs verified solver bytes when a corrupt cache cannot be replaced", async (t) => {
+  const { config } = await fixture(t);
+  const first = await loadRuntime(config);
+  const jsFile = path.join(config.dataDir, "runtime", `solver-${first.descriptor.js.sha256}.mjs`);
+  await fs.writeFile(jsFile, "corrupt cache contents");
+  t.mock.method(fs, "rename", async (_from, to) => {
+    if (String(to) === jsFile) {
+      const error = new Error("EPERM: locked cache file");
+      error.code = "EPERM";
+      throw error;
+    }
+    throw new Error("unexpected rename");
+  });
+  const runtime = await loadRuntime(config);
+  const solver = new runtime.module.DeckSolver(Buffer.from("{}"), { datasetId: "d" });
   assert.equal(solver.datasetId, "d");
 });
 

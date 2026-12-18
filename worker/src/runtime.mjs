@@ -45,8 +45,7 @@ function verifyBytes(url, bytes, { expectBytes, expectSha256 } = {}) {
 }
 
 function isMissingResource(error) {
-  if (!(error instanceof RuntimeError) || error.code !== "network") return false;
-  return /HTTP 404\b/.test(error.message) || /ENOENT/.test(error.message);
+  return error instanceof RuntimeError && error.code === "network" && error.notFound === true;
 }
 
 function parseUrl(value, label) {
@@ -276,6 +275,7 @@ async function fetchWithRedirects(url, config, options = {}) {
       const retryable = response.status === 429 || response.status >= 500;
       const error = new RuntimeError("network", `${url}: HTTP ${response.status}`);
       error.retryable = retryable;
+      error.notFound = response.status === 404;
       throw error;
     }
     return { bytes: await readResponseBytes(response, url), url: current.href };
@@ -296,7 +296,9 @@ async function downloadWithUrl(url, config, options = {}) {
     try {
       stat = await fs.stat(filePath);
     } catch (error) {
-      throw new RuntimeError("network", `${url}: ${error?.message || "cannot read file"}`);
+      const missing = new RuntimeError("network", `${url}: ${error?.message || "cannot read file"}`);
+      missing.notFound = error?.code === "ENOENT";
+      throw missing;
     }
     if (!stat.isFile()) {
       throw new RuntimeError("network", `${url}: not a regular file`);
@@ -311,7 +313,9 @@ async function downloadWithUrl(url, config, options = {}) {
     try {
       bytes = await fs.readFile(filePath);
     } catch (error) {
-      throw new RuntimeError("network", `${url}: ${error?.message || "cannot read file"}`);
+      const failure = new RuntimeError("network", `${url}: ${error?.message || "cannot read file"}`);
+      failure.notFound = error?.code === "ENOENT";
+      throw failure;
     }
     return { bytes: verifyBytes(url, bytes, options), url: parsed.href };
   }
@@ -414,14 +418,22 @@ async function cachedFile(file, config, url, { bytes, sha256: hash, ...options }
         // Multiple worker threads can cache the same content concurrently.
         // On platforms where rename cannot replace an existing file, accept
         // the winner only when it has identical verified content.
-        let winner = null;
-        try {
-          winner = await fs.readFile(file);
-        } catch {
-          winner = null;
-        }
-        if (!winner || winner.length !== bytes || sha256(winner) !== hash.toLowerCase()) {
-          throw error;
+        const winner = await fs.readFile(file).catch(() => null);
+        const winnerMatches =
+          winner && winner.length === bytes && sha256(winner) === hash.toLowerCase();
+        if (!winnerMatches) {
+          // The existing cache entry is corrupt or unreadable; replace it if
+          // possible. The cache is only an optimization, so a verified
+          // download still succeeds even when the file cannot be replaced.
+          try {
+            await fs.rm(file, { force: true });
+            await fs.rename(temp, file);
+          } catch (replaceError) {
+            log(config, "warn", "runtime cache file could not be replaced", {
+              file,
+              error: replaceError?.message || String(replaceError),
+            });
+          }
         }
       }
     } catch (error) {
@@ -606,18 +618,20 @@ export async function loadMusicMeta(line, config) {
   const buildUrl = resolveAgainst(rootUrl, "build.json", `${line}: build.json`);
   const options = datasetOptions(rootUrl, `${line}: metadata`);
   let build = null;
+  let buildPresent = false;
   let buildBaseUrl = buildUrl;
   try {
     const result = await readJsonWithUrl(buildUrl, config, options);
     build = result.value;
     buildBaseUrl = result.url;
+    buildPresent = true;
   } catch (error) {
     // build.json is optional for metadata; only a missing manifest falls back.
     if (!isMissingResource(error)) throw error;
   }
   let file = "music-data.json";
-  if (build !== null) {
-    if (typeof build !== "object" || Array.isArray(build)) {
+  if (buildPresent) {
+    if (!build || typeof build !== "object" || Array.isArray(build)) {
       throw new RuntimeError("format", `${buildUrl}: build manifest must be an object`);
     }
     if (build.file !== undefined) {
@@ -696,11 +710,13 @@ export async function loadDataset(line, config) {
   const buildUrl = resolveAgainst(rootUrl, "build.json", `${line}: build.json`);
   const options = datasetOptions(rootUrl, `${line}: dataset`);
   let build = null;
+  let buildPresent = false;
   let buildBaseUrl = buildUrl;
   try {
     const result = await readJsonWithUrl(buildUrl, config, options);
     build = result.value;
     buildBaseUrl = result.url;
+    buildPresent = true;
   } catch (error) {
     if (!isMissingResource(error)) throw error;
     log(config, "warn", "build.json unavailable, falling back to music-data.json", {
@@ -709,8 +725,8 @@ export async function loadDataset(line, config) {
     });
   }
   let source = null;
-  if (build !== null) {
-    if (typeof build !== "object" || Array.isArray(build)) {
+  if (buildPresent) {
+    if (!build || typeof build !== "object" || Array.isArray(build)) {
       throw new RuntimeError("format", `${buildUrl}: build manifest must be an object`);
     }
     if (build.replay !== undefined) {
