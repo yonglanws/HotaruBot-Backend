@@ -47,6 +47,9 @@ type Cache struct {
 
 	flightMu sync.Mutex
 	flights  map[string]*cacheFlight
+	// purges blocks new loads whose keys match an in-progress purge until the
+	// prefix has been removed from both cache levels.
+	purges []*prefixPurge
 
 	mu         sync.Mutex
 	lru        *list.List
@@ -85,6 +88,11 @@ type cacheResult struct {
 }
 
 type loadWaiter struct{ ctx context.Context }
+
+type prefixPurge struct {
+	prefix string
+	done   chan struct{}
+}
 
 type cacheFlight struct {
 	ctx    context.Context
@@ -205,12 +213,33 @@ func (c *Cache) dropNegative(key string) {
 	c.negMu.Unlock()
 }
 
+func (c *Cache) purgeGateLocked(key string) *prefixPurge {
+	for _, gate := range c.purges {
+		if strings.HasPrefix(key, gate.prefix) {
+			return gate
+		}
+	}
+	return nil
+}
+
+func (c *Cache) purgeActive(key string) bool {
+	c.flightMu.Lock()
+	active := c.purgeGateLocked(key) != nil
+	c.flightMu.Unlock()
+	return active
+}
+
 func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaultContentType string, loader func(context.Context) ([]byte, error)) ([]byte, string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	if res, ok := c.memoryResult(key, defaultContentType); ok {
-		return res.payload, res.contentType, nil
+	// While a purge is pending, bypass both cache levels and load fresh data.
+	// Existing publishing flights are waited for and cleared by the purge; a
+	// new flight must not read or warm the pre-purge L2 entry in the meantime.
+	if !c.purgeActive(key) {
+		if res, ok := c.memoryResult(key, defaultContentType); ok {
+			return res.payload, res.contentType, nil
+		}
 	}
 
 	waiter := &loadWaiter{ctx: ctx}
@@ -329,21 +358,25 @@ func (c *Cache) load(key string, f *cacheFlight, ttl time.Duration, defaultConte
 	if err := c.checkFlight(key, f, false); err != nil {
 		return cacheResult{}, err
 	}
-	// A prior flight may have filled L1 between the first lookup and joining.
-	if res, ok := c.memoryResult(key, defaultContentType); ok {
-		return res, nil
-	}
-	if payload, ct, expiresAt, ok, err := c.store.CacheGet(f.ctx, key); err == nil && ok && time.Now().Before(expiresAt) {
-		if err := c.checkFlight(key, f, true); err != nil {
-			return cacheResult{}, err
+	// A purge registered after this flight started invalidates it above, so
+	// only read cache state when no purge for the key is active.
+	if !c.purgeActive(key) {
+		// A prior flight may have filled L1 between the first lookup and joining.
+		if res, ok := c.memoryResult(key, defaultContentType); ok {
+			return res, nil
 		}
-		c.storeHits.Add(1)
-		if ct == "" {
-			ct = defaultContentType
+		if payload, ct, expiresAt, ok, err := c.store.CacheGet(f.ctx, key); err == nil && ok && time.Now().Before(expiresAt) {
+			if err := c.checkFlight(key, f, true); err != nil {
+				return cacheResult{}, err
+			}
+			c.storeHits.Add(1)
+			if ct == "" {
+				ct = defaultContentType
+			}
+			// Preserve the precise L2 expiration when warming L1.
+			c.memSet(key, payload, ct, expiresAt)
+			return cacheResult{payload: payload, contentType: ct}, nil
 		}
-		// Preserve the precise L2 expiration when warming L1.
-		c.memSet(key, payload, ct, expiresAt)
-		return cacheResult{payload: payload, contentType: ct}, nil
 	}
 	if err := c.checkFlight(key, f, false); err != nil {
 		return cacheResult{}, err
@@ -464,12 +497,15 @@ func (c *Cache) purgeMemoryPrefix(prefix string) {
 }
 
 func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
-	c.purgeMemoryPrefix(prefix)
-	// Invalidate every in-flight load for this prefix. Publishing flights are
-	// removed from the map (so new callers cannot join them), marked invalidated
-	// (so waiters retry instead of returning pre-purge data), and waited on
-	// before the final cache clear so a late L2/L1 write cannot survive purge.
+	gate := &prefixPurge{prefix: prefix, done: make(chan struct{})}
+	// Register the purge gate and invalidate every in-flight load for this
+	// prefix in one flightMu critical section. Publishing flights are removed
+	// from the map (so no one joins them), marked invalidated (so waiters retry
+	// instead of returning pre-purge data), and waited on before the final
+	// clear; new loads for the prefix wait on the gate so they cannot read the
+	// L2 entry while it is still pending deletion.
 	c.flightMu.Lock()
+	c.purges = append(c.purges, gate)
 	var publishing []chan struct{}
 	for k, f := range c.flights {
 		if !strings.HasPrefix(k, prefix) {
@@ -483,10 +519,7 @@ func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
 		f.cancel()
 	}
 	c.flightMu.Unlock()
-	// Wait for loads that are already publishing, then keep new flights out
-	// while clearing L1 and L2. Otherwise an invalidated waiter can retry,
-	// read the pre-purge L2 entry before it is deleted, and warm that stale
-	// value back into L1 after the final memory clear.
+	c.purgeMemoryPrefix(prefix)
 	for _, done := range publishing {
 		<-done
 	}
@@ -494,6 +527,13 @@ func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
 	c.purgeMemoryPrefix(prefix)
 	deleted, err := c.store.CacheDeletePrefix(ctx, prefix)
 	c.purgeMemoryPrefix(prefix)
+	for i, active := range c.purges {
+		if active == gate {
+			c.purges = append(c.purges[:i], c.purges[i+1:]...)
+			break
+		}
+	}
+	close(gate.done)
 	c.flightMu.Unlock()
 	return deleted, err
 }

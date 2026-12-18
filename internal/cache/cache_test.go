@@ -625,3 +625,78 @@ func TestPurgePrefixDoesNotRewarmStaleL2FromRetriedWaiter(t *testing.T) {
 		t.Fatalf("loads = %d, want 2 (one canceled, one fresh)", got)
 	}
 }
+
+func TestPurgePrefixNewLoadDuringPublishingWaitBypassesStaleL2(t *testing.T) {
+	ctx := context.Background()
+	backend := &blockingSetBackend{
+		fakeBackend: newFakeBackend(),
+		started:     make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	c := New(backend)
+	const key = "profile:tw:10"
+
+	firstResult := make(chan fetchOutcome, 1)
+	go func() {
+		payload, err := c.FetchJSON(ctx, key, time.Minute, func(context.Context) ([]byte, error) {
+			return []byte(`{"generation":"first"}`), nil
+		})
+		firstResult <- fetchOutcome{string(payload), err}
+	}()
+	<-backend.started
+	if err := backend.fakeBackend.CacheSet(ctx, key, []byte(`{"generation":"stale"}`), "application/json", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	purgeDone := make(chan error, 1)
+	go func() {
+		_, err := c.PurgePrefix(ctx, "profile:")
+		purgeDone <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		c.flightMu.Lock()
+		_, still := c.flights[key]
+		c.flightMu.Unlock()
+		if !still {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("purge did not detach the publishing flight")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	var loads atomic.Int32
+	newResult := make(chan fetchOutcome, 1)
+	go func() {
+		payload, err := c.FetchJSON(ctx, key, time.Minute, func(context.Context) ([]byte, error) {
+			loads.Add(1)
+			return []byte(`{"generation":"fresh"}`), nil
+		})
+		newResult <- fetchOutcome{string(payload), err}
+	}()
+	select {
+	case got := <-newResult:
+		if got.err != nil || got.payload != `{"generation":"fresh"}` || loads.Load() != 1 {
+			t.Fatalf("new caller during purge = %+v, loads=%d; want a fresh load, not stale L2", got, loads.Load())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("new caller did not make progress while an old publishing flight was draining")
+	}
+
+	close(backend.release)
+	select {
+	case err := <-purgeDone:
+		if err != nil {
+			t.Fatalf("purge: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("purge did not finish")
+	}
+	select {
+	case <-firstResult:
+	case <-time.After(time.Second):
+		t.Fatal("first caller did not finish")
+	}
+}
