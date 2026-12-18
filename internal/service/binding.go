@@ -283,6 +283,22 @@ func (s *Service) authorizeDeckSave(ctx context.Context, bindingID int64) (autho
 	return s.authorizeSaveWithScope(ctx, bindingID, true)
 }
 
+const mockSaveOwnerAppID = "mock-local"
+
+// saveOwnerAppID returns the Open Platform Client ID, or a stable local AppID
+// for mock verification so local tests can exercise private save paths without
+// configuring a real Open Platform application. Real modes still fail closed
+// when the Client ID is empty.
+func (s *Service) saveOwnerAppID() string {
+	if id := strings.TrimSpace(s.cfg.OpenPlatformClientID); id != "" {
+		return id
+	}
+	if strings.EqualFold(strings.TrimSpace(s.cfg.OwnerVerifierMode), "mock") {
+		return mockSaveOwnerAppID
+	}
+	return ""
+}
+
 func (s *Service) authorizeSaveWithScope(ctx context.Context, bindingID int64, allowGroup bool) (authorizedSave, error) {
 	scope, _ := requestScope(ctx)
 	allowed := scope.Private() || (allowGroup && scope.Deck())
@@ -295,7 +311,7 @@ func (s *Service) authorizeSaveWithScope(ctx context.Context, bindingID int64, a
 	if dv, ok := s.ownerVerifier.(interface{ Disabled() bool }); ok && dv.Disabled() {
 		return authorizedSave{}, ErrOwnerVerifierUnavailable
 	}
-	appID := strings.TrimSpace(s.cfg.OpenPlatformClientID)
+	appID := s.saveOwnerAppID()
 	if appID == "" {
 		return authorizedSave{}, ErrOwnerVerifierUnavailable
 	}

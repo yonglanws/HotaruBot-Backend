@@ -58,6 +58,36 @@ func TestSaveOwnerVerifierDisabledAndMockModes(t *testing.T) {
 	}
 }
 
+func TestMockVerifierWorksWithoutOpenPlatformClientID(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.OpenPlatformClientID = ""
+	cfg.OwnerVerifierMode = "mock"
+	cfg.OwnerVerifierMockVerified = true
+	verifier, err := NewSaveOwnerVerifier(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeProvider{saveGzip: gzipJSON(t, map[string]any{
+		"_player": map[string]any{"_profileId": 20000000001, "_name": "Local Mock", "_memberCards": []any{}},
+	})}
+	svc := newFixtureService(t, cfg, fake, verifier)
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	binding, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", "20000000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, err := svc.ImportSave(ctx, binding.ID)
+	if err != nil {
+		t.Fatalf("mock import without OPEN_PLATFORM_CLIENT_ID: %v", err)
+	}
+	if summary.AccountID != "20000000001" || summary.Name != "Local Mock" {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+	if _, err := svc.Inventory(ctx, binding.ID); err != nil {
+		t.Fatalf("mock inventory: %v", err)
+	}
+}
+
 func TestHTTPSaveOwnerVerifierProtocolAndCircuitBreaker(t *testing.T) {
 	subject := model.SaveOwnerSubject{
 		AppID: "app_1", Platform: fixtureBot, Sender: "u1", Region: "tw", ProfileID: "21111111111",

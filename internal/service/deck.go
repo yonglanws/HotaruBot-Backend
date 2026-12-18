@@ -143,7 +143,7 @@ func (s *Service) DeckJob(ctx context.Context, id string) (model.DeckJob, error)
 	if dv, ok := s.ownerVerifier.(interface{ Disabled() bool }); ok && dv.Disabled() {
 		return model.DeckJob{}, ErrOwnerVerifierUnavailable
 	}
-	if strings.TrimSpace(s.cfg.OpenPlatformClientID) == "" {
+	if s.saveOwnerAppID() == "" {
 		return model.DeckJob{}, ErrOwnerVerifierUnavailable
 	}
 	ref, err := s.store.LookupDeckJob(ctx, id, scope)

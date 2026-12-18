@@ -176,7 +176,7 @@ cd worker
 WORKER_TOKEN=dev-token DATA_DIR=./data node src/server.mjs
 ```
 
-> `OWNER_VERIFIER_MODE` 默认 `disabled`（私聊读取/组卡私有接口会拒绝）；本地调试存档相关接口时需显式设置 `OWNER_VERIFIER_MODE=mock OWNER_VERIFIER_MOCK_VERIFIED=1`，mock 仅限本地测试。生产环境禁止 `ALLOW_DEV_API_KEY=1` 与 mock 核验。
+> `OWNER_VERIFIER_MODE` 默认 `disabled`（私聊读取/组卡私有接口会拒绝）；本地调试存档相关接口时需显式设置 `OWNER_VERIFIER_MODE=mock OWNER_VERIFIER_MOCK_VERIFIED=1`（无需配置 `OPEN_PLATFORM_CLIENT_ID`，mock 模式使用固定的本地 AppID `mock-local`），mock 仅限本地测试。生产环境禁止 `ALLOW_DEV_API_KEY=1` 与 mock 核验；切换到生产核验模式后旧 mock proof 不匹配，会被要求重新核验。
 
 运行全量检查与前后端联合契约验证：
 
