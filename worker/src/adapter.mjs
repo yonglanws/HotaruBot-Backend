@@ -13,6 +13,8 @@ const MAX_BINDINGS = 50;
 const MAX_STREAM_FRAMES = 200_000;
 const MAX_STREAM_JUDGED = 200_000;
 const MAX_SEED_JSON_BYTES = 1 << 20;
+const MAX_PLAYER_COLLECTION_ITEMS = 10_000;
+const MAX_CARD_META_ENTRIES = 1_000;
 
 export class AdapterError extends Error {
   constructor(code, message, field) {
@@ -297,6 +299,13 @@ export function buildAccount(request, dataset, catalog = null) {
   for (const field of ["_memberCards", "_supportCards", "_characters"]) {
     if (!Array.isArray(player[field])) {
       throw new AdapterError("invalid_request", `player.${field} must be an array`, "player");
+    }
+    if (player[field].length > MAX_PLAYER_COLLECTION_ITEMS) {
+      throw new AdapterError(
+        "invalid_request",
+        `player.${field} has too many items (at most ${MAX_PLAYER_COLLECTION_ITEMS})`,
+        `player.${field}`
+      );
     }
   }
   const rosterPreset = parseRosterPreset(request.goal);
@@ -942,9 +951,14 @@ function scalarInt(value) {
 // Lv/R/Sk/Gk on the result image without shipping the whole save.
 export function buildCardMeta(player, catalog) {
   const members = {};
+  let memberEntries = 0;
   for (const card of player._memberCards ?? []) {
     const id = scalarId(card?._masterId ?? card?.masterId ?? card?.id);
     if (id === null) continue;
+    if (!Object.hasOwn(members, id)) {
+      if (memberEntries >= MAX_CARD_META_ENTRIES) break;
+      memberEntries++;
+    }
     const catalogCard = catalog.memberCardById?.get(id) ?? null;
     const levels = catalog.memberLevelByGroup?.get(catalogCard?.levelGroup) ?? [];
     const exp = scalarInt(card?._exp) ?? 0;
@@ -964,10 +978,15 @@ export function buildCardMeta(player, catalog) {
     };
   }
   const supports = {};
+  let supportEntries = 0;
   for (const card of player._supportCards ?? []) {
     const id = scalarId(card?._masterId ?? card?.masterId ?? card?.id);
     if (id === null) continue;
-    const catalogCard = catalog.supportCardById?.get(id) ?? null;
+    if (!Object.hasOwn(supports, id)) {
+      if (supportEntries >= MAX_CARD_META_ENTRIES) break;
+      supportEntries++;
+    }
+    const catalogCard = catalog?.supportCardById?.get(id) ?? null;
     supports[id] = {
       id,
       characterIds: catalogCard?.characterIds ?? null,

@@ -4,6 +4,7 @@ import { config } from "./config.mjs";
 import { Pool, PoolError } from "./pool.mjs";
 import { loadMusicMeta } from "./runtime.mjs";
 
+const MAX_RESPONSE_BYTES = 8 << 20;
 const AUTH_ERRORS = {
   invalid_region: 400,
   invalid_request: 400,
@@ -29,8 +30,7 @@ function log(level, message, fields = {}) {
   else console.log(line);
 }
 
-function writeJson(res, status, payload, requestId, headers = {}) {
-  const body = Buffer.from(JSON.stringify(payload));
+function writeJsonBody(res, status, body, requestId, headers = {}) {
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": body.length,
@@ -40,6 +40,10 @@ function writeJson(res, status, payload, requestId, headers = {}) {
     ...headers,
   });
   res.end(body);
+}
+
+function writeJson(res, status, payload, requestId, headers = {}) {
+  writeJsonBody(res, status, Buffer.from(JSON.stringify(payload)), requestId, headers);
 }
 
 function writeError(res, status, code, message, requestId, field = null, headers = {}) {
@@ -398,6 +402,10 @@ const server = http.createServer(async (req, res) => {
           status = 400;
           writeError(res, status, "invalid_request", "cannot read JSON body: invalid JSON", requestId);
           return;
+        } finally {
+          // Release the raw upload buffer as soon as the parsed object exists;
+          // JSON.parse has already copied the fields it needs.
+          body = null;
         }
         const timeLimitMs = safeTimeLimit(payload);
         const controller = new AbortController();
@@ -410,16 +418,34 @@ const server = http.createServer(async (req, res) => {
         closeTarget.once("close", onClose);
         try {
           if (disconnected()) onClose();
-          const result = await pool.submit(
+          const submitted = pool.submit(
             payload,
             timeLimitMs,
             controller.signal,
             bodyLength,
             reservation
           );
+          // pool.submit keeps its own reference to payload while queued; the
+          // request handler does not need to keep a second one alive.
+          payload = null;
+          const result = await submitted;
           reservation = null;
           status = disconnected() ? 499 : 200;
-          if (status === 200) writeJson(res, status, result, requestId);
+          if (status === 200) {
+            const responseBody = Buffer.from(JSON.stringify(result));
+            if (responseBody.length > MAX_RESPONSE_BYTES) {
+              status = 502;
+              writeError(
+                res,
+                status,
+                "engine_error",
+                "worker result exceeds size limit",
+                requestId
+              );
+            } else {
+              writeJsonBody(res, status, responseBody, requestId);
+            }
+          }
         } catch (error) {
           if (!disconnected()) throw error;
           status = 499; // For access logs only; the client is gone.

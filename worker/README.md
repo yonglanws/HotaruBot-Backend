@@ -144,6 +144,7 @@ node --test "test/*.test.mjs"
   `502 engine_error`。
 
 本地 `file://` 清单与文件同样经过大小和 SHA-256 校验；清单缺少完整性字段会直接报 `format` 错误。单个下载/数据文件上限为 64 MiB，`scripts/build-live-dataset.mjs` 与运行时共用同一上限，避免生成运行时拒绝加载的数据集。
+请求体与响应边界：`WORKER_MAX_*` 数值环境变量必须为合法范围内的整数（越界/非安全整数启动失败）；适配器拒绝超过 10,000 项的 `_memberCards`/`_supportCards`/`_characters`，卡牌元数据最多输出 1,000 个成员/支援卡条目；超过 8 MiB 的结果 JSON 返回 `502 engine_error`，避免单任务响应放大内存。
 校验通过的求解器 JS 字节直接以 `data:` URL 执行，磁盘缓存不参与加载，避免校验后替换缓存文件；同源重定向后的清单按最终响应 URL 解析相对引用。
 若 `https://bdon.moe/ournotes-deck-engine/runtime.json` 尚未发布，可用 `node scripts/build-ournotes-engine.mjs` 构建本地包并设置 `OURNOTES_DECK_RUNTIME_URL`（或把 `worker/engine/` 发布到自有 HTTPS 静态托管）。
 
