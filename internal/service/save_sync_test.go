@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 
 	"hotarubot-backend/ournotes-cloud/internal/model"
@@ -301,10 +302,11 @@ func TestImportSaveSingleflightSurvivesFirstWaiterCancel(t *testing.T) {
 	firstGzip, firstDigest := saveArchive(t, "SharedSave", 101)
 	started := make(chan struct{})
 	release := make(chan struct{})
+	var startedOnce sync.Once
 	fake := &fakeProvider{
 		profileJSON: []byte(`{"playerProfile":{"id":"public-player","name":"Public"}}`),
 		saveHook: func(ctx context.Context, _, _ string) ([]byte, error) {
-			close(started)
+			startedOnce.Do(func() { close(started) })
 			select {
 			case <-release:
 				return firstGzip, nil
