@@ -78,6 +78,7 @@ func New(cfg config.Config, version string) (*App, error) {
 		ReadTimeout:       20 * time.Second,
 		WriteTimeout:      120 * time.Second,
 		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	return &App{
