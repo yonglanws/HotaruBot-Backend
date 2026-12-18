@@ -139,7 +139,7 @@ test("shutdown settles running and queued work and detaches queued listeners", a
 const createHttpServer = http.createServer;
 let serverInstance = 0;
 
-async function startServer(t) {
+async function startServer(t, configOverrides = {}) {
   // The module starts on import. Supply only synthetic config and no runtime datasets.
   const savedEnv = process.env;
   let config;
@@ -150,7 +150,12 @@ async function startServer(t) {
     process.env = savedEnv;
   }
   const token = randomUUID();
-  Object.assign(config, { listen: { host: "127.0.0.1", port: 0 }, workerToken: token, datasets: [] });
+  Object.assign(config, {
+    listen: { host: "127.0.0.1", port: 0 },
+    workerToken: token,
+    datasets: [],
+    ...configOverrides,
+  });
   const received = new Map();
   let server;
   t.mock.method(http, "createServer", (handler) => {
@@ -477,6 +482,175 @@ test("stalled request body times out, releases its reservation and keeps serving
 
   const after = send("/v1/recommend?after", { id: "after" });
   await waitFor(() => thread.running, "follow-up request dispatch");
+  thread.finish({ id: "after result" });
+  assert.deepEqual(await after.response, { status: 200, body: { id: "after result" } });
+});
+
+test("HTTP endpoints enforce bearer auth and report health transitions", { timeout: 5_000 }, async (t) => {
+  const { server, token, thread } = await startServer(t);
+  const request = (path, headers = {}) =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: server.address().port,
+          path,
+          method: "GET",
+          headers,
+          agent: false,
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (chunk) => chunks.push(chunk));
+          res.on("end", () => {
+            resolve({
+              status: res.statusCode,
+              body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+            });
+          });
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  assert.deepEqual(await request("/healthz"), { status: 200, body: { ok: true, workers: 1 } });
+  const missing = await request("/v1/status");
+  assert.equal(missing.status, 401);
+  assert.equal(missing.body.error.code, "unauthorized");
+  const wrong = await request("/v1/status", { authorization: "Bearer wrong-token" });
+  assert.equal(wrong.status, 401);
+  const authorized = await request("/v1/status", { authorization: `Bearer ${token}` });
+  assert.equal(authorized.status, 200);
+  assert.equal(authorized.body.ok, true);
+
+  thread.emit("exit", 1);
+  await waitFor(async () => (await request("/healthz")).status === 503, "healthz 503 after exit");
+  assert.deepEqual(await request("/healthz"), { status: 503, body: { ok: false, workers: 0 } });
+});
+
+test("catalog endpoint reports unavailable datasets and enriches loaded catalogs", { timeout: 5_000 }, async (t) => {
+  const { server, token, config, thread } = await startServer(t);
+  const requestCatalog = () =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: server.address().port,
+          path: "/v1/catalog/intl",
+          method: "GET",
+          headers: { authorization: `Bearer ${token}` },
+          agent: false,
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (chunk) => chunks.push(chunk));
+          res.on("end", () => {
+            resolve({
+              status: res.statusCode,
+              body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+            });
+          });
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+
+  const disabled = await requestCatalog();
+  assert.equal(disabled.status, 404);
+  assert.equal(disabled.body.error.code, "dataset_unavailable");
+  config.datasets.push("intl");
+  t.after(() => {
+    config.datasets = [];
+  });
+  const notLoaded = await requestCatalog();
+  assert.equal(notLoaded.status, 503);
+  assert.match(notLoaded.body.error.message, /not loaded yet/);
+
+  thread.emit("message", {
+    type: "ready",
+    datasets: {
+      intl: {
+        sha256: "a".repeat(64),
+        catalog: {
+          events: [{ id: 1 }],
+          musics: [{ id: 100001, difficulties: ["expert"], scoreIds: { expert: 10000103 }, hasLuck: null }],
+          challengeMusics: [],
+          arenaMusics: [],
+          memberCards: [],
+          supportCards: [],
+        },
+      },
+    },
+  });
+  const loaded = await requestCatalog();
+  assert.equal(loaded.status, 200);
+  assert.deepEqual(loaded.body.events, [{ id: 1 }]);
+  assert.deepEqual(loaded.body.characters, []);
+  assert.deepEqual(loaded.body.bands, []);
+  assert.equal(loaded.body.musics[0].id, 100001);
+  assert.equal(loaded.body.musics[0].title, null);
+});
+
+test("chunked upload exceeding byte budget returns 429, releases bytes, and keeps serving", { timeout: 5_000 }, async (t) => {
+  const { server, token, config, status, send, thread } = await startServer(t, {
+    maxQueueBytes: 64,
+  });
+  t.after(() => {
+    config.maxQueueBytes = 128 << 20;
+  });
+  let requestRef;
+  const response = new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: server.address().port,
+        path: "/v1/recommend?budget",
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "transfer-encoding": "chunked",
+        },
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+          });
+        });
+      }
+    );
+    requestRef = req;
+    req.on("error", reject);
+    req.write(Buffer.alloc(10, "a"));
+    waitFor(async () => (await status()).reservedBytes === 10, "first chunk reservation").then(() => {
+      req.write(Buffer.alloc(100, "b"));
+    }, reject);
+  });
+  t.after(() => {
+    try {
+      requestRef?.destroy();
+    } catch {
+      // ignore cleanup failure
+    }
+  });
+
+  const result = await response;
+  assert.equal(result.status, 429);
+  assert.equal(result.headers.connection, "close");
+  assert.equal(result.body.error.code, "busy");
+  await waitFor(async () => {
+    const current = await status();
+    return current.reservedBytes === 0 && current.bufferedBytes === 0;
+  }, "reservation bytes released");
+
+  const after = send("/v1/recommend?after-budget", { id: "after" });
+  await waitFor(() => thread.running, "follow-up job dispatched");
   thread.finish({ id: "after result" });
   assert.deepEqual(await after.response, { status: 200, body: { id: "after result" } });
 });
