@@ -143,8 +143,8 @@ node --test "test/*.test.mjs"
   （通过 `MUSIC_DATA_INTL` / `MUSIC_DATA_JP` 指向 `file://` 目录），否则 `/v1/recommend` 会返回
   `502 engine_error`。
 
-本地 `file://` 清单与文件同样经过大小和 SHA-256 校验；清单缺少完整性字段会直接报 `format` 错误。单个下载/数据文件上限为 64 MiB，`scripts/build-live-dataset.mjs` 与运行时共用同一上限，避免生成运行时拒绝加载的数据集。
-请求体与响应边界：`WORKER_MAX_*` 数值环境变量必须为合法范围内的整数（越界/非安全整数启动失败）；适配器拒绝超过 10,000 项的 `_memberCards`/`_supportCards`/`_characters`，卡牌元数据最多输出 1,000 个成员/支援卡条目；超过 8 MiB 的结果 JSON 返回 `502 engine_error`，避免单任务响应放大内存。
+本地 `file://` 清单与文件同样经过大小和 SHA-256 校验；引擎/数据集/replay manifest 缺少完整性字段会直接报 `format` 错误。旧版 `music-data` 的 `build.json` 若同时省略 `bytes` 与 `sha256` 时仍按遗留方式直接下载 `music-data.json`（不写缓存、不做哈希校验）；提供任一字段时两者必须成对。单个下载/数据文件上限为 64 MiB，`scripts/build-live-dataset.mjs` 与运行时共用同一上限，构建器输出先写临时目录并原子替换，避免生成运行时拒绝加载的数据集。
+请求体与响应边界：`WORKER_MAX_*` 数值环境变量只接受十进制安全整数（拒绝十六进制/指数/空白/越界）；所有 JSON 响应（含错误、状态和目录）共享 8 MiB 上限，超过时返回 `502 response_too_large`（`/v1/recommend` 结果超限返回 `502 engine_error`）；适配器拒绝超过 10,000 项的 `_memberCards`/`_supportCards`/`_characters`，卡牌元数据最多输出 1,000 个成员/支援卡条目，错误消息中的用户输入会截断。
 校验通过的求解器 JS 字节直接以 `data:` URL 执行，磁盘缓存不参与加载，避免校验后替换缓存文件；同源重定向后的清单按最终响应 URL 解析相对引用。
 若 `https://bdon.moe/ournotes-deck-engine/runtime.json` 尚未发布，可用 `node scripts/build-ournotes-engine.mjs` 构建本地包并设置 `OURNOTES_DECK_RUNTIME_URL`（或把 `worker/engine/` 发布到自有 HTTPS 静态托管）。
 
@@ -159,18 +159,20 @@ node --test "test/*.test.mjs"
 | `ALLOW_UNAUTHENTICATED` | `0` | 本地调试可设为 `1` 跳过 Bearer 校验 |
 | `DATA_DIR` | `./data` | 引擎与数据集缓存目录 |
 | `WORKER_DATASETS` | `intl,jp` | 加载的数据集；只跑国际/繁中服可设为 `intl` 节省内存。Compose 中通过 `deploy/.env` 设置（兼容旧变量名 `HANEOKA_WORKER_DATASETS`，`WORKER_DATASETS` 优先） |
-| `WORKER_CONCURRENCY` | `2` | Worker 线程数；每线程持有独立 WASM + 数据集（实测单线程满载 RSS 约 210 MB，2 线程约 256 MB，见 `docs/worker-benchmark.md`）。启动阶段初始化失败会先按退避重试；全部重试耗尽后进程以非零退出码退出，供 Compose 等重启策略重新拉起 |
-| `WORKER_MAX_QUEUE` | `32` | 排队上限 |
-| `WORKER_MAX_QUEUE_BYTES` | `134217728` | 排队、执行中与上传/解析中请求体的总字节预算（128 MiB） |
-| `WORKER_JOB_GRACE_MS` | `15000` | 超过搜索预算后的硬终止宽限期（毫秒） |
-| `WORKER_MAX_BODY_BYTES` | `41943040` | 请求体大小上限（40 MiB；高于云端 32 MiB 存档上限，给信封与请求字段留余量） |
-| `WORKER_DOWNLOAD_TIMEOUT_MS` | `30000` | 启动下载引擎/数据集的超时（毫秒） |
-| `WORKER_INIT_TIMEOUT_MS` | `120000` | 单个 Worker 线程初始化的超时（毫秒）；超时会终止线程并调度重启，避免静默初始化永久卡住就绪状态 |
-| `WORKER_REQUEST_TIMEOUT_MS` | `30000` | 单个 HTTP 请求读取请求体的总时限（毫秒，必须为正整数）；超时返回 `408 request_timeout` 并释放预占容量 |
+| `WORKER_CONCURRENCY` | `2` | Worker 线程数（1–8）；每线程持有独立 WASM + 数据集，约占 `200–300 MB` 内存。启动阶段初始化失败后按固定 1 秒间隔最多重试 3 次（首次失败 + 3 次重启共 4 次）；全部重试耗尽后进程以非零退出码退出，供 Compose 等重启策略重新拉起；任一 Worker 就绪即就绪 |
+| `WORKER_MAX_QUEUE` | `32` | 排队上限（1–100000） |
+| `WORKER_MAX_QUEUE_BYTES` | `134217728` | 排队、执行中与上传/解析中请求体的总字节预算（1–1 GiB，默认 128 MiB） |
+| `WORKER_JOB_GRACE_MS` | `15000` | 超过搜索预算后的硬终止宽限期（毫秒，0–120000） |
+| `WORKER_MAX_BODY_BYTES` | `41943040` | 请求体大小上限（1–64 MiB；默认 40 MiB，高于云端 32 MiB 存档上限，给信封与请求字段留余量） |
+| `WORKER_DOWNLOAD_TIMEOUT_MS` | `30000` | 启动下载引擎/数据集的超时（毫秒，1–600000） |
+| `WORKER_INIT_TIMEOUT_MS` | `120000` | 单个 Worker 线程初始化的超时（毫秒，1–600000）；超时会终止线程并调度重启，避免静默初始化永久卡住就绪状态 |
+| `WORKER_REQUEST_TIMEOUT_MS` | `30000` | 单个 HTTP 请求读取请求体的总时限（毫秒，1–600000）；超时返回 `408 request_timeout` 并释放预占容量 |
 | `LOG_LEVEL` | `info` | 日志级别（`debug` / `info` / `warn` / `error`） |
 | `OURNOTES_DECK_RUNTIME_URL` | `https://bdon.moe/ournotes-deck-engine/runtime.json` | ournotes-deck 引擎运行时清单；支持 `file://` |
 | `MUSIC_DATA_INTL` | `https://storage.bdon.moe/moenotes/music-data` | 国际服数据基址 |
 | `MUSIC_DATA_JP` | `https://storage.bdon.moe/moenotes/jp/music-data` | 日服数据基址 |
+
+上述 `WORKER_*` 限额在 Compose 的 `haneoka-worker` 服务中按同名变量转发；在 `deploy/.env` 留空时使用 worker 默认值。
 
 ---
 

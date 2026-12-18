@@ -5,6 +5,12 @@ import { Pool, PoolError } from "./pool.mjs";
 import { loadMusicMeta } from "./runtime.mjs";
 
 const MAX_RESPONSE_BYTES = 8 << 20;
+const RESPONSE_TOO_LARGE_BODY = Buffer.from(
+  JSON.stringify({ error: { code: "response_too_large", message: "response exceeds size limit" } })
+);
+const INTERNAL_RESPONSE_BODY = Buffer.from(
+  JSON.stringify({ error: { code: "internal_error", message: "internal error" } })
+);
 const AUTH_ERRORS = {
   invalid_region: 400,
   invalid_request: 400,
@@ -42,15 +48,37 @@ function writeJsonBody(res, status, body, requestId, headers = {}) {
   res.end(body);
 }
 
+function boundedText(value, limit) {
+  const text = typeof value === "string" ? value : String(value ?? "");
+  return text.length > limit ? `${text.slice(0, limit)}...` : text;
+}
+
 function writeJson(res, status, payload, requestId, headers = {}) {
-  writeJsonBody(res, status, Buffer.from(JSON.stringify(payload)), requestId, headers);
+  let body;
+  try {
+    body = Buffer.from(JSON.stringify(payload));
+  } catch {
+    writeJsonBody(res, 500, INTERNAL_RESPONSE_BODY, requestId);
+    return;
+  }
+  if (body.length > MAX_RESPONSE_BYTES) {
+    writeJsonBody(res, 502, RESPONSE_TOO_LARGE_BODY, requestId);
+    return;
+  }
+  writeJsonBody(res, status, body, requestId, headers);
 }
 
 function writeError(res, status, code, message, requestId, field = null, headers = {}) {
   writeJson(
     res,
     status,
-    { error: { code, message, ...(field ? { field } : {}) } },
+    {
+      error: {
+        code: boundedText(code, 64),
+        message: boundedText(message, 512),
+        ...(field ? { field: boundedText(field, 128) } : {}),
+      },
+    },
     requestId,
     headers
   );

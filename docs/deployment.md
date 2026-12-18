@@ -75,6 +75,7 @@ cd deploy
 | | `MUSIC_DATA_INTL` / `MUSIC_DATA_JP` | 可选；数据集基址。线上发布快照可能缺少当前引擎所需的 1.3.1 表/新卡，建议执行 `cd worker && node scripts/build-live-dataset.mjs --out engine/dataset`，Compose 会将其只读挂载到 `/app/engine`，再用 `file:///app/engine/dataset/intl` 与 `file:///app/engine/dataset/jp` 指向本地合并数据集 |
 | | `HANEOKA_WORKER_CONCURRENCY` | Worker 线程数（默认 `2`，每线程约 200–300 MB 内存） |
 | | `WORKER_DATASETS` | worker 加载的数据集（`intl` / `jp`，逗号分隔，默认 `intl,jp`）；Compose 从 `deploy/.env` 读取，兼容旧变量名 `HANEOKA_WORKER_DATASETS`（`WORKER_DATASETS` 优先） |
+| | `WORKER_*` 限额 | `WORKER_MAX_QUEUE` / `WORKER_MAX_QUEUE_BYTES` / `WORKER_MAX_BODY_BYTES` / `WORKER_REQUEST_TIMEOUT_MS` / `WORKER_JOB_GRACE_MS` / `WORKER_INIT_TIMEOUT_MS` / `WORKER_DOWNLOAD_TIMEOUT_MS` 可选；Compose 从 `deploy/.env` 透传，留空使用 worker 默认值，十进制整数范围见 [`worker/README.md`](../worker/README.md) |
 | | `DECK_MAX_CONCURRENT` / `DECK_QUEUE_SIZE` | cloud 发往 worker 的并发数与有界队列深度（建议前者 `<=` Worker 线程数） |
 | | `DECK_MAX_PENDING_PER_USER` | 单个发送者允许同时处于 `queued`/`running` 的组卡任务上限（默认 `4`）；超出返回 `429 deck_user_limit` |
 | | `DECK_JOB_TTL` / `DECK_JOB_KEEP` | 旧组卡任务清理周期与每绑定保留条数（默认 `168h` / `20`；负数会阻止启动） |

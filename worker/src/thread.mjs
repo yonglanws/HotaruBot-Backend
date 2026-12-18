@@ -5,6 +5,20 @@ import { AdapterError } from "./adapter.mjs";
 
 let engine;
 
+function boundedText(value, limit) {
+  const text = typeof value === "string" ? value : String(value ?? "");
+  return text.length > limit ? `${text.slice(0, limit)}...` : text;
+}
+
+function errorPacket(error) {
+  const adapter = error instanceof AdapterError;
+  return {
+    code: boundedText(adapter ? error.code : "engine_error", 64),
+    field: adapter && error.field != null ? boundedText(error.field, 128) : null,
+    message: boundedText(error?.message || String(error), 512),
+  };
+}
+
 parentPort.on("message", (message) => {
   if (message?.type !== "job") return;
   try {
@@ -14,9 +28,7 @@ parentPort.on("message", (message) => {
     parentPort.postMessage({
       type: "error",
       id: message.id,
-      code: error instanceof AdapterError ? error.code : "engine_error",
-      field: error instanceof AdapterError ? error.field ?? null : null,
-      message: error?.message || String(error),
+      ...errorPacket(error),
     });
   }
 });
@@ -27,5 +39,5 @@ createEngine(config)
     parentPort.postMessage({ type: "ready", ...created.ready() });
   })
   .catch((error) => {
-    parentPort.postMessage({ type: "fatal", message: error?.message || String(error) });
+    parentPort.postMessage({ type: "fatal", message: boundedText(error?.message || String(error), 512) });
   });

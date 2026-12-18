@@ -3,7 +3,11 @@ import path from "node:path";
 function intEnv(name, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
   const raw = process.env[name];
   if (raw === undefined || raw === "") return fallback;
-  const value = Number(raw);
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}`);
+  }
+  const value = Number(trimmed);
   if (!Number.isSafeInteger(value) || value < min || value > max) {
     throw new Error(`${name} must be an integer between ${min} and ${max}`);
   }
@@ -83,25 +87,16 @@ export const config = {
     jp: process.env.MUSIC_DATA_JP || "https://storage.bdon.moe/moenotes/jp/music-data",
   },
   datasets: datasetLines,
-  concurrency: Math.max(
-    1,
-    Math.min(8, intEnv("WORKER_CONCURRENCY", 2, { min: 0, max: 1_000_000 }))
-  ),
-  maxQueue: Math.max(1, intEnv("WORKER_MAX_QUEUE", 32, { min: 0, max: 100_000 })),
-  maxQueueBytes: Math.max(
-    1,
-    intEnv("WORKER_MAX_QUEUE_BYTES", 128 << 20, { min: 1, max: 1 << 30 })
-  ),
+  concurrency: intEnv("WORKER_CONCURRENCY", 2, { min: 1, max: 8 }),
+  maxQueue: intEnv("WORKER_MAX_QUEUE", 32, { min: 1, max: 100_000 }),
+  maxQueueBytes: intEnv("WORKER_MAX_QUEUE_BYTES", 128 << 20, { min: 1, max: 1 << 30 }),
   maxBodyBytes: intEnv("WORKER_MAX_BODY_BYTES", 40 << 20, { min: 1, max: 64 << 20 }),
   jobGraceMs: intEnv("WORKER_JOB_GRACE_MS", 15_000, { min: 0, max: 120_000 }),
   downloadTimeoutMs: intEnv("WORKER_DOWNLOAD_TIMEOUT_MS", 30_000, {
     min: 1,
     max: 600_000,
   }),
-  initTimeoutMs: Math.max(
-    1,
-    intEnv("WORKER_INIT_TIMEOUT_MS", 120_000, { min: 1, max: 600_000 })
-  ),
+  initTimeoutMs: intEnv("WORKER_INIT_TIMEOUT_MS", 120_000, { min: 1, max: 600_000 }),
   requestTimeoutMs,
   logLevel: (process.env.LOG_LEVEL || "info").toLowerCase(),
 };

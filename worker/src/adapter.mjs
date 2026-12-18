@@ -24,6 +24,11 @@ export class AdapterError extends Error {
   }
 }
 
+function clipText(value, max = 64) {
+  const text = typeof value === "string" ? value : String(value);
+  return text.length > max ? `${text.slice(0, max)}...` : text;
+}
+
 function primitiveText(value, field, { fallback = "" } = {}) {
   if (value === undefined || value === null) return fallback;
   if (typeof value === "string") return value;
@@ -38,7 +43,7 @@ export function serverLine(region) {
   const value = region.trim().toLowerCase();
   if (value === "jp") return "jp";
   if (value === "intl" || value === "tw" || value === "en" || value === "kr") return "intl";
-  throw new AdapterError("invalid_region", `unsupported region ${value || "(empty)"}`, "region");
+  throw new AdapterError("invalid_region", `unsupported region ${clipText(value, 32) || "(empty)"}`, "region");
 }
 
 function integer(value, field, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
@@ -475,7 +480,7 @@ function parsePlay(goalInput, venue) {
     }
     for (const key of Object.keys(rawPlay)) {
       if (key !== "kind" && key !== "stream") {
-        throw new AdapterError("invalid_request", `goal.play.${key} is not supported for stream play`, "goal.play");
+        throw new AdapterError("invalid_request", `goal.play.${clipText(key)} is not supported for stream play`, "goal.play");
       }
     }
     const cleanStream = {};
@@ -483,7 +488,7 @@ function parsePlay(goalInput, venue) {
       if (key !== "frames" && key !== "judged") {
         throw new AdapterError(
           "invalid_request",
-          `goal.play.stream.${key} is not supported`,
+          `goal.play.stream.${clipText(key)} is not supported`,
           "goal.play.stream"
         );
       }
@@ -959,8 +964,8 @@ export function buildCardMeta(player, catalog) {
       if (memberEntries >= MAX_CARD_META_ENTRIES) break;
       memberEntries++;
     }
-    const catalogCard = catalog.memberCardById?.get(id) ?? null;
-    const levels = catalog.memberLevelByGroup?.get(catalogCard?.levelGroup) ?? [];
+    const catalogCard = catalog?.memberCardById?.get(id) ?? null;
+    const levels = catalog?.memberLevelByGroup?.get(catalogCard?.levelGroup) ?? [];
     const exp = scalarInt(card?._exp) ?? 0;
     let level = null;
     for (const entry of levels) {

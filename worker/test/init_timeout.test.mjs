@@ -11,12 +11,19 @@ const created = [];
 class FakeWorker extends EventEmitter {
   static silentInstances = 0;
   static readyDelays = [];
+  static modes = [];
   posted = [];
   terminations = 0;
 
   constructor() {
     super();
     created.push(this);
+    const mode = FakeWorker.modes.shift();
+    if (mode === "silent") return;
+    if (mode === "fatal") {
+      queueMicrotask(() => this.emit("message", { type: "fatal", message: "synthetic initial fatal" }));
+      return;
+    }
     if (FakeWorker.silentInstances > 0) {
       FakeWorker.silentInstances -= 1;
       return;
@@ -93,10 +100,25 @@ test("one silent slot does not prevent another ready slot from serving", { timeo
   await pool.readyPromise;
   assert.equal(pool.status().ready, 1);
   const firstSilent = created[0];
-  assert.equal(firstSilent.terminations, 1);
+  await waitFor(() => firstSilent.terminations === 1, "silent slot init timeout");
 
   await waitFor(() => pool.status().ready === 2, "timed-out slot restart", 3_000);
   assert.equal(pool.settled, 2);
+});
+
+test("readyPromise resolves when a retried slot serves while a sibling stays silent", { timeout: 6_000 }, async (t) => {
+  FakeWorker.modes = ["fatal", "silent"];
+  const pool = new Pool({ size: 2, jobGraceMs: 0, maxQueue: 2, initTimeoutMs: 5_000 });
+  t.after(async () => {
+    FakeWorker.modes = [];
+    await pool.close();
+  });
+
+  const started = Date.now();
+  await pool.readyPromise;
+  assert.ok(Date.now() - started < 2_500, "readyPromise waited for the silent sibling");
+  assert.equal(pool.status().ready, 1);
+  assert.equal(pool.settled, 1);
 });
 
 test("ready slot clears its initialization timer", async (t) => {

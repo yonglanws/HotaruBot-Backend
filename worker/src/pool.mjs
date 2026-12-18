@@ -128,9 +128,12 @@ export class Pool {
   }
 
   settleInitialReady(failureMessage) {
+    if (this.slots.some((entry) => this.isServing(entry))) {
+      this.resolveReady();
+      return;
+    }
     if (this.settled < this.size) return;
-    if (this.slots.some((entry) => this.isServing(entry))) this.resolveReady();
-    else this.rejectReady(new PoolError("unavailable", failureMessage));
+    this.rejectReady(new PoolError("unavailable", failureMessage));
   }
 
   startupError() {
@@ -237,7 +240,7 @@ export class Pool {
     if (message?.type === "fatal") {
       const fatalMessage =
         typeof message?.message === "string" && message.message
-          ? message.message
+          ? message.message.slice(0, 512)
           : "worker failed to initialize";
       if (!slot.initialSettled) {
         // Keep startup fail-fast semantics, but schedule recovery so a transient
@@ -277,9 +280,11 @@ export class Pool {
       else {
         job.reject(
           new PoolError(
-            message.code || "engine_error",
-            message.message || "engine error",
-            message.field ?? null
+            typeof message.code === "string" && message.code ? message.code.slice(0, 64) : "engine_error",
+            typeof message.message === "string" && message.message
+              ? message.message.slice(0, 512)
+              : "engine error",
+            typeof message.field === "string" && message.field ? message.field.slice(0, 128) : null
           )
         );
       }

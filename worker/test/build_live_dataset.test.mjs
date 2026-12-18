@@ -327,3 +327,20 @@ test("build-live-dataset confines overlay fetches and chart overlay URLs to site
   }
   assert.deepEqual(externalRequests, []);
 });
+
+test("build-live-dataset keeps the previous output when a rebuild fails", async (t) => {
+  const fx = await fixture(t);
+  const outRoot = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-live-dataset-atomic-"));
+  t.after(() => fs.rm(outRoot, { recursive: true, force: true }));
+  await runScript(fx, outRoot);
+  const beforeDeck = await fs.readFile(path.join(outRoot, "intl/deck-data.json"));
+  const beforeBuild = await fs.readFile(path.join(outRoot, "intl/build.json"));
+
+  const broken = await fixture(t, {
+    "/site/api/v2/deck-master": (_req, res) => sendJson(res, { format: "unexpected", master: {} }),
+  });
+  await assert.rejects(() => runScript(broken, outRoot));
+  assert.deepEqual(await fs.readFile(path.join(outRoot, "intl/deck-data.json")), beforeDeck);
+  assert.deepEqual(await fs.readFile(path.join(outRoot, "intl/build.json")), beforeBuild);
+  assert.deepEqual(await fs.readdir(outRoot), ["intl"]);
+});

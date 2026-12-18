@@ -706,14 +706,15 @@ test("pool startup settled count ignores post-ready crashes and transient respaw
   });
   const [slot0Worker, slot1Worker] = threads.slice(-2);
 
-  // Crash slot0 before slot1 ever sends ready; readyPromise must remain pending.
+  // Crash slot0 before slot1 sends ready; once slot1 serves, readyPromise
+  // resolves even though slot0 has not completed its initial settlement.
   slot0Worker.emit("exit", 1);
   let readyResolved = false;
   pool.readyPromise.then(() => {
     readyResolved = true;
   });
   await delay(20);
-  assert.equal(readyResolved, false, "crash respawn must not resolve readyPromise early");
+  assert.equal(readyResolved, true, "the serving slot must resolve readyPromise");
   assert.equal(pool.settled, 1, "only slot1 has settled initially");
 
   // During the 1s respawn window, slot0 has restartTimer active;

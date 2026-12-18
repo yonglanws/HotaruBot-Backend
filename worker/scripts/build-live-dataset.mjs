@@ -10,10 +10,11 @@
 // file:///.../intl and file:///.../jp):
 //   build.json, music-data.json, replay/manifest.json, deck-data.json
 import { createHash } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { MAX_DOWNLOAD_BYTES } from "../src/runtime.mjs";
+import { replaceDirectorySync } from "../src/atomic.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
@@ -124,13 +125,16 @@ function resolveAllowedUrl(reference, baseUrl, roots, label) {
 
 async function download(url, { expectBytes, expectSha256, roots = [SITE_ROOT, STORAGE_ROOT], label = url } = {}) {
   const initial = validateAllowedUrl(url, roots, label);
+  const deadlineMs = Date.now() + 90_000;
   let lastError;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       let current = initial;
       for (let hops = 0; ; hops++) {
+        const remaining = deadlineMs - Date.now();
+        if (remaining <= 0) throw nonRetryable(`${url}: download timed out`);
         const response = await fetch(current, {
-          signal: AbortSignal.timeout(90_000),
+          signal: AbortSignal.timeout(remaining),
           redirect: "manual",
         });
         if ([301, 302, 303, 307, 308].includes(response.status)) {
@@ -182,7 +186,12 @@ async function download(url, { expectBytes, expectSha256, roots = [SITE_ROOT, ST
     } catch (error) {
       lastError = error;
       if (error?.retryable === false) throw error;
-      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
+      if (Date.now() >= deadlineMs) throw nonRetryable(`${url}: download timed out`);
+      if (attempt < 3) {
+        const wait = Math.min(500 * attempt, Math.max(0, deadlineMs - Date.now()));
+        if (wait <= 0) throw nonRetryable(`${url}: download timed out`);
+        await new Promise((resolve) => setTimeout(resolve, wait));
+      }
     }
   }
   throw lastError;
@@ -456,53 +465,76 @@ async function buildLine(line) {
 
   const deck = { format: old.format, provenance, master, charts };
   const outDir = path.join(outRoot, line);
-  const replayDir = path.join(outDir, "replay");
-  await mkdir(replayDir, { recursive: true });
-  const deckBytes = jsonBytes(deck);
-  await writeFile(path.join(outDir, "deck-data.json"), deckBytes);
-
-  const manifestOut = {
-    format: "nnnotes.replay-manifest/1",
-    deckData: {
-      format: "nnnotes.deck-data/1",
-      url: "../deck-data.json",
-      sha256: sha256Hex(deckBytes),
-      bytes: deckBytes.length,
-    },
-  };
-  const manifestBytes = jsonBytes(manifestOut);
-  await writeFile(path.join(replayDir, "manifest.json"), manifestBytes);
-
-  await writeFile(path.join(outDir, "music-data.json"), metaBytes);
-  const musicCols = master.MasterLiveMusic?.columns ?? [];
-  const musicIdCol = musicCols.indexOf("_id");
-  const songs =
-    musicIdCol >= 0 && master.MasterLiveMusic?.rows
-      ? new Set(master.MasterLiveMusic.rows.map((row) => row[musicIdCol])).size
-      : 0;
-  const buildOut = {
-    format: "moenotes.music-data-build/1",
-    file: "music-data.json",
-    sha256: sha256Hex(metaBytes),
-    bytes: metaBytes.length,
-    replay: {
-      format: "nnnotes.replay-manifest/1",
-      manifestUrl: "replay/manifest.json",
-      sha256: sha256Hex(manifestBytes),
-      charts: charts.length,
-    },
-    songs,
-    charts: charts.length,
-    sources: {
-      oldDeckDataSha256: sha256Hex(oldDeckBytes),
-      overlay: provenance.liveOverlay,
-    },
-  };
-  await writeFile(path.join(outDir, "build.json"), JSON.stringify(buildOut, null, 2) + "\n");
-  console.log(
-    `${line}: charts=${charts.length} hydrated=${hydrated.charts.length} tables=${Object.keys(master).length} ` +
-      `deck_bytes=${deckBytes.length} sha=${sha256Hex(deckBytes)} -> ${outDir}`
+  const tempDir = path.join(
+    outRoot,
+    `.${line}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
   );
+  const replayDir = path.join(tempDir, "replay");
+  try {
+    await mkdir(replayDir, { recursive: true });
+    const deckBytes = jsonBytes(deck);
+    if (deckBytes.length > MAX_DOWNLOAD_BYTES) {
+      throw new Error(`${line}: deck data exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
+    }
+    await writeFile(path.join(tempDir, "deck-data.json"), deckBytes);
+
+    const manifestOut = {
+      format: "nnnotes.replay-manifest/1",
+      deckData: {
+        format: "nnnotes.deck-data/1",
+        url: "../deck-data.json",
+        sha256: sha256Hex(deckBytes),
+        bytes: deckBytes.length,
+      },
+    };
+    const manifestBytes = jsonBytes(manifestOut);
+    if (manifestBytes.length > MAX_DOWNLOAD_BYTES) {
+      throw new Error(`${line}: replay manifest exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
+    }
+    await writeFile(path.join(replayDir, "manifest.json"), manifestBytes);
+
+    if (metaBytes.length > MAX_DOWNLOAD_BYTES) {
+      throw new Error(`${line}: music data exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
+    }
+    await writeFile(path.join(tempDir, "music-data.json"), metaBytes);
+    const musicCols = master.MasterLiveMusic?.columns ?? [];
+    const musicIdCol = musicCols.indexOf("_id");
+    const songs =
+      musicIdCol >= 0 && master.MasterLiveMusic?.rows
+        ? new Set(master.MasterLiveMusic.rows.map((row) => row[musicIdCol])).size
+        : 0;
+    const buildOut = {
+      format: "moenotes.music-data-build/1",
+      file: "music-data.json",
+      sha256: sha256Hex(metaBytes),
+      bytes: metaBytes.length,
+      replay: {
+        format: "nnnotes.replay-manifest/1",
+        manifestUrl: "replay/manifest.json",
+        sha256: sha256Hex(manifestBytes),
+        charts: charts.length,
+      },
+      songs,
+      charts: charts.length,
+      sources: {
+        oldDeckDataSha256: sha256Hex(oldDeckBytes),
+        overlay: provenance.liveOverlay,
+      },
+    };
+    const buildBytes = Buffer.from(JSON.stringify(buildOut, null, 2) + String.fromCharCode(10), "utf8");
+    if (buildBytes.length > MAX_DOWNLOAD_BYTES) {
+      throw new Error(`${line}: build manifest exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
+    }
+    await writeFile(path.join(tempDir, "build.json"), buildBytes);
+    replaceDirectorySync(tempDir, outDir);
+    console.log(
+      `${line}: charts=${charts.length} hydrated=${hydrated.charts.length} tables=${Object.keys(master).length} ` +
+        `deck_bytes=${deckBytes.length} sha=${sha256Hex(deckBytes)} -> ${outDir}`
+    );
+  } catch (error) {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 for (const line of lines) await buildLine(line);
