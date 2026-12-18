@@ -73,6 +73,24 @@ func timeoutOf(seconds int) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
+// CeilTimeoutSeconds converts a configured timeout to whole seconds without
+// overflowing the ceiling addition, clamping to the largest duration that can
+// still be represented when converted back to time.Duration.
+func CeilTimeoutSeconds(d time.Duration) int {
+	if d <= 0 {
+		return 0
+	}
+	seconds := d / time.Second
+	if d%time.Second != 0 {
+		seconds++
+	}
+	const maxTimeoutSeconds = time.Duration(9223372036)
+	if seconds > maxTimeoutSeconds {
+		seconds = maxTimeoutSeconds
+	}
+	return int(seconds)
+}
+
 // SaveLinkProvider is the separate Open Platform consent contract. A game
 // gateway can supply public profiles but cannot establish save ownership.
 type SaveLinkProvider interface {

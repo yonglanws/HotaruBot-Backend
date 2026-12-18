@@ -160,7 +160,7 @@ func LoadConfig() (Config, error) {
 // (nil, reason, false) when the selected mode has no usable credentials so
 // the process can still serve already-imported history read-only.
 func NewSamplerProvider(cfg Config) (RankingProvider, string, bool) {
-	timeout := int((cfg.Timeout + time.Second - 1) / time.Second)
+	timeout := upstream.CeilTimeoutSeconds(cfg.Timeout)
 	if timeout < 1 {
 		timeout = 1
 	}

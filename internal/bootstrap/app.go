@@ -49,7 +49,7 @@ func New(cfg config.Config, version string) (*App, error) {
 		slog.Info("encrypted legacy save summaries", "count", migrated)
 	}
 
-	timeoutSeconds := int((cfg.UpstreamTimeout + time.Second - 1) / time.Second)
+	timeoutSeconds := upstream.CeilTimeoutSeconds(cfg.UpstreamTimeout)
 	gateway := upstream.NewGateway(cfg.MoenotesAPIBase, cfg.MoenotesAPIKey, timeoutSeconds, cfg.UpstreamMaxConcurrency, cfg.GatewayRPS)
 	open := upstream.NewOpenPlatform(cfg.OpenPlatformBase, cfg.OpenPlatformAppKey, timeoutSeconds, cfg.UpstreamMaxConcurrency, cfg.OpenPlatformRPS)
 	router := upstream.NewRouter(cfg.UpstreamMode, gateway, open)

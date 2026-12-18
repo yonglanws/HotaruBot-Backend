@@ -74,6 +74,10 @@ func run(ctx context.Context, cfg ranking.Config, logger *slog.Logger) error {
 	endpoints := []endpoint{{"api", &http.Server{
 		Handler:           ranking.NewServer(store, cfg, logger).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       20 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}, apiListener}}
 	if metricsListener != nil {
 		endpoints = append(endpoints, endpoint{"metrics", &http.Server{
