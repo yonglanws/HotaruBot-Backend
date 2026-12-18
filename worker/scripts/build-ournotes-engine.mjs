@@ -10,7 +10,7 @@
 // wasm-bindgen CLI 0.2.127.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -20,6 +20,7 @@ import {
   OURNOTES_DECK_VERSION as version,
   OURNOTES_WASM_BINDGEN_VERSION as wasmBindgenVersion,
 } from "../src/engine-pin.mjs";
+import { replaceDirectorySync } from "../src/atomic.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
@@ -135,8 +136,7 @@ try {
       2
     ) + "\n"
   );
-  rmSync(output, { recursive: true, force: true });
-  renameSync(tempOutput, output);
+  replaceDirectorySync(tempOutput, output);
 } catch (error) {
   rmSync(tempOutput, { recursive: true, force: true });
   throw error;

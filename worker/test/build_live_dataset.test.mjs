@@ -250,6 +250,47 @@ test("build-live-dataset rejects redirects outside the configured dataset roots"
   assert.deepEqual(externalRequests, []);
 });
 
+test("build-live-dataset reports malformed overlay JSON without TypeErrors", async (t) => {
+  const outRoot = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-live-shape-"));
+  t.after(() => fs.rm(outRoot, { recursive: true, force: true }));
+  const cases = [
+    {
+      overrides: {
+        "/site/api/v2/deck-master": (_req, res) => sendBytes(res, Buffer.from("null")),
+      },
+      expected: /unexpected master overlay format/,
+    },
+    {
+      overrides: {
+        "/site/api/v2/deck-master": (_req, res) => sendBytes(res, Buffer.from("{")),
+      },
+      expected: /invalid JSON response/,
+    },
+    {
+      overrides: {
+        "/site/api/v2/deck-charts-v2": (_req, res) => sendBytes(res, Buffer.from("null")),
+      },
+      expected: /chart overlay must be an object/,
+    },
+    {
+      overrides: {
+        "/site/api/v2/deck-charts-v2": (_req, res) =>
+          sendJson(res, { format: "moenotes.deck-chart-overlay/1", charts: "not-an-array" }),
+      },
+      expected: /chart overlay charts must be an array/,
+    },
+  ];
+  for (const testCase of cases) {
+    const fx = await fixture(t, testCase.overrides);
+    await assert.rejects(runScript(fx, outRoot), (error) => {
+      assert.notEqual(error.code, 0);
+      assert.match(error.stderr, testCase.expected);
+      assert.doesNotMatch(error.stderr, /TypeError/);
+      return true;
+    });
+  }
+});
+
 test("build-live-dataset confines overlay fetches and chart overlay URLs to site root", async (t) => {
   const externalRequests = [];
   const external = http.createServer((req, res) => {

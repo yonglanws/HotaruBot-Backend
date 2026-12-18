@@ -64,6 +64,7 @@ const CHART_OVERLAY_BATCH = 80;
 
 const sha256Hex = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const jsonBytes = (value) => Buffer.from(JSON.stringify(value), "utf8");
+const HEX64 = /^[0-9a-f]{64}$/i;
 
 const MAX_DOWNLOAD_BYTES = 128 << 20;
 const MAX_REDIRECTS = 4;
@@ -187,7 +188,31 @@ async function download(url, { expectBytes, expectSha256, roots = [SITE_ROOT, ST
 
 async function readJson(url, options = {}) {
   const result = await download(url, options);
-  return { bytes: result.bytes, value: JSON.parse(result.bytes.toString("utf8")), url: result.url };
+  let value;
+  try {
+    value = JSON.parse(result.bytes.toString("utf8"));
+  } catch {
+    throw nonRetryable(`${url}: invalid JSON response`);
+  }
+  return { bytes: result.bytes, value, url: result.url };
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function validateMasterTables(master, label) {
+  for (const [name, table] of Object.entries(master)) {
+    if (
+      !isPlainObject(table) ||
+      !Array.isArray(table.columns) ||
+      !table.columns.every((column) => typeof column === "string") ||
+      !Array.isArray(table.rows) ||
+      !table.rows.every((row) => Array.isArray(row))
+    ) {
+      throw new Error(`${label}: master.${name} must have string columns and array rows`);
+    }
+  }
 }
 
 function missingScoreIds(master, charts) {
@@ -243,12 +268,27 @@ async function fetchOverlayCharts(overlay, overlayBaseUrl, ids) {
     const parsed = (
       await readJson(chartUrl, { roots: [SITE_ROOT], label: "chart overlay" })
     ).value;
+    if (!isPlainObject(parsed)) {
+      throw new Error(`${chartUrl}: chart overlay must be an object`);
+    }
     if (parsed.format !== "moenotes.deck-chart-overlay/1") {
       throw new Error(`${chartUrl}: unexpected format ${parsed.format}`);
     }
+    const parsedCharts = parsed.charts ?? [];
+    if (!Array.isArray(parsedCharts)) {
+      throw new Error(`${chartUrl}: chart overlay charts must be an array`);
+    }
+    if (
+      parsed.musicLengthsMs !== undefined &&
+      parsed.musicLengthsMs !== null &&
+      !isPlainObject(parsed.musicLengthsMs)
+    ) {
+      throw new Error(`${chartUrl}: chart overlay musicLengthsMs must be an object`);
+    }
     const got = new Map();
-    for (const chart of parsed.charts ?? []) {
-      const scoreId = chart?.scoreId;
+    for (const chart of parsedCharts) {
+      if (!isPlainObject(chart)) continue;
+      const scoreId = chart.scoreId;
       if (!Number.isInteger(scoreId) || scoreId <= 0 || got.has(scoreId)) continue;
       got.set(scoreId, {
         scoreId,
@@ -274,8 +314,34 @@ async function buildLine(line) {
   const buildUrl = new URL("build.json", lineRoot).href;
   const buildResult = await readJson(buildUrl, { roots, label: "deck build" });
   const oldBuild = buildResult.value;
+  if (!isPlainObject(oldBuild)) {
+    throw new Error(`${buildUrl}: build metadata must be an object`);
+  }
+  if (
+    oldBuild.file !== undefined &&
+    (typeof oldBuild.file !== "string" || !oldBuild.file.trim())
+  ) {
+    throw new Error(`${buildUrl}: file must be a non-empty string`);
+  }
+  if (oldBuild.sha256 !== undefined && (typeof oldBuild.sha256 !== "string" || !HEX64.test(oldBuild.sha256))) {
+    throw new Error(`${buildUrl}: sha256 must be a 64-character hex digest`);
+  }
+  if (oldBuild.bytes !== undefined && (!Number.isSafeInteger(oldBuild.bytes) || oldBuild.bytes < 1)) {
+    throw new Error(`${buildUrl}: bytes must be a positive integer`);
+  }
+  if ((oldBuild.sha256 === undefined) !== (oldBuild.bytes === undefined)) {
+    throw new Error(`${buildUrl}: bytes and sha256 must be provided together`);
+  }
   const replayRef = oldBuild.replay;
-  if (!replayRef?.manifestUrl || !replayRef?.sha256) throw new Error(`${buildUrl}: no replay reference`);
+  if (
+    !isPlainObject(replayRef) ||
+    typeof replayRef.manifestUrl !== "string" ||
+    !replayRef.manifestUrl ||
+    typeof replayRef.sha256 !== "string" ||
+    !HEX64.test(replayRef.sha256)
+  ) {
+    throw new Error(`${buildUrl}: no replay reference`);
+  }
   const manifestUrl = resolveAllowedUrl(
     replayRef.manifestUrl,
     buildResult.url,
@@ -288,8 +354,21 @@ async function buildLine(line) {
     label: "replay manifest",
   });
   const manifest = manifestResult.value;
+  if (!isPlainObject(manifest) || manifest.format !== "nnnotes.replay-manifest/1") {
+    throw new Error(`${manifestUrl}: unexpected replay manifest format`);
+  }
   const deckRef = manifest.deckData;
-  if (!deckRef?.url) throw new Error(`${manifestUrl}: no deckData`);
+  if (
+    !isPlainObject(deckRef) ||
+    typeof deckRef.url !== "string" ||
+    !deckRef.url ||
+    !Number.isSafeInteger(deckRef.bytes) ||
+    deckRef.bytes < 1 ||
+    typeof deckRef.sha256 !== "string" ||
+    !HEX64.test(deckRef.sha256)
+  ) {
+    throw new Error(`${manifestUrl}: no deckData`);
+  }
   const deckUrl = resolveAllowedUrl(deckRef.url, manifestResult.url, roots, `${manifestUrl}: deckData.url`);
   const { bytes: oldDeckBytes, value: old } = await readJson(deckUrl, {
     expectBytes: deckRef.bytes,
@@ -297,6 +376,16 @@ async function buildLine(line) {
     roots,
     label: "deck data",
   });
+  if (
+    !isPlainObject(old) ||
+    old.format !== "nnnotes.deck-data/1" ||
+    !isPlainObject(old.master) ||
+    !Array.isArray(old.charts) ||
+    old.charts.some((chart) => !isPlainObject(chart)) ||
+    (old.provenance !== undefined && !isPlainObject(old.provenance))
+  ) {
+    throw new Error(`${deckUrl}: invalid deck data shape`);
+  }
   const metaUrl = resolveAllowedUrl(
     oldBuild.file || "music-data.json",
     buildResult.url,
@@ -315,15 +404,22 @@ async function buildLine(line) {
     label: "master overlay",
   });
   const overlay = overlayResult.value;
-  if (overlay.format !== "moenotes.deck-master-overlay/1" || !overlay.master) {
-    throw new Error(`${overlayUrl}: unexpected master overlay format ${overlay.format}`);
+  if (
+    !isPlainObject(overlay) ||
+    overlay.format !== "moenotes.deck-master-overlay/1" ||
+    !isPlainObject(overlay.master)
+  ) {
+    throw new Error(
+      `${overlayUrl}: unexpected master overlay format ${isPlainObject(overlay) ? overlay.format : typeof overlay}`
+    );
   }
 
   const master = { ...old.master, ...overlay.master };
+  validateMasterTables(master, `${line} merged deck`);
   for (const table of REQUIRED_NEW_TABLES) {
     if (!(table in master)) master[table] = { columns: [], rows: [] };
   }
-  const oldCharts = Array.isArray(old.charts) ? old.charts : [];
+  const oldCharts = old.charts;
   const missing = missingScoreIds(master, oldCharts);
   const hydrated = await fetchOverlayCharts(overlay, overlayResult.url, missing);
   const charts = [...oldCharts, ...hydrated.charts].sort((a, b) => a.scoreId - b.scoreId);
@@ -331,7 +427,19 @@ async function buildLine(line) {
   if (new Set(ids).size !== ids.length) throw new Error(`${line}: duplicate chart score ids after merge`);
 
   const provenance = JSON.parse(JSON.stringify(old.provenance ?? {}));
+  if (!isPlainObject(provenance)) {
+    throw new Error(`${deckUrl}: provenance must be an object`);
+  }
+  if (provenance.replay !== undefined && !isPlainObject(provenance.replay)) {
+    throw new Error(`${deckUrl}: provenance.replay must be an object`);
+  }
   provenance.replay ??= {};
+  if (
+    provenance.replay.musicLengthsMs !== undefined &&
+    !isPlainObject(provenance.replay.musicLengthsMs)
+  ) {
+    throw new Error(`${deckUrl}: provenance.replay.musicLengthsMs must be an object`);
+  }
   provenance.replay.musicLengthsMs = {
     ...(provenance.replay.musicLengthsMs ?? {}),
     ...hydrated.lengths,
