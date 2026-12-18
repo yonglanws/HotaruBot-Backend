@@ -80,8 +80,8 @@ func (s *Service) Profiles(ctx context.Context, region string, accountIDs []stri
 	if !ok {
 		return nil, &ValidationError{Field: "region", Message: "must be tw, jp, en or kr"}
 	}
-	cleaned := make([]string, 0, len(accountIDs))
-	seen := make(map[string]struct{}, len(accountIDs))
+	cleaned := make([]string, 0, min(len(accountIDs), 100))
+	seen := make(map[string]struct{}, min(len(accountIDs), 100))
 	for _, raw := range accountIDs {
 		id := strings.TrimSpace(raw)
 		if strings.HasPrefix(id, "#") {
@@ -96,14 +96,14 @@ func (s *Service) Profiles(ctx context.Context, region string, accountIDs []stri
 		if _, exists := seen[id]; exists {
 			continue
 		}
+		if len(cleaned) >= 100 {
+			return nil, &ValidationError{Field: "accountIds", Message: "at most 100 values"}
+		}
 		seen[id] = struct{}{}
 		cleaned = append(cleaned, id)
 	}
 	if len(cleaned) == 0 {
 		return nil, &ValidationError{Field: "accountIds", Message: "at least one accountId is required"}
-	}
-	if len(cleaned) > 100 {
-		return nil, &ValidationError{Field: "accountIds", Message: "at most 100 values"}
 	}
 	// Canonicalize order so [a,b] and [b,a] share one cache entry and the
 	// upstream response always matches the key it was cached under.

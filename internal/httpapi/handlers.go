@@ -72,15 +72,29 @@ func (s *Server) handleProfileCard(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(payload)
 }
 
-func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
-	raw := strings.TrimSpace(r.URL.Query().Get("accountIds"))
-	var ids []string
-	if raw != "" {
-		for _, part := range strings.Split(raw, ",") {
-			if p := strings.TrimSpace(part); p != "" {
-				ids = append(ids, p)
-			}
+func parseAccountIDs(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) > 4096 {
+		return nil, &service.ValidationError{Field: "accountIds", Message: "must be at most 4096 bytes"}
+	}
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	ids := make([]string, 0, min(len(parts), 100))
+	for _, part := range parts {
+		if p := strings.TrimSpace(part); p != "" {
+			ids = append(ids, p)
 		}
+	}
+	return ids, nil
+}
+
+func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
+	ids, err := parseAccountIDs(r.URL.Query().Get("accountIds"))
+	if err != nil {
+		writeError(w, r, err)
+		return
 	}
 	payload, err := s.svc.Profiles(r.Context(), r.PathValue("region"), ids)
 	if err != nil {
@@ -680,6 +694,9 @@ func parseRanks(raw string) ([]int, error) {
 	if raw == "" {
 		return []int{1, 10, 100}, nil
 	}
+	if len(raw) > 4096 {
+		return nil, &service.ValidationError{Field: "ranks", Message: "must be at most 4096 bytes"}
+	}
 	parts := strings.Split(raw, ",")
 	if len(parts) > 100 {
 		return nil, &service.ValidationError{Field: "ranks", Message: "at most 100 values"}
@@ -688,7 +705,7 @@ func parseRanks(raw string) ([]int, error) {
 	for _, part := range parts {
 		value, err := strconv.Atoi(strings.TrimSpace(part))
 		if err != nil || value <= 0 {
-			return nil, &service.ValidationError{Field: "ranks", Message: fmt.Sprintf("%q is not a positive integer", part)}
+			return nil, &service.ValidationError{Field: "ranks", Message: "ranks must be positive integers"}
 		}
 		ranks = append(ranks, value)
 	}
