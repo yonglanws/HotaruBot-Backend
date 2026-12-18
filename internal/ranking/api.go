@@ -3,6 +3,8 @@ package ranking
 import (
 	"context"
 	"crypto/subtle"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -936,7 +938,35 @@ func bearerMatches(r *http.Request, key string) bool {
 
 func writeServerError(w http.ResponseWriter, r *http.Request, err error) {
 	slog.Error("ranking request failed", "path", r.URL.Path, "error", err)
+	if isDatabaseUnavailable(err) {
+		writeJSONError(w, http.StatusServiceUnavailable, "database_unavailable", "ranking database is unavailable")
+		return
+	}
 	writeJSONError(w, http.StatusInternalServerError, "internal", "internal server error")
+}
+
+// isDatabaseUnavailable classifies closed/busy/corrupt SQLite failures so the
+// cloud client can map them to ranking_unavailable (503) rather than treating
+// an operational database outage as an unexpected 500.
+func isDatabaseUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, sql.ErrConnDone) || errors.Is(err, driver.ErrBadConn) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"database is closed", "database is locked", "table is locked",
+		"sqlite_busy", "sqlite_locked", "sqlite_ioerr", "sqlite_corrupt",
+		"sqlite_notadb", "sqlite_readonly", "unable to open database",
+		"disk i/o error", "database disk image is malformed", "no such table",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 type errorBody struct {

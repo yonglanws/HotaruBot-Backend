@@ -3,6 +3,7 @@ package ranking
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -719,5 +720,25 @@ func TestHistoryRejectsUnboundedWindow(t *testing.T) {
 	rec := request(t, testServer(t, store, clock).Handler(), http.MethodGet, path, "", "api-key")
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("unbounded window status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestDatabaseFailuresReturn503(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	handler := testServer(t, store, clock).Handler()
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/v1/events/tw", "/v1/health"} {
+		rec := request(t, handler, http.MethodGet, path, "", "api-key")
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"database_unavailable"`) {
+			t.Fatalf("%s with closed database: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+	rec := httptest.NewRecorder()
+	writeServerError(rec, httptest.NewRequest(http.MethodGet, "/v1/events/tw", nil), errors.New("unexpected scan bug"))
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), `"internal"`) {
+		t.Fatalf("non-database error = %d %s", rec.Code, rec.Body.String())
 	}
 }
