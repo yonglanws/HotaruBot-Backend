@@ -668,7 +668,7 @@ func TestCircleSearchValidatesAndCaches(t *testing.T) {
 	svc, _ := newTestService(t, fake)
 	ctx := context.Background()
 
-	for _, bad := range []string{"", "   ", "a/b", "line\nbreak", "carriage\rreturn", strings.Repeat("x", 101)} {
+	for _, bad := range []string{"", "   ", ".", "..", " .. ", "a/b", "line\nbreak", "carriage\rreturn", strings.Repeat("x", 101)} {
 		_, err := svc.CircleSearch(ctx, "tw", bad)
 		var validation *ValidationError
 		if !errors.As(err, &validation) || validation.Field != "name" {

@@ -349,6 +349,9 @@ func (s *Service) CircleSearch(ctx context.Context, region, name string) (json.R
 	if strings.ContainsAny(name, "/\r\n") {
 		return nil, &ValidationError{Field: "name", Message: "must not contain / or line breaks"}
 	}
+	if name == "." || name == ".." {
+		return nil, &ValidationError{Field: "name", Message: "must not be a dot path segment"}
+	}
 	key := cache.Key("circle-search", r, name)
 	payload, err := s.cache.FetchJSON(ctx, key, s.cfg.CacheTTLEvent, func(ctx context.Context) ([]byte, error) {
 		return s.upstream.CircleSearch(ctx, r, name)
