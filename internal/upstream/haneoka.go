@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 // Haneoka is the public game-records client used for Arena personal lookup.
@@ -20,13 +22,24 @@ type Haneoka struct {
 	base    string
 	client  *http.Client
 	maxBody int64
+	sem     chan struct{}
+	limiter *rate.Limiter
 }
 
 const haneokaMaxBody = 8 << 20
 
-func NewHaneoka(base string, timeout time.Duration) *Haneoka {
+// NewHaneoka builds the public arena lookup client with the same bounded
+// concurrency and optional client-side token bucket as the game upstreams.
+func NewHaneoka(base string, timeout time.Duration, concurrency int, requestsPerSecond float64) *Haneoka {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	var limiter *rate.Limiter
+	if requestsPerSecond > 0 {
+		limiter = rate.NewLimiter(rate.Limit(requestsPerSecond), 1)
 	}
 	return &Haneoka{
 		base: strings.TrimRight(strings.TrimSpace(base), "/"),
@@ -39,6 +52,8 @@ func NewHaneoka(base string, timeout time.Duration) *Haneoka {
 			},
 		},
 		maxBody: haneokaMaxBody,
+		sem:     make(chan struct{}, concurrency),
+		limiter: limiter,
 	}
 }
 
@@ -66,6 +81,29 @@ func (h *Haneoka) ArenaRankingWindow(ctx context.Context, region string, seasonI
 func (h *Haneoka) get(ctx context.Context, path string, query url.Values) ([]byte, error) {
 	if !h.Configured() {
 		return nil, &Error{Status: http.StatusServiceUnavailable, Code: "arena_lookup_disabled", Message: "arena lookup is not configured", Upstream: "haneoka"}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, haneokaTransportError(ctx, err)
+	}
+	if h.sem != nil {
+		select {
+		case h.sem <- struct{}{}:
+			defer func() { <-h.sem }()
+		case <-ctx.Done():
+			return nil, haneokaTransportError(ctx, ctx.Err())
+		}
+	}
+	if h.limiter != nil {
+		if err := h.limiter.Wait(ctx); err != nil {
+			cause := ctx.Err()
+			if cause == nil {
+				cause = context.DeadlineExceeded
+			}
+			return nil, haneokaTransportError(ctx, cause)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, haneokaTransportError(ctx, err)
 	}
 	endpoint := h.base + path
 	if len(query) > 0 {

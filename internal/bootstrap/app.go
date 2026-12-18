@@ -62,7 +62,7 @@ func New(cfg config.Config, version string) (*App, error) {
 
 	svc := service.NewWithSaveOwnerVerifier(cfg, st, cache.New(st), box, router, verifier)
 	if cfg.ArenaLookupBase != "" {
-		svc.SetArenaLookup(upstream.NewHaneoka(cfg.ArenaLookupBase, cfg.ArenaLookupTimeout))
+		svc.SetArenaLookup(upstream.NewHaneoka(cfg.ArenaLookupBase, cfg.ArenaLookupTimeout, cfg.UpstreamMaxConcurrency, cfg.UpstreamRPS))
 	}
 	if stale, err := svc.FailStaleDeckJobs(context.Background()); err != nil {
 		slog.Warn("failed to close stale deck jobs", "error", err)

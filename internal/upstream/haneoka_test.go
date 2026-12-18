@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,7 +21,7 @@ func TestHaneokaArenaPathsAndHeaders(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer server.Close()
-	client := NewHaneoka(server.URL, time.Second)
+	client := NewHaneoka(server.URL, time.Second, 4, 0)
 	if _, err := client.ArenaPlayer(context.Background(), "tw", 2, 1, "21111111111"); err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +59,7 @@ func TestHaneokaErrorsAreClassifiedWithoutBodyLeak(t *testing.T) {
 			w.WriteHeader(tc.status)
 			_, _ = w.Write([]byte(tc.body))
 		}))
-		client := NewHaneoka(server.URL, time.Second)
+		client := NewHaneoka(server.URL, time.Second, 4, 0)
 		_, err := client.ArenaPlayer(context.Background(), "tw", 2, 1, "21111111111")
 		server.Close()
 		var upstreamErr *Error
@@ -75,7 +76,7 @@ func TestHaneokaErrorsAreClassifiedWithoutBodyLeak(t *testing.T) {
 }
 
 func TestHaneokaDisabled(t *testing.T) {
-	client := NewHaneoka("", time.Second)
+	client := NewHaneoka("", time.Second, 4, 0)
 	if client.Configured() {
 		t.Fatal("empty base must be disabled")
 	}
@@ -91,7 +92,7 @@ func TestHaneokaTransportFailuresMapToUnavailableOrTimeout(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
 		url := server.URL
 		server.Close()
-		client := NewHaneoka(url, time.Second)
+		client := NewHaneoka(url, time.Second, 4, 0)
 		_, err := client.ArenaPlayer(context.Background(), "tw", 2, 1, "21111111111")
 		var upstreamErr *Error
 		if !errors.As(err, &upstreamErr) || upstreamErr.Status != http.StatusServiceUnavailable || upstreamErr.Code != "arena_lookup_unavailable" {
@@ -106,7 +107,7 @@ func TestHaneokaTransportFailuresMapToUnavailableOrTimeout(t *testing.T) {
 		}))
 		defer server.Close()
 		defer close(release)
-		client := NewHaneoka(server.URL, 50*time.Millisecond)
+		client := NewHaneoka(server.URL, 50*time.Millisecond, 4, 0)
 		_, err := client.ArenaPlayer(context.Background(), "tw", 2, 1, "21111111111")
 		var upstreamErr *Error
 		if !errors.As(err, &upstreamErr) || upstreamErr.Status != http.StatusGatewayTimeout || upstreamErr.Code != "arena_lookup_timeout" {
@@ -126,7 +127,7 @@ func TestHaneokaDoesNotFollowRedirects(t *testing.T) {
 		http.Redirect(w, r, target.URL+"/internal", http.StatusFound)
 	}))
 	defer server.Close()
-	client := NewHaneoka(server.URL, time.Second)
+	client := NewHaneoka(server.URL, time.Second, 4, 0)
 	_, err := client.ArenaPlayer(context.Background(), "tw", 2, 1, "21111111111")
 	var upstreamErr *Error
 	if !errors.As(err, &upstreamErr) || upstreamErr.Status != http.StatusBadGateway || upstreamErr.Code != "arena_lookup_failed" {
@@ -134,5 +135,53 @@ func TestHaneokaDoesNotFollowRedirects(t *testing.T) {
 	}
 	if redirected.Load() != 0 {
 		t.Fatalf("Haneoka client followed redirect to another target: hits=%d", redirected.Load())
+	}
+}
+
+func TestHaneokaConcurrencyIsBounded(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var inFlight, maxInFlight atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cur := inFlight.Add(1)
+		for {
+			old := maxInFlight.Load()
+			if cur <= old || maxInFlight.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		entered <- struct{}{}
+		<-release
+		inFlight.Add(-1)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+	client := NewHaneoka(server.URL, time.Second, 1, 0)
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := client.ArenaPlayer(context.Background(), "tw", 2, 1, "21111111111")
+			errs <- err
+		}()
+	}
+	<-entered
+	select {
+	case <-entered:
+		t.Fatal("second request entered while concurrency limit was 1")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("max in-flight requests=%d, want 1", got)
 	}
 }

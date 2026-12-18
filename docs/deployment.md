@@ -65,7 +65,7 @@ cp .env.example .env
 | | `BINDING_LINK_COOLDOWN` | 同一发送者在上一个票据仍为 `pending` 时两次发起私聊配对的最小间隔（默认 `30s`）；间隔内返回 `429 binding_link_rate_limited` 且不替换现有有效票据；已完成的配对可直接发起下一次 |
 | 路由与限流 | `UPSTREAM_MODE` | `hybrid`（推荐）/ `gateway` / `openplatform` |
 | | `UPSTREAM_RPS` / `GATEWAY_RPS` / `OPEN_PLATFORM_RPS` | 客户端令牌桶速率（req/s，0 关闭；非数字、NaN/Inf 或负值会阻止启动） |
-| 个人激奏排行 | `ARENA_LOOKUP_BASE` / `ARENA_LOOKUP_TIMEOUT` | 公开 Haneoka game-records API 基址（默认 `https://haneoka.org`，置空关闭个人排行查询并返回 `503 arena_lookup_disabled`）与超时（默认 `10s`）；仅用于 `/v1/arena/{region}/{seasonID}/player/{profileID}`，不需要密钥或游戏账号 |
+| 个人激奏排行 | `ARENA_LOOKUP_BASE` / `ARENA_LOOKUP_TIMEOUT` | 公开 Haneoka game-records API 基址（默认 `https://haneoka.org`，置空关闭个人排行查询并返回 `503 arena_lookup_disabled`）与超时（默认 `10s`）；仅用于 `/v1/arena/{region}/{seasonID}/player/{profileID}`，不需要密钥或游戏账号；客户端受 `UPSTREAM_MAX_CONCURRENCY` 并发上限与 `UPSTREAM_RPS` 可选令牌桶限制 |
 | 组卡 Worker | `HANEOKA_WORKER_URL` / `HANEOKA_WORKER_TOKEN` | 兼容变量名（指向 ournotes-deck worker）；Compose 内为 `http://haneoka-worker:8082`，Token 与 worker 一致 |
 | | `OURNOTES_DECK_RUNTIME_URL` | 可选；默认 `https://bdon.moe/ournotes-deck-engine/runtime.json`，本地可用 `file://` 指向 `worker/scripts/build-ournotes-engine.mjs` 的输出 |
 | | `MUSIC_DATA_INTL` / `MUSIC_DATA_JP` | 可选；数据集基址。线上发布快照可能缺少当前引擎所需的 1.3.1 表/新卡，建议执行 `cd worker && node scripts/build-live-dataset.mjs --out engine/dataset` 后用 `file:///app/engine/dataset/intl` 与 `file:///app/engine/dataset/jp` 指向本地合并数据集 |

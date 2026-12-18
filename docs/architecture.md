@@ -99,6 +99,7 @@ moenotes-ranking 采样器 ──(仅走 gateway，默认 0.25 rps)──▶ ran
 - **回退策略**：仅对传输失败/超时、`429`、`500`、`502`、`503`、`504` 回退；`400`/`401`/`403`/`404` 不回退。
 - **熔断器**：网关连续 `5` 次可重试失败后打开 `30s`，期间 `hybrid` 直接走开放平台并计入 `circuitSkips`；冷却期满后放行单个半开探针，成功即关闭。
 - **客户端令牌桶**：`UPSTREAM_RPS`、`GATEWAY_RPS`、`OPEN_PLATFORM_RPS` 为每个上游提供独立令牌桶（burst 固定为 1），与信号量 `UPSTREAM_MAX_CONCURRENCY` 叠加，避免突发流量压垮单账号 1 req/s 网关。
+- **Haneoka 个人激奏查询**：公开 Haneoka 客户端同样使用 `UPSTREAM_MAX_CONCURRENCY` 信号量与 `UPSTREAM_RPS` 可选令牌桶，避免不同 `profileId`/`window` 的缓存未命中并发打满第三方 API。
 - **榜线代理熔断**：`rankingclient` 对 `moenotes-ranking` 连续 3 次可重试失败后熔断 30 秒，超时显式映射为 `504 ranking_timeout`。
 
 ## 5. 存储与连接池
