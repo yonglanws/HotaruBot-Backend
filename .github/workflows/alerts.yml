@@ -14,15 +14,16 @@ jobs:
   alert-rules:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Check and evaluate alert rules
         run: |
-          docker pull prom/prometheus:v3.5.0
+          image="prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996"
+          docker pull "$image"
           docker run --rm --network=none --read-only -v "$PWD/deploy/prometheus:/rules:ro" \
-            -w /rules --entrypoint /bin/promtool prom/prometheus:v3.5.0 \
+            -w /rules --entrypoint /bin/promtool "$image" \
             check config --syntax-only prometheus.yml.example
           docker run --rm --network=none --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 \
-            -v "$PWD/deploy/prometheus:/rules:ro" -w /rules --entrypoint /bin/promtool prom/prometheus:v3.5.0 \
+            -v "$PWD/deploy/prometheus:/rules:ro" -w /rules --entrypoint /bin/promtool "$image" \
             test rules alerts.test.yml

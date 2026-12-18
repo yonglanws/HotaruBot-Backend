@@ -18,7 +18,32 @@ if [ ! -x "$GO" ]; then
   fi
 fi
 
-"$GO" fmt ./...
+GOFMT="${GOFMT:-}"
+if [ -z "$GOFMT" ]; then
+  if command -v gofmt >/dev/null 2>&1; then
+    GOFMT=gofmt
+  else
+    goroot="$("$GO" env GOROOT)"
+    if [ -x "$goroot/bin/gofmt.exe" ]; then
+      GOFMT="$goroot/bin/gofmt.exe"
+    elif [ -x "$goroot/bin/gofmt" ]; then
+      GOFMT="$goroot/bin/gofmt"
+    else
+      echo "gofmt not found: install Go or set GOFMT" >&2
+      exit 127
+    fi
+  fi
+fi
+
+unformatted="$("$GOFMT" -l cmd internal integration 2>&1)" || {
+  printf '%s\n' "$unformatted" >&2
+  exit 1
+}
+if [ -n "$unformatted" ]; then
+  echo "gofmt needed for:"
+  echo "$unformatted"
+  exit 1
+fi
 "$GO" vet ./...
 "$GO" test -count=1 ./...
 if command -v node >/dev/null 2>&1; then

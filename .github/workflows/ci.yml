@@ -5,12 +5,18 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   go-cloud:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
       - name: Vet
@@ -28,11 +34,44 @@ jobs:
 
   deck-worker:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          node-version: "22"
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
       - name: Test worker
         working-directory: worker
         run: node --test "test/*.test.mjs"
+
+  containers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Validate Compose configuration
+        run: |
+          cp deploy/.env.example deploy/.env
+          docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
+          docker compose --env-file deploy/.env --profile ranking -f deploy/docker-compose.yml config --quiet
+      - name: Build cloud image and verify secret exclusion and license
+        run: |
+          mkdir -p deploy/data worker/data
+          printf 'sentinel\n' > deploy/data/secret.txt
+          docker build --target build -t ournotes-cloud-build:ci .
+          docker run --rm --entrypoint sh ournotes-cloud-build:ci -c \
+            'test ! -e /src/deploy && test ! -e /src/worker && test ! -e /src/tmp'
+          docker build -t ournotes-cloud:ci .
+          docker run --rm --entrypoint sh ournotes-cloud:ci -c 'test -f /app/LICENSE'
+      - name: Build ranking image and verify license
+        run: |
+          docker build -f Dockerfile.ranking -t ournotes-ranking:ci .
+          docker run --rm --entrypoint sh ournotes-ranking:ci -c 'test -f /app/LICENSE'
+      - name: Build worker image and verify license
+        run: |
+          docker build -t ournotes-worker:ci worker
+          docker run --rm --entrypoint sh ournotes-worker:ci -c 'test -f /app/LICENSE && test -f /app/LICENSE-MIT && test -f /app/LICENSE-APACHE'
