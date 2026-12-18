@@ -51,6 +51,13 @@ function writeError(res, status, code, message, requestId, field = null, headers
   );
 }
 
+function drainRequest(req) {
+  // Keep a sink listener so an aborted client during drain cannot surface as
+  // an unhandled request error; data is simply discarded.
+  req.on("error", () => {});
+  req.resume();
+}
+
 function authorized(req) {
   if (config.allowUnauthenticated) return true;
   if (!config.workerToken) return false;
@@ -79,13 +86,17 @@ function readBody(req, limit, onChunk) {
       if (settled) return;
       settled = true;
       cleanup();
-      if (error) reject(error);
-      else resolve(Buffer.concat(chunks, size));
+      if (error) {
+        req.on("error", () => {});
+        reject(error);
+      } else {
+        resolve(Buffer.concat(chunks, size));
+      }
     };
     const discardRest = () => {
       // Keep the socket alive long enough to deliver a clean 413/429 instead
       // of letting the async iterator destroy it while unwinding.
-      req.resume();
+      drainRequest(req);
     };
     const onData = (chunk) => {
       if (settled) return;
@@ -267,7 +278,7 @@ const server = http.createServer(async (req, res) => {
         declaredLength >= 0;
       if (hasDeclaredLength && declaredLength > config.maxBodyBytes) {
         status = 413;
-        req.resume();
+        drainRequest(req);
         writeError(
           res,
           status,
@@ -288,7 +299,7 @@ const server = http.createServer(async (req, res) => {
           reservation = pool.reserve(declaredSize);
         } catch (error) {
           if (error instanceof PoolError) {
-            req.resume();
+            drainRequest(req);
             status = AUTH_ERRORS[error.code] ?? 500;
             writeError(
               res,
@@ -313,7 +324,7 @@ const server = http.createServer(async (req, res) => {
             status = 499;
             return;
           }
-          req.resume();
+          drainRequest(req);
           if (error instanceof PoolError) {
             status = AUTH_ERRORS[error.code] ?? 500;
             writeError(
