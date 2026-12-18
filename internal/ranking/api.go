@@ -24,21 +24,24 @@ const maxRequestBytes = 1 << 20
 const (
 	// A history window is bounded so coverage arithmetic and SQLite range
 	// scans stay predictable; 400 days matches the planned hourly retention.
-	maxHistoryWindowSeconds     = 400 * 24 * 60 * 60
-	rawHistoryPointLimitPerRank = 5000
-	maxRawHistoryPoints         = 20000
+	maxHistoryWindowSeconds = 400 * 24 * 60 * 60
+	historyPointLimitPerRank = 5000
+	maxHistoryPoints         = 20000
 )
 
-func rawHistoryPointLimit(rankCount int) int {
+// historyPointLimit bounds the total points returned in one history response,
+// not only raw samples: 5m buckets over a long window and many ranks can
+// otherwise exceed the cloud client's 8 MiB response cap.
+func historyPointLimit(rankCount int) int {
 	if rankCount <= 0 {
-		return rawHistoryPointLimitPerRank
+		return historyPointLimitPerRank
 	}
-	perRank := maxRawHistoryPoints / rankCount
+	perRank := maxHistoryPoints / rankCount
 	if perRank < 1 {
 		perRank = 1
 	}
-	if perRank > rawHistoryPointLimitPerRank {
-		perRank = rawHistoryPointLimitPerRank
+	if perRank > historyPointLimitPerRank {
+		perRank = historyPointLimitPerRank
 	}
 	return perRank
 }
@@ -387,17 +390,15 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	response := HistoryResponse{Region: region, EventID: eventID, Step: step, From: from, To: to}
 	response.Series = make([]HistorySeries, 0, len(ranks))
-	rawLimit := rawHistoryPointLimit(len(ranks))
+	pointLimit := historyPointLimit(len(ranks))
 	for _, rank := range ranks {
 		points := byRank[rank]
 		if points == nil {
 			points = []HistoryPoint{}
 		}
-		if step == "raw" {
-			var downsampled bool
-			points, downsampled = downsample(points, rawLimit)
-			response.Downsampled = response.Downsampled || downsampled
-		}
+		var downsampled bool
+		points, downsampled = downsample(points, pointLimit)
+		response.Downsampled = response.Downsampled || downsampled
 		response.Series = append(response.Series, HistorySeries{Rank: rank, Points: points})
 	}
 

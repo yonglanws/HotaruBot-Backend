@@ -197,7 +197,7 @@
 | `POST` | `/v1/ranking/events/sync` | `/v1/admin/events/import`（使用 `RANKING_ADMIN_KEY`） | — |
 
 - **`status`**：`upcoming` / `ongoing` / `ended` / `all`；`limit` 1–100（默认 20）。
-- **`step`**：`raw` / `5m` / `1h` / `1d`；`from`/`to` 接受 Unix 秒或 RFC3339；单次查询窗口上限 400 天。`raw` 每档最多 5000 点，所有档位合计最多 20000 点（超过时等间隔抽稀并返回 `downsampled:true`）。
+- **`step`**：`raw` / `5m` / `1h` / `1d`；`from`/`to` 接受 Unix 秒或 RFC3339；单次查询窗口上限 400 天。所有 `step` 都限制响应体积：每档最多 5000 点、所有档位合计最多 20000 点（每档上限随档位数收紧；超过时按等间隔抽稀并保留最新点，返回 `downsampled:true`）。
 - **关键语义**：
   - `line.tiers[].missing=true` 表示暂无样本（`score: null`），不以邻近档位替代。
   - `stale=true` 条件：`now - lastSuccessAt > max(3 × interval, 180s)`。

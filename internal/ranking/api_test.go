@@ -409,15 +409,68 @@ func TestHandlerRecoversFromPanic(t *testing.T) {
 	}
 }
 
-func TestRawHistoryPointLimitCapsTotalPoints(t *testing.T) {
-	if got := rawHistoryPointLimit(1); got != 5000 {
+func TestHistoryPointLimitCapsTotalPoints(t *testing.T) {
+	if got := historyPointLimit(1); got != 5000 {
 		t.Fatalf("single rank limit = %d", got)
 	}
-	if got := rawHistoryPointLimit(3); got != 5000 {
+	if got := historyPointLimit(3); got != 5000 {
 		t.Fatalf("three rank limit = %d", got)
 	}
-	if got := rawHistoryPointLimit(100); got != 200 {
+	if got := historyPointLimit(100); got != 200 {
 		t.Fatalf("100 rank limit = %d, want 200 (<= 20000 total)", got)
+	}
+}
+
+func TestBucketedHistoryIsAlsoDownsampled(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	const buckets = 201
+	const ranks = 100
+	base := clock.Unix()
+	samples := make([]Sample, 0, buckets*ranks)
+	for rank := 1; rank <= ranks; rank++ {
+		for i := 0; i < buckets; i++ {
+			samples = append(samples, Sample{
+				Region: "tw", EventID: 42, Rank: rank,
+				Score: int64(rank*1000 + i), SampledAt: base + int64(i*300), Source: "gateway",
+			})
+		}
+	}
+	if _, err := store.InsertSamples(context.Background(), samples); err != nil {
+		t.Fatal(err)
+	}
+	rankList := make([]string, ranks)
+	for i := range rankList {
+		rankList[i] = strconv.Itoa(i + 1)
+	}
+	path := "/v1/events/tw/42/history?ranks=" + strings.Join(rankList, ",") +
+		"&step=5m&from=" + strconv.FormatInt(base, 10) + "&to=" + strconv.FormatInt(base+int64(buckets*300), 10)
+	rec := request(t, testServer(t, store, clock).Handler(), http.MethodGet, path, "", "api-key")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("history status %d: %s", rec.Code, rec.Body.String())
+	}
+	var response HistoryResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.Downsampled {
+		t.Fatal("bucketed history over the total point cap was not downsampled")
+	}
+	total := 0
+	for _, series := range response.Series {
+		if len(series.Points) > 200 {
+			t.Fatalf("rank %d has %d points, want <= 200", series.Rank, len(series.Points))
+		}
+		if len(series.Points) == 0 || series.Points[len(series.Points)-1].T != base+int64(buckets-1)*300 {
+			t.Fatalf("rank %d does not retain the newest bucket: %+v", series.Rank, series.Points)
+		}
+		if series.Points[len(series.Points)-1].Score != int64(series.Rank*1000+buckets-1) {
+			t.Fatalf("rank %d newest score = %d", series.Rank, series.Points[len(series.Points)-1].Score)
+		}
+		total += len(series.Points)
+	}
+	if total == 0 || total > maxHistoryPoints {
+		t.Fatalf("total history points = %d, want within (0, %d]", total, maxHistoryPoints)
 	}
 }
 
