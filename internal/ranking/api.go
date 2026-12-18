@@ -377,11 +377,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	event, known, err := s.store.Event(ctx, region, eventID)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			writeJSONError(w, http.StatusGatewayTimeout, "timeout", "history query timed out")
-			return
-		}
-		writeServerError(w, r, err)
+		writeHistoryStoreError(w, r, err)
 		return
 	}
 	now := s.now().Unix()
@@ -393,11 +389,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	pointLimit := historyPointLimit(len(ranks))
 	counts, err := s.store.HistoryCounts(ctx, region, eventID, ranks, from, to, width)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			writeJSONError(w, http.StatusGatewayTimeout, "timeout", "history query timed out")
-			return
-		}
-		writeServerError(w, r, err)
+		writeHistoryStoreError(w, r, err)
 		return
 	}
 	streams := make(map[int]*historyStream, len(ranks))
@@ -418,7 +410,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 			stream.add(sample, width)
 			return nil
 		}); err != nil {
-		writeServerError(w, r, err)
+		writeHistoryStoreError(w, r, err)
 		return
 	}
 	response := HistoryResponse{Region: region, EventID: eventID, Step: step, From: from, To: to}
@@ -437,11 +429,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 
 	totalLogs, successBuckets, err := s.store.PollLogStats(ctx, region, eventID, from, to)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			writeJSONError(w, http.StatusGatewayTimeout, "timeout", "history query timed out")
-			return
-		}
-		writeServerError(w, r, err)
+		writeHistoryStoreError(w, r, err)
 		return
 	}
 	if totalLogs == 0 {
@@ -453,7 +441,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		response.Coverage = historyCoverage(successBuckets, from, to)
 		collector := gapCollector{}
 		if err := s.store.StreamSuccessfulPolls(ctx, region, eventID, from, to, collector.add); err != nil {
-			writeServerError(w, r, err)
+			writeHistoryStoreError(w, r, err)
 			return
 		}
 		if collector.seen == 0 {
@@ -950,8 +938,20 @@ func bearerMatches(r *http.Request, key string) bool {
 	return subtle.ConstantTimeCompare([]byte(token), []byte(key)) == 1
 }
 
+func writeHistoryStoreError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeJSONError(w, http.StatusGatewayTimeout, "timeout", "history query timed out")
+		return
+	}
+	writeServerError(w, r, err)
+}
+
 func writeServerError(w http.ResponseWriter, r *http.Request, err error) {
 	slog.Error("ranking request failed", "path", r.URL.Path, "error", err)
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeJSONError(w, http.StatusGatewayTimeout, "timeout", "request timed out")
+		return
+	}
 	if isDatabaseUnavailable(err) {
 		writeJSONError(w, http.StatusServiceUnavailable, "database_unavailable", "ranking database is unavailable")
 		return
@@ -966,7 +966,7 @@ func isDatabaseUnavailable(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, sql.ErrConnDone) || errors.Is(err, driver.ErrBadConn) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, sql.ErrConnDone) || errors.Is(err, driver.ErrBadConn) {
 		return true
 	}
 	lower := strings.ToLower(err.Error())

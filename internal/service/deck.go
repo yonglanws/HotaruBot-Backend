@@ -244,21 +244,25 @@ func (s *Service) runDeckJob(task deckTask) {
 		fail("deck authorization is no longer current")
 		return
 	}
-	player, _, err := s.readPlayer(ctx, snapshot)
+	player, _, release, err := s.readPlayer(ctx, snapshot)
 	if err != nil {
 		fail("cannot read current inventory")
 		return
 	}
-	payload, err := json.Marshal(map[string]any{
-		"region":     snapshot.Grant.Subject.Region,
-		"profileId":  snapshot.Grant.Subject.ProfileID,
-		"eventId":    job.EventID,
-		"songId":     job.SongID,
-		"difficulty": job.Difficulty,
-		"goal":       job.Goal,
-		"player":     player,
-	})
-	if err != nil {
+	payload, marshalErr := func() ([]byte, error) {
+		defer release()
+		return marshalSaveJSON(map[string]any{
+			"region":     snapshot.Grant.Subject.Region,
+			"profileId":  snapshot.Grant.Subject.ProfileID,
+			"eventId":    job.EventID,
+			"songId":     job.SongID,
+			"difficulty": job.Difficulty,
+			"goal":       job.Goal,
+			"player":     player,
+		}, maxDeckRequestBytes)
+	}()
+	player = nil
+	if marshalErr != nil {
 		fail("cannot build deck request")
 		return
 	}

@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 
 	"hotarubot-backend/ournotes-cloud/internal/config"
@@ -29,7 +31,40 @@ func New(cfg config.Config, svc *service.Service) *Server {
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.middleware(s.mux)
+	return s.middleware(s.dispatch())
+}
+
+// dispatch resolves the one ambiguous binding path: a sender whose userId is
+// literally "save-access" must still be able to list bindings at
+// /v1/bindings/{platform}/save-access. Bindings IDs are always positive
+// integers, so a non-numeric first segment is the list route.
+func (s *Server) dispatch() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			if platform, ok := bindingListConflictPath(r.URL.Path); ok {
+				r.SetPathValue("platform", platform)
+				r.SetPathValue("userID", "save-access")
+				s.bdonScope(s.handleListBindings, metadataScope).ServeHTTP(w, r)
+				return
+			}
+		}
+		s.mux.ServeHTTP(w, r)
+	})
+}
+
+func bindingListConflictPath(path string) (string, bool) {
+	rest, ok := strings.CutPrefix(path, "/v1/bindings/")
+	if !ok {
+		return "", false
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] != "save-access" {
+		return "", false
+	}
+	if id, err := strconv.ParseInt(parts[0], 10, 64); err == nil && id > 0 {
+		return "", false
+	}
+	return parts[0], true
 }
 
 func (s *Server) routes() {

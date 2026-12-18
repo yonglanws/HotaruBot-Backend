@@ -205,7 +205,7 @@ JSON 请求体（上限 1 MiB）必须是 JSON 对象，顶层字段不能显式
   - `stale=true` 条件：`now - lastSuccessAt > max(3 × interval, 180s)`。
   - `history.gaps` 仅统计 `ranking_poll_log` 中的采样断档。
   - `history.gapsTruncated=true` 表示断档段数超过 4096，已按时间顺序保留前 4096 段；`coverage` 仍按完整窗口计算。
-- **错误映射**：`400` 只返回 `invalid_request`，`404` 只返回 `event_not_found`/`not_found`，`429` 返回 `rate_limited` 并保留 `Retry-After`；`503 database_unavailable` 映射为 `503 ranking_unavailable`；任何超时（含 ranking 内部 history 15 秒查询超时）映射为 `504 ranking_timeout`；其他 5xx、401/403 与传输失败映射为 `502 ranking_upstream`；空 2xx 响应或非法 JSON 映射为 `502 invalid_response`。代理统一使用固定安全文案，不转发 ranking 服务原始错误 code/message。
+- **错误映射**：`400` 只返回 `invalid_request`，`404` 只返回 `event_not_found`/`not_found`，`429` 返回 `rate_limited` 并保留 `Retry-After`；`503 database_unavailable` 映射为 `503 ranking_unavailable`；任何超时（含 ranking 内部 history 15 秒查询超时）映射为 `504 ranking_timeout`；其他 5xx、401/403 与传输失败映射为 `502 ranking_upstream`；空 2xx 响应或非法 JSON 映射为 `502 invalid_response`。代理统一使用固定安全文案，不转发 ranking 服务原始错误 code/message；响应体超过 8 MiB 返回 `502 ranking_response_too_large`。
 
 ---
 
@@ -218,6 +218,8 @@ X-BDON-Platform: qq                 # 数值 QQ 发送者使用稳定平台键�
 X-BDON-Sender: <稳定非空发送者ID，不得为 default>
 X-BDON-Region: tw|jp|en|kr
 ```
+
+`X-BDON-Region` 不区分大小写，服务端在进入业务层前归一化为小写（`TW` 与 `tw` 等价）。
 
 - **`POST /v1/bindings`**：请求体 `{"platform","platformUserId","region","profileId"}`，可选 `"setPrimary": true`（布尔值，默认 `false`）在同一区服内把该绑定原子切换为主号；`region` 与范围头必须一致。会尽力查询公开 profile 补全 `playerId` / `displayName`（上游 404 拒绝创建）。同区同 `profileId` 幂等刷新公开元数据，保留 `bindingId`、`generation` 与已有存档快照；同区不同 `profileId` 新建槽位（受 `MAX_BINDINGS_PER_REGION` 限制），不替换旧槽位。`slotOrder` 恒为同区连续的 `1..N`（新增或解绑后自动重排），即用户槽位 `uN`。换绑需先 `DELETE /v1/bindings/{bindingId}` 再 `POST /v1/bindings`，新行不复用旧快照并需重新导入存档。
 - **`PATCH /v1/bindings/{bindingId}/primary`**：需要与 `POST /v1/bindings` 相同的三组范围头（`X-BDON-Platform`、`X-BDON-Sender`、`X-BDON-Region`），请求体可为空或 `{}`。只允许操作当前发送者在同一区服内的绑定：把该绑定设为该区服唯一主号（同区其他绑定清除主号标记，其他区服不受影响），返回更新后的完整绑定 JSON（含 `isPrimary: true`）。绑定不存在、属于他人或区服不匹配返回 `403 proof_required`；缺少/冲突的范围头返回 `403 proof_required`，`bindingId` 非法返回 `400 invalid_request`。范围头中的 `X-BDON-Region` 不区分大小写并会归一化为小写。`DELETE /v1/bindings/{bindingId}` 删除主号后会由剩余绑定中 `slotOrder` 最小者自动递补。
@@ -305,7 +307,7 @@ X-BDON-Audience: private      # 导入/库存仅 private；save-access、progres
 
 ### `POST /v1/saves/import`
 
-请求体 `{"bindingId": 1}`。核验通过后从 Open Platform 下载 gzip 存档、核对 `_player._profileId` 与 `verify-owner` 的 `downloadAccountId` 一致、核对解压后 JSON 的 SHA-256 与 `saveVersion` 一致（若核验来源返回版本）、AES-256-GCM 加密入库并推进 `snapshotVersion`，返回 `InventorySummary`（含 `counts`、`memberCardIds`、`topLevelKeys` 等），绝不返回 `_player` 原文。`save_imports.source_version` 记录本次导入对应的来源版本；版本未变时不会自动重复下载。
+请求体 `{"bindingId": 1}`。核验通过后从 Open Platform 下载 gzip 存档、核对 `_player._profileId` 与 `verify-owner` 的 `downloadAccountId` 一致、核对解压后 JSON 的 SHA-256 与 `saveVersion` 一致（若核验来源返回版本）、AES-256-GCM 加密入库并推进 `snapshotVersion`，返回 `InventorySummary`（含 `counts`、`memberCardIds`、`topLevelKeys` 等），绝不返回 `_player` 原文。`save_imports.source_version` 记录本次导入对应的来源版本；版本未变时不会自动重复下载。存档 gzip 与 Open Platform 下载上限 8 MiB、解压 JSON 上限 32 MiB；解码前校验嵌套深度/节点数/集合项数/字符串与数字长度，超限或结构异常返回 `502 invalid_save`。同一进程内下载、解密与解析共享 8 槽并发上限，导入 singleflight 操作上限 90 秒；并发等待或上游超时按 `save_timeout` / `request_timeout` 返回。
 
 ### `GET /v1/inventory/{bindingId}`
 

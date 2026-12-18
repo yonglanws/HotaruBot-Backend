@@ -56,6 +56,10 @@ func TestParsePlayerRejectsAmplifiedJSONShapes(t *testing.T) {
 			raw:  `{"_player":{"_name":"` + strings.Repeat("x", maxSaveJSONStringBytes+1) + `"}}`,
 		},
 		{
+			name: "escaped raw string too long",
+			raw:  `{"_player":{"_name":"` + strings.Repeat(string([]byte{92})+"n", maxSaveJSONStringBytes) + `"}}`,
+		},
+		{
 			name: "number too long",
 			raw:  `{"_player":{"_profileId":` + strings.Repeat("9", maxSaveJSONNumberBytes+1) + `}}`,
 		},
@@ -94,5 +98,33 @@ func TestParsePlayerAcceptsNormalSaveShape(t *testing.T) {
 	}
 	if player["_name"] != "Normal" {
 		t.Fatalf("unexpected player: %+v", player)
+	}
+}
+
+func TestMarshalSaveJSONAvoidsHTMLEscapingAndEnforcesLimit(t *testing.T) {
+	player := map[string]any{"_profileId": json.Number("20000000001")}
+	for i := 0; i < 7; i++ {
+		player[fmt.Sprintf("_field%d", i)] = strings.Repeat("<", 1_000_000)
+	}
+	plain, err := marshalSaveJSON(player, maxSaveJSONBytes)
+	if err != nil {
+		t.Fatalf("marshal HTML-heavy player: %v", err)
+	}
+	if bytes.Contains(plain, []byte(`\u003c`)) {
+		t.Fatal("save JSON still HTML-escapes < into larger escapes")
+	}
+	if len(plain) > 8<<20 {
+		t.Fatalf("HTML-heavy save expanded to %d bytes", len(plain))
+	}
+	if _, err := decodeJSONObject(plain); err != nil {
+		t.Fatalf("marshaled save is not decodable within bounds: %v", err)
+	}
+
+	huge := map[string]any{
+		"_profileId": json.Number("20000000001"),
+		"_payload":   strings.Repeat("a", maxSaveJSONBytes),
+	}
+	if _, err := marshalSaveJSON(huge, maxSaveJSONBytes); !errors.Is(err, ErrSaveFormat) {
+		t.Fatalf("oversized serialized save error=%v, want ErrSaveFormat", err)
 	}
 }

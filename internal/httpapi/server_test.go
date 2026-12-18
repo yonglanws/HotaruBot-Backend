@@ -1195,3 +1195,24 @@ func TestScopeRegionHeaderIsCaseInsensitiveAndNormalized(t *testing.T) {
 		t.Fatalf("unexpected uppercase-region response: %+v %s", switched, raw)
 	}
 }
+
+func TestBindingListPathIsNotShadowedBySaveAccessUserId(t *testing.T) {
+	server, cfg := newTestServer(t, &stubProvider{profile: []byte(`{"playerProfile":{"id":"public-player","name":"Tester"}}`)})
+	headers := actorHeaders(testBot, "save-access", "tw", "private")
+	resp, raw := request(t, server.Client(), http.MethodPost, server.URL+"/v1/bindings", cfg.APIKey, map[string]any{
+		"platform": testBot, "platformUserId": "save-access", "region": "tw", "profileId": "20000000001",
+	}, headers)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create binding: HTTP %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = request(t, server.Client(), http.MethodGet, server.URL+"/v1/bindings/"+testBot+"/save-access", cfg.APIKey, nil, headers)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list bindings for userId save-access: HTTP %d %s", resp.StatusCode, raw)
+	}
+	var payload struct {
+		Bindings []model.Binding `json:"bindings"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil || len(payload.Bindings) != 1 || payload.Bindings[0].PlatformUserID != "save-access" {
+		t.Fatalf("unexpected list response: %+v %s", payload, raw)
+	}
+}

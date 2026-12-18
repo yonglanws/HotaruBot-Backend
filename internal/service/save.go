@@ -34,6 +34,7 @@ const (
 	maxSaveJSONObjectField = 4096
 	maxSaveJSONStringBytes = 1 << 20
 	maxSaveJSONNumberBytes = 128
+	maxDeckRequestBytes    = maxSaveJSONBytes + 1<<20
 
 	// Save import, decryption and JSON decoding hold up to 32 MiB of plaintext
 	// in memory. Bound how many of these operations run at once across all
@@ -47,7 +48,44 @@ var ErrSaveFormat = errors.New("save format is not valid")
 // tree. Save files are capped by bytes (32 MiB) but a small gzip can expand
 // into millions of tiny values; bounding depth, node count, collection sizes
 // and string/number lengths prevents unbounded map/slice allocation.
+func validateRawJSONStringLengths(data []byte) error {
+	inString := false
+	escaped := false
+	start := 0
+	for i, b := range data {
+		if !inString {
+			if b == '"' {
+				inString = true
+				escaped = false
+				start = i + 1
+			}
+			continue
+		}
+		if escaped {
+			escaped = false
+			continue
+		}
+		if b == 92 {
+			escaped = true
+			continue
+		}
+		if b == '"' {
+			if i-start > maxSaveJSONStringBytes {
+				return fmt.Errorf("%w: JSON string is too long", ErrSaveFormat)
+			}
+			inString = false
+		}
+	}
+	if inString {
+		return fmt.Errorf("%w: unterminated JSON string", ErrSaveFormat)
+	}
+	return nil
+}
+
 func validateSaveJSON(data []byte) error {
+	if err := validateRawJSONStringLengths(data); err != nil {
+		return err
+	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	nodes := 0
@@ -148,6 +186,24 @@ func decodeJSONObject(data []byte) (map[string]any, error) {
 		return nil, fmt.Errorf("%w: not a JSON object", ErrSaveFormat)
 	}
 	return root, nil
+}
+
+// marshalSaveJSON keeps literal <, >, & characters intact. json.Marshal's
+// default HTML escaping can expand a <=32 MiB save by up to 6x, which would
+// store a ciphertext that readPlayer later refuses to decode. The serialized
+// size is checked so the on-disk format always stays within the decode cap.
+func marshalSaveJSON(value any, limit int) ([]byte, error) {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(value); err != nil {
+		return nil, err
+	}
+	plain := bytes.TrimSuffix(buf.Bytes(), []byte{10})
+	if len(plain) > limit {
+		return nil, fmt.Errorf("%w: serialized JSON exceeds %d bytes", ErrSaveFormat, limit)
+	}
+	return plain, nil
 }
 
 // extractPlayer decompresses one gzip save and returns its _player object.
@@ -254,51 +310,12 @@ func (s *Service) encryptSave(snapshot model.SaveSnapshot, player map[string]any
 		return nil, model.InventorySummary{}, fmt.Errorf("%w: downloaded save does not match verified version", ErrProofRequired)
 	}
 	summary := summarizePlayer(player, grant.Subject.Region, grant.Subject.ProfileID, model.SaveServer(grant.Subject.Region), digest, time.Now().UTC())
-	plain, err := json.Marshal(player)
+	plain, err := marshalSaveJSON(player, maxSaveJSONBytes)
 	if err != nil {
 		return nil, model.InventorySummary{}, err
 	}
 	encrypted, err := s.box.Encrypt(plain)
 	return encrypted, summary, err
-}
-
-// importApprovedSave persists a save whose owner was just verified by the
-// pairing flow. The caller already holds a fresh grant from the same request,
-// so this only checks the local binding/grant identity and performs the CAS
-// import instead of re-running verify-owner several more times.
-func (s *Service) importApprovedSave(ctx context.Context, binding model.Binding, raw []byte, grant model.SaveOwnerGrant) error {
-	if binding.ID <= 0 || binding.Generation <= 0 ||
-		binding.Region != grant.Subject.Region || binding.ProfileID != grant.Subject.ProfileID ||
-		binding.Platform != grant.Subject.Platform || binding.PlatformUserID != grant.Subject.Sender ||
-		grant.Subject.AppID == "" || grant.DownloadAccountID == "" || grant.ProofVersion == "" {
-		return ErrProofRequired
-	}
-	snapshot := model.SaveSnapshot{BindingID: binding.ID, Generation: binding.Generation, Grant: grant}
-	current, eligible, sourceVersion, err := s.store.SaveVersions(ctx, snapshot)
-	if err != nil {
-		return hideStalePrivate(err)
-	}
-	snapshot.Version = eligible
-	snapshot.SourceVersion = sourceVersion
-	stale := eligible > 0 && grant.SaveVersion != "" && sourceVersion != grant.SaveVersion
-	if eligible > 0 && !stale {
-		return nil
-	}
-	release, err := s.acquireSaveOp(ctx)
-	if err != nil {
-		return err
-	}
-	defer release()
-	player, digest, err := parsePlayer(raw)
-	if err != nil {
-		return err
-	}
-	blob, summary, err := s.encryptSave(snapshot, player, digest)
-	if err != nil {
-		return err
-	}
-	_, err = s.store.UpsertSaveImport(ctx, snapshot, current, blob, summary)
-	return hideStalePrivate(err)
 }
 
 func (s *Service) Inventory(ctx context.Context, bindingID int64) (model.InventorySummary, error) {
@@ -359,11 +376,16 @@ func (s *Service) SaveProgression(ctx context.Context, bindingID int64, refresh,
 	if snapshot.Version == 0 {
 		return model.SaveProgression{}, store.ErrNotFound
 	}
-	player, summary, err := s.readPlayer(ctx, snapshot)
+	player, summary, release, err := s.readPlayer(ctx, snapshot)
 	if err != nil {
 		return model.SaveProgression{}, err
 	}
-	progression := buildSaveProgression(player, summary)
+	var progression model.SaveProgression
+	func() {
+		defer release()
+		progression = buildSaveProgression(player, summary)
+	}()
+	player = nil
 	if err := s.checkCurrentSnapshotWithScope(ctx, snapshot, true); err != nil {
 		return model.SaveProgression{}, err
 	}
@@ -428,28 +450,31 @@ func (s *Service) importSaveSingleflight(ctx context.Context, state authorizedSa
 
 // readPlayer must only be called after authorizing the exact snapshot. SQLite
 // checks the binding and the expected metadata in the same BLOB lookup.
-func (s *Service) readPlayer(ctx context.Context, snapshot model.SaveSnapshot) (map[string]any, model.InventorySummary, error) {
+func (s *Service) readPlayer(ctx context.Context, snapshot model.SaveSnapshot) (map[string]any, model.InventorySummary, func(), error) {
 	release, err := s.acquireSaveOp(ctx)
 	if err != nil {
-		return nil, model.InventorySummary{}, err
+		return nil, model.InventorySummary{}, nil, err
 	}
-	defer release()
+	fail := func(err error) (map[string]any, model.InventorySummary, func(), error) {
+		release()
+		return nil, model.InventorySummary{}, nil, err
+	}
 	blob, summary, err := s.store.GetSaveImport(ctx, snapshot)
 	if err != nil {
-		return nil, model.InventorySummary{}, hideStalePrivate(err)
+		return fail(hideStalePrivate(err))
 	}
 	plain, err := s.box.Decrypt(blob)
 	if err != nil {
-		return nil, model.InventorySummary{}, err
+		return fail(err)
 	}
 	player, err := decodeJSONObject(plain)
 	if err != nil {
-		return nil, model.InventorySummary{}, err
+		return fail(err)
 	}
 	if saveAccountID(player["_profileId"]) != snapshot.Grant.DownloadAccountID {
-		return nil, model.InventorySummary{}, ErrSaveFormat
+		return fail(ErrSaveFormat)
 	}
-	return player, summary, nil
+	return player, summary, release, nil
 }
 
 func saveAccountID(value any) string {

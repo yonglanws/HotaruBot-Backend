@@ -742,3 +742,33 @@ func TestDatabaseFailuresReturn503(t *testing.T) {
 		t.Fatalf("non-database error = %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestWriteHistoryStoreErrorMapsDeadlineToGatewayTimeout(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/events/tw/42/history", nil)
+	writeHistoryStoreError(recorder, req, context.DeadlineExceeded)
+	if recorder.Code != http.StatusGatewayTimeout || !strings.Contains(recorder.Body.String(), `"timeout"`) {
+		t.Fatalf("deadline response: HTTP %d %s", recorder.Code, recorder.Body.String())
+	}
+
+	recorder = httptest.NewRecorder()
+	writeHistoryStoreError(recorder, req, errors.New("database is closed"))
+	if recorder.Code != http.StatusServiceUnavailable || !strings.Contains(recorder.Body.String(), "database_unavailable") {
+		t.Fatalf("closed database response: HTTP %d %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestWriteServerErrorMapsDeadlineAndDatabaseFailures(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/events/tw", nil)
+	writeServerError(recorder, req, context.DeadlineExceeded)
+	if recorder.Code != http.StatusGatewayTimeout || !strings.Contains(recorder.Body.String(), `"timeout"`) {
+		t.Fatalf("deadline response: HTTP %d %s", recorder.Code, recorder.Body.String())
+	}
+
+	recorder = httptest.NewRecorder()
+	writeServerError(recorder, req, errors.New("database is closed"))
+	if recorder.Code != http.StatusServiceUnavailable || !strings.Contains(recorder.Body.String(), "database_unavailable") {
+		t.Fatalf("database response: HTTP %d %s", recorder.Code, recorder.Body.String())
+	}
+}
