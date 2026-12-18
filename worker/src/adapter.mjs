@@ -122,6 +122,19 @@ const METRIC_ALIASES = {
 const METRICS = new Set(["score", "eventPoints", "eventItems", "challengePoints"]);
 const EVENT_METRICS = new Set(["eventPoints", "eventItems", "challengePoints"]);
 
+function challengeMusicIdOf(goalInput) {
+  const raw = goalInput.challengeMusicId;
+  if (raw === undefined || raw === null || raw === 0 || raw === "0") return null;
+  if (typeof raw === "string" && raw.trim() === "") return null;
+  return optionalInteger(raw, "goal.challengeMusicId", { min: 1 });
+}
+
+function hasChallengeMusicId(goalInput) {
+  const raw = goalInput.challengeMusicId;
+  if (raw === undefined || raw === null || raw === 0 || raw === "0") return false;
+  return !(typeof raw === "string" && raw.trim() === "");
+}
+
 function normalizeGoal(goalInput) {
   const rawKind = primitiveText(goalInput.kind, "goal.kind", { fallback: "eventPoints" }).trim();
   const kind = GOAL_ALIASES[rawKind] ?? rawKind;
@@ -158,7 +171,7 @@ function normalizeGoal(goalInput) {
       return {
         venue: "skip",
         metric: metric ?? "score",
-        challenge: goalInput.challengeMusicId !== undefined,
+        challenge: hasChallengeMusicId(goalInput),
       };
     case "freeLive":
     case "battleLive":
@@ -336,7 +349,7 @@ function requireMusic(catalog, musicId, difficulty) {
 }
 
 function resolveChallenge(catalog, goalInput, eventId, songId) {
-  const challengeId = optionalInteger(goalInput.challengeMusicId, "goal.challengeMusicId", { min: 1 });
+  const challengeId = challengeMusicIdOf(goalInput);
   let challenge = challengeId === null ? null : (catalog.challengeById.get(challengeId) ?? null);
   if (challengeId !== null && !challenge) {
     throw new AdapterError(

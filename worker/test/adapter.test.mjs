@@ -461,6 +461,54 @@ test("challengePoints uses a normal live and a played clock", () => {
   );
 });
 
+test("optional empty challengeMusicId values are treated as absent", () => {
+  const catalog = buildCatalog(dataset().data);
+  for (const empty of [null, "", 0, "0"]) {
+    const built = buildEngineRequest(
+      {
+        eventId: 1,
+        songId: 100001,
+        goal: { kind: "skip", challengeMusicId: empty },
+      },
+      dataset(),
+      catalog
+    );
+    assert.equal(built.request.goal.kind, "skip");
+    assert.equal("challengeMusicId" in built.request.goal, false, JSON.stringify(empty));
+
+    const withMusicIds = buildEngineRequest(
+      {
+        eventId: 1,
+        goal: { kind: "skip", challengeMusicId: empty, musicIds: [100001] },
+      },
+      dataset(),
+      catalog
+    );
+    assert.deepEqual(withMusicIds.request.goal.musicIds, [100001]);
+    assert.equal("challengeMusicId" in withMusicIds.request.goal, false);
+
+    const challengeLive = buildEngineRequest(
+      {
+        eventId: 1,
+        songId: 100001,
+        goal: { kind: "challengeLive", challengeMusicId: empty },
+      },
+      dataset(),
+      catalog
+    );
+    assert.equal(challengeLive.request.goal.challengeMusicId, 1);
+  }
+  assert.throws(
+    () =>
+      buildEngineRequest(
+        { eventId: 1, songId: 100001, goal: { kind: "skip", challengeMusicId: "abc" } },
+        dataset(),
+        catalog
+      ),
+    (error) => error instanceof AdapterError && error.code === "invalid_request"
+  );
+});
+
 test("challenge skip goals reject musicIds instead of silently dropping them", () => {
   assert.throws(
     () =>
