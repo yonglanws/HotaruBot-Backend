@@ -59,6 +59,21 @@ func TestGatewayRejectsNonJSONSuccess(t *testing.T) {
 	}
 }
 
+func TestGatewayRejectsNonPNGCardSuccess(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<html>login</html>")
+	}))
+	defer server.Close()
+	gateway := NewGateway(server.URL, "secret-key", 5, 2, 0)
+	body, err := gateway.ProfileCard(context.Background(), "tw", "21111111111", 1)
+	var upstreamErr *Error
+	if body != nil || !errors.As(err, &upstreamErr) ||
+		upstreamErr.Status != http.StatusBadGateway || upstreamErr.Code != "invalid_response" {
+		t.Fatalf("non-PNG card body=%q err=%v, want 502 invalid_response", body, err)
+	}
+}
+
 func TestHTTPClientBoundsUpstreamErrorFields(t *testing.T) {
 	huge := strings.Repeat("x", 64<<10)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

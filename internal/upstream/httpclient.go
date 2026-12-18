@@ -146,7 +146,24 @@ func (c *HTTPClient) do(ctx context.Context, method, path string, query url.Valu
 			Upstream: c.name,
 		}
 	}
+	if accept == "image/png" && !ValidPNG(body) {
+		return nil, &Error{
+			Status:   http.StatusBadGateway,
+			Code:     "invalid_response",
+			Message:  "upstream returned invalid PNG",
+			Upstream: c.name,
+		}
+	}
 	return body, nil
+}
+
+var pngSignature = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+
+// ValidPNG reports whether body starts with the PNG file signature. Callers
+// use this before caching image responses so an HTML error page served with
+// HTTP 200 cannot poison the card cache for its full TTL.
+func ValidPNG(body []byte) bool {
+	return bytes.HasPrefix(body, pngSignature)
 }
 
 func classifyHTTP(upstreamName string, status int, body []byte, header http.Header) *Error {

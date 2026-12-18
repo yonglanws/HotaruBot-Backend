@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -150,7 +151,22 @@ func (s *Service) ProfileCard(ctx context.Context, region, profileID string, pag
 	}
 	key := cache.Key("card", r, id, fmt.Sprintf("%d", page))
 	payload, _, err := s.cache.FetchBytes(ctx, key, s.cfg.CacheTTLCard, "image/png", func(ctx context.Context) ([]byte, error) {
-		return s.upstream.ProfileCard(ctx, r, id, page)
+		raw, err := s.upstream.ProfileCard(ctx, r, id, page)
+		if err != nil {
+			return nil, err
+		}
+		// Reject a non-PNG 200 before FetchBytes can store it in L1/L2 for the
+		// full card TTL (HTTPClient already validates transport responses;
+		// this also guards providers wrapped by tests or other callers).
+		if !upstream.ValidPNG(raw) {
+			return nil, &upstream.Error{
+				Status:   http.StatusBadGateway,
+				Code:     "invalid_response",
+				Message:  "upstream returned invalid PNG",
+				Upstream: "profile-card",
+			}
+		}
+		return raw, nil
 	})
 	return payload, err
 }

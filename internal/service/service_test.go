@@ -30,6 +30,8 @@ type fakeProvider struct {
 	rankingHits  int
 	rankingCalls [][]int
 	profileCalls [][]string
+	card         []byte
+	cardHits     int
 
 	deckTrendHits     int
 	circleHits        int
@@ -110,6 +112,10 @@ func (f *fakeProvider) Announcements(context.Context, string, string) (json.RawM
 }
 
 func (f *fakeProvider) ProfileCard(context.Context, string, string, int) ([]byte, error) {
+	f.cardHits++
+	if f.card != nil {
+		return f.card, nil
+	}
 	return []byte("\x89PNG\r\n\x1a\n"), nil
 }
 
@@ -222,6 +228,22 @@ func TestProfileDoesNotCacheInvalidResponses(t *testing.T) {
 	profile, err := svc.Profile(ctx, "tw", "21111111111")
 	if err != nil || profile.Name != "Fixed" || fake.profileHits != 2 {
 		t.Fatalf("recovered profile = %+v hits=%d err=%v; invalid response must not be cached", profile, fake.profileHits, err)
+	}
+}
+
+func TestProfileCardRejectsNonPNGAndDoesNotCache(t *testing.T) {
+	fake := &fakeProvider{card: []byte("<html>login</html>")}
+	svc, _ := newTestService(t, fake)
+	ctx := context.Background()
+	_, err := svc.ProfileCard(ctx, "tw", "21111111111", 1)
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) || upstreamErr.Status != http.StatusBadGateway || upstreamErr.Code != "invalid_response" {
+		t.Fatalf("non-PNG card = %v, want 502 invalid_response", err)
+	}
+	fake.card = nil
+	body, err := svc.ProfileCard(ctx, "tw", "21111111111", 1)
+	if err != nil || !bytes.Equal(body, []byte("\x89PNG\r\n\x1a\n")) || fake.cardHits != 2 {
+		t.Fatalf("recovered card body=%q hits=%d err=%v; invalid card must not be cached", body, fake.cardHits, err)
 	}
 }
 
