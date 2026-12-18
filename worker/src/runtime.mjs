@@ -169,9 +169,11 @@ async function assertLocalWithin(baseDir, candidatePath, label) {
 }
 
 async function assertLocalUrlWithin(rootUrl, candidateUrl, label) {
-  if (!rootUrl.startsWith("file:") && !candidateUrl.startsWith("file:")) return;
-  const basePath = filePathOf(parseUrl(rootUrl, label), label);
-  const candidatePath = filePathOf(parseUrl(candidateUrl, label), label);
+  const baseUrl = parseUrl(rootUrl, label);
+  const candidate = parseUrl(candidateUrl, label);
+  if (baseUrl.protocol !== "file:" && candidate.protocol !== "file:") return;
+  const basePath = filePathOf(baseUrl, label);
+  const candidatePath = filePathOf(candidate, label);
   await assertLocalWithin(basePath, candidatePath, label);
 }
 
@@ -233,22 +235,43 @@ function isRedirectStatus(status) {
   return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 }
 
-async function fetchWithRedirects(url, config, options = {}) {
+function downloadBudgetMs(config) {
+  const raw = Number(config.downloadTimeoutMs);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 30_000;
+}
+
+function downloadTimeoutError(url) {
+  const error = new RuntimeError("network", `${url}: download timed out`);
+  error.retryable = false;
+  return error;
+}
+
+async function fetchWithRedirects(url, config, options = {}, deadline = Date.now() + downloadBudgetMs(config)) {
   let current = new URL(url);
   for (let hops = 0; ; hops++) {
-    const response = await fetch(current.href, {
-      signal: AbortSignal.timeout(config.downloadTimeoutMs),
-      headers: { accept: "*/*" },
-      redirect: "manual",
-    });
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw downloadTimeoutError(url);
+    let response;
+    try {
+      response = await fetch(current.href, {
+        signal: AbortSignal.timeout(remaining),
+        headers: { accept: "*/*" },
+        redirect: "manual",
+      });
+    } catch (error) {
+      if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+        throw downloadTimeoutError(url);
+      }
+      throw error;
+    }
     if (isRedirectStatus(response.status)) {
       const location = response.headers.get("location");
       await discardResponseBody(response);
       if (!location) {
-        throw new RuntimeError("network", `${url}: HTTP ${response.status} redirect without Location`);
+        throw new RuntimeError("format", `${url}: HTTP ${response.status} redirect without Location`);
       }
       if (hops >= MAX_REDIRECTS) {
-        throw new RuntimeError("network", `${url}: too many redirects`);
+        throw new RuntimeError("format", `${url}: too many redirects`);
       }
       let next;
       try {
@@ -285,11 +308,8 @@ async function fetchWithRedirects(url, config, options = {}) {
 async function downloadWithUrl(url, config, options = {}) {
   // Local bundles built by scripts/build-ournotes-engine.mjs use file:// URLs.
   // They still pass through the same size/SHA-256 verification as downloads.
-  if (url.startsWith("file:")) {
-    const parsed = parseUrl(url, url);
-    if (parsed.protocol !== "file:") {
-      throw new RuntimeError("format", `${url}: invalid file URL`);
-    }
+  const parsed = parseUrl(url, url);
+  if (parsed.protocol === "file:") {
     const filePath = filePathOf(parsed, url);
     if (options.validateLocalPath) await options.validateLocalPath(filePath);
     let stat;
@@ -319,10 +339,11 @@ async function downloadWithUrl(url, config, options = {}) {
     }
     return { bytes: verifyBytes(url, bytes, options), url: parsed.href };
   }
+  const deadline = Date.now() + downloadBudgetMs(config);
   let lastError;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const result = await fetchWithRedirects(url, config, options);
+      const result = await fetchWithRedirects(url, config, options, deadline);
       return { bytes: verifyBytes(url, result.bytes, options), url: result.url };
     } catch (error) {
       lastError = error;
@@ -333,7 +354,10 @@ async function downloadWithUrl(url, config, options = {}) {
         throw error;
       }
       if (attempt < 3) {
-        await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(500 * attempt, remaining)));
+        if (Date.now() >= deadline) throw downloadTimeoutError(url);
       }
     }
   }
@@ -408,43 +432,48 @@ async function cachedFile(file, config, url, { bytes, sha256: hash, ...options }
       expectBytes: bytes,
       expectSha256: hash,
     });
-    await fs.mkdir(path.dirname(file), { recursive: true });
-    const temp = `${file}.tmp-${process.pid}-${crypto.randomBytes(8).toString("hex")}`;
+    // Cache persistence is a best-effort optimization: a read-only DATA_DIR,
+    // ENOSPC or an unrenamable stale file must never fail a verified load.
     try {
-      await fs.writeFile(temp, downloaded);
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      const temp = `${file}.tmp-${process.pid}-${crypto.randomBytes(8).toString("hex")}`;
       try {
-        await fs.rename(temp, file);
-      } catch (error) {
-        // Multiple worker threads can cache the same content concurrently.
-        // On platforms where rename cannot replace an existing file, accept
-        // the winner only when it has identical verified content.
-        const winner = await fs.readFile(file).catch(() => null);
-        const winnerMatches =
-          winner && winner.length === bytes && sha256(winner) === hash.toLowerCase();
-        if (!winnerMatches) {
-          // The existing cache entry is corrupt or unreadable; replace it if
-          // possible. The cache is only an optimization, so a verified
-          // download still succeeds even when the file cannot be replaced.
-          try {
-            await fs.rm(file, { force: true });
-            await fs.rename(temp, file);
-          } catch (replaceError) {
-            log(config, "warn", "runtime cache file could not be replaced", {
-              file,
-              error: replaceError?.message || String(replaceError),
-            });
+        await fs.writeFile(temp, downloaded);
+        try {
+          await fs.rename(temp, file);
+        } catch (error) {
+          // Multiple worker threads can cache the same content concurrently.
+          // On platforms where rename cannot replace an existing file, accept
+          // the winner only when it has identical verified content.
+          const winner = await fs.readFile(file).catch(() => null);
+          const winnerMatches =
+            winner && winner.length === bytes && sha256(winner) === hash.toLowerCase();
+          if (!winnerMatches) {
+            // The existing cache entry is corrupt or unreadable; replace it if
+            // possible. The cache is only an optimization, so a verified
+            // download still succeeds even when the file cannot be replaced.
+            try {
+              await fs.rm(file, { force: true });
+              await fs.rename(temp, file);
+            } catch (replaceError) {
+              log(config, "warn", "runtime cache file could not be replaced", {
+                file,
+                error: replaceError?.message || String(replaceError),
+              });
+            }
           }
         }
+      } finally {
+        await fs.rm(temp, { force: true }).catch(() => {});
       }
+      await pruneOldCache(file).catch(() => {});
+      log(config, "info", "runtime cached", { file, bytes: downloaded.length });
     } catch (error) {
-      throw error instanceof RuntimeError
-        ? error
-        : new RuntimeError("network", `${url}: cannot cache file: ${error?.message || "write failed"}`);
-    } finally {
-      await fs.rm(temp, { force: true }).catch(() => {});
+      log(config, "warn", "runtime cache write failed", {
+        file,
+        error: error?.message || String(error),
+      });
     }
-    await pruneOldCache(file).catch(() => {});
-    log(config, "info", "runtime cached", { file, bytes: downloaded.length });
     return downloaded;
   })();
   cacheInFlight.set(file, task);
@@ -549,11 +578,12 @@ export async function loadRuntime(config) {
 }
 
 function datasetOptions(rootUrl, label) {
+  const parsedRoot = parseUrl(rootUrl, label);
   const options = {
-    validateUrl: (href) => resolveDatasetUrl(rootUrl, href, label).href,
+    validateUrl: (href) => resolveDatasetUrl(parsedRoot.href, href, label).href,
   };
-  if (rootUrl.startsWith("file:")) {
-    const rootPath = filePathOf(parseUrl(rootUrl, label), label);
+  if (parsedRoot.protocol === "file:") {
+    const rootPath = filePathOf(parsedRoot, label);
     options.validateLocalPath = async (filePath) => assertLocalWithin(rootPath, filePath, label);
   }
   return options;
@@ -582,6 +612,9 @@ async function resolveReplay(entry, baseUrl, config, rootUrl) {
   });
   const manifest = manifestResult.value;
   const manifestBaseUrl = manifestResult.url;
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    throw new RuntimeError("format", `${manifestUrl}: replay manifest must be an object`);
+  }
   if (manifest.format !== "nnnotes.replay-manifest/1") {
     throw new RuntimeError("format", `${manifestUrl}: unexpected format ${manifest.format}`);
   }
@@ -671,8 +704,26 @@ export async function loadMusicMeta(line, config) {
   } catch {
     throw new RuntimeError("format", `${url}: invalid JSON`);
   }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new RuntimeError("format", `${url}: music metadata must be an object`);
+  }
+  const objectList = (value, field) => {
+    if (value === undefined) return [];
+    if (!Array.isArray(value)) {
+      throw new RuntimeError("format", `${url}: ${field} must be an array`);
+    }
+    return value.map((entry) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw new RuntimeError("format", `${url}: ${field} entries must be objects`);
+      }
+      return entry;
+    });
+  };
+  const songs = objectList(data.songs, "songs");
+  const characters = objectList(data.characters, "characters");
+  const bands = objectList(data.bands, "bands");
   const meta = {
-    songs: (data.songs ?? []).map((song) => ({
+    songs: songs.map((song) => ({
       id: song.id,
       title: song.title ?? null,
       phonetic: song.phonetic ?? null,
@@ -681,14 +732,14 @@ export async function loadMusicMeta(line, config) {
       musicType: song.musicType ?? null,
       bandIds: song.bandIds ?? null,
     })),
-    characters: (data.characters ?? []).map((character) => ({
+    characters: characters.map((character) => ({
       id: character.id,
       bandId: character.bandId ?? null,
       name: character.name ?? null,
       shortName: character.shortName ?? null,
       color: character.mainColor ?? null,
     })),
-    bands: (data.bands ?? []).map((band) => ({
+    bands: bands.map((band) => ({
       id: band.id,
       name: band.name ?? null,
       mainColor: band.mainColor ?? null,
@@ -737,6 +788,9 @@ export async function loadDataset(line, config) {
     const musicUrl = resolveAgainst(rootUrl, "music-data.json", `${line}: music-data.json`);
     const musicResult = await readJsonWithUrl(musicUrl, config, options);
     const music = musicResult.value;
+    if (!music || typeof music !== "object" || Array.isArray(music)) {
+      throw new RuntimeError("format", `${musicUrl}: music data must be an object`);
+    }
     if (!music.replay) throw new RuntimeError("format", `${musicUrl}: no replay manifest`);
     source = await resolveReplay(music.replay, musicResult.url, config, rootUrl);
   }
@@ -761,10 +815,19 @@ export async function loadDataset(line, config) {
   } catch {
     throw new RuntimeError("format", `${line}: deck data is not valid JSON`);
   }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new RuntimeError("format", `${line}: deck data must be an object`);
+  }
   if (data.format !== "nnnotes.deck-data/1") {
     throw new RuntimeError("format", `${line}: unexpected deck format ${data.format}`);
   }
-  if (!data.master || !Array.isArray(data.charts)) {
+  if (
+    !data.master ||
+    typeof data.master !== "object" ||
+    Array.isArray(data.master) ||
+    !Array.isArray(data.charts) ||
+    data.charts.some((chart) => !chart || typeof chart !== "object" || Array.isArray(chart))
+  ) {
     throw new RuntimeError("format", `${line}: deck data lacks master/charts`);
   }
   log(config, "info", "deck data loaded", {
