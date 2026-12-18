@@ -222,7 +222,7 @@ test("invalid inputs are rejected", () => {
 test("compactResult keeps the bot-facing fields", () => {  const compact = compactResult(
     {
       status: "ok",
-      engine: { commit: "c", patchSha256: "p", source: "s" },
+      engine: { name: "untrusted", commit: "bogus", patchSha256: "bogus", source: "bogus" },
       errors: [],
       missing: [],
       result: {
@@ -265,7 +265,16 @@ test("compactResult keeps the bot-facing fields", () => {  const compact = compa
         aggregation: "expected",
       },
     },
-    { line: "intl", region: "tw", datasetId: DATASET_ID, commit: "c", patchSha256: "p" }
+    {
+      line: "intl",
+      region: "tw",
+      datasetId: DATASET_ID,
+      engineName: "ournotes-deck",
+      engineVersion: "0.0.12",
+      engineSource: "s",
+      commit: "c",
+      patchSha256: "p",
+    }
   );
   assert.equal(compact.status, "ok");
   assert.equal(
@@ -288,6 +297,38 @@ test("compactResult keeps the bot-facing fields", () => {  const compact = compa
   assert.deepEqual(compact.result.teams[0].bestOrder.order, [11, 12, 15]);
   assert.equal(compact.result.teams[0].levels[0].value, 31);
   assert.deepEqual(compact.result.levels, [[{ kind: "eventPoints", weight: 1 }]]);
+});
+
+test("compactResult uses verified runtime metadata instead of engine-supplied overrides", () => {
+  const compact = compactResult(
+    {
+      status: "ok",
+      engine: {
+        name: "",
+        version: "9.9.9",
+        commit: "evil",
+        source: "https://evil.example",
+        wasmSha256: "0".repeat(64),
+      },
+    },
+    {
+      line: "intl",
+      region: "tw",
+      datasetId: DATASET_ID,
+      engineName: "verified-engine",
+      engineVersion: "0.0.12",
+      engineSource: "https://github.com/StarMoe-org/ournotes-deck",
+      commit: "c0ffee",
+      wasmSha256: "a".repeat(64),
+    }
+  );
+  assert.deepEqual(compact.engine, {
+    name: "verified-engine",
+    version: "0.0.12",
+    commit: "c0ffee",
+    source: "https://github.com/StarMoe-org/ournotes-deck",
+    wasmSha256: "a".repeat(64),
+  });
 });
 
 test("compactResult derives rankCertified from proven when the engine omits it", () => {
@@ -417,6 +458,24 @@ test("challengePoints uses a normal live and a played clock", () => {
         buildCatalog(dataset().data)
       ),
     (error) => error instanceof AdapterError && error.code === "invalid_request"
+  );
+});
+
+test("challenge skip goals reject musicIds instead of silently dropping them", () => {
+  assert.throws(
+    () =>
+      buildEngineRequest(
+        {
+          eventId: 1,
+          goal: { kind: "skip", challengeMusicId: 1, musicIds: [100001] },
+        },
+        dataset(),
+        buildCatalog(dataset().data)
+      ),
+    (error) =>
+      error instanceof AdapterError &&
+      error.code === "invalid_request" &&
+      error.field === "goal.musicIds"
   );
 });
 

@@ -665,6 +665,13 @@ export function buildEngineRequest(request, dataset, catalog, nowMs = Date.now()
       "goal.musicIds"
     );
   }
+  if (musicIds.length > 0 && venue === "skip" && challengeHint) {
+    throw new AdapterError(
+      "invalid_request",
+      "goal.musicIds cannot be combined with a challenge song",
+      "goal.musicIds"
+    );
+  }
 
   const needsChallenge = challengeHint;
   const challenge = needsChallenge
@@ -929,10 +936,10 @@ export function compactResult(engineResult, meta) {
   const base = {
     status: engineResult.status ?? "unknown",
     engine: {
-      name: engineResult.engine?.name ?? meta.engineName ?? "ournotes-deck",
+      name: meta.engineName ?? "ournotes-deck",
       version: meta.engineVersion ?? null,
-      commit: engineResult.engine?.commit ?? meta.commit ?? null,
-      source: engineResult.engine?.source ?? meta.engineSource ?? OURNOTES_DECK_REPOSITORY,
+      commit: meta.commit ?? null,
+      source: meta.engineSource ?? OURNOTES_DECK_REPOSITORY,
       wasmSha256: meta.wasmSha256 ?? null,
     },
     dataset: { line: meta.line, region: meta.region, sha256: meta.datasetId },
