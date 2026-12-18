@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"testing"
 
@@ -171,6 +172,25 @@ func TestArenaPlayerDisabledAndValidation(t *testing.T) {
 				t.Fatalf("expected ValidationError for %+v, got %T %v", tc, err, err)
 			}
 		}
+	}
+}
+
+func TestArenaPlayerRejectsRankOverflow(t *testing.T) {
+	lookup := &fakeArenaLookup{
+		searchJSON: `{"region":"tw","seasonId":"2","bandId":"1","profileId":"21111111111","observedAtMs":1000,"row":` +
+			arenaRowJSON(math.MaxInt64, 1, "21111111111", "self") + `}`,
+		windowJSON: `{"region":"tw","seasonId":"2","bandId":"1","start":1,"end":100,"maxRank":100,"observedAtMs":1000,"rows":[]}`,
+	}
+	svc, _ := newTestService(t, &fakeProvider{})
+	svc.SetArenaLookup(lookup)
+	_, err := svc.ArenaPlayer(context.Background(), "tw", 2, 1, "21111111111", 5)
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) || upstreamErr.Status != http.StatusBadGateway ||
+		upstreamErr.Code != "arena_lookup_invalid_response" {
+		t.Fatalf("overflowing rank = %v, want invalid response", err)
+	}
+	if lookup.windowHits != 0 {
+		t.Fatalf("window fetched for an overflowing rank")
 	}
 }
 

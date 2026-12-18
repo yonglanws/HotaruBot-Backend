@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -219,7 +220,7 @@ func (s *Service) ArenaPlayer(ctx context.Context, region string, seasonID, band
 			return nil, arenaLookupBadResponse()
 		}
 		rank := int64(selfRow.Rank)
-		if rank <= 0 {
+		if rank <= 0 || rank > math.MaxInt64-int64(window) {
 			return nil, arenaLookupBadResponse()
 		}
 		start := rank - int64(window)
