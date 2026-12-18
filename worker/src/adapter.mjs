@@ -446,7 +446,7 @@ function parsePlay(goalInput, venue) {
     if (!stream || typeof stream !== "object" || Array.isArray(stream)) {
       throw new AdapterError("invalid_request", "goal.play.stream must be an object", "goal.play.stream");
     }
-    if (stream.frames !== undefined) {
+    if (stream.frames !== undefined && stream.frames !== null) {
       if (!Array.isArray(stream.frames) || stream.frames.length > MAX_STREAM_FRAMES) {
         throw new AdapterError(
           "invalid_request",
@@ -455,7 +455,7 @@ function parsePlay(goalInput, venue) {
         );
       }
     }
-    if (stream.judged !== undefined) {
+    if (stream.judged !== undefined && stream.judged !== null) {
       if (!Array.isArray(stream.judged) || stream.judged.length > MAX_STREAM_JUDGED) {
         throw new AdapterError(
           "invalid_request",
@@ -479,23 +479,35 @@ function parsePlay(goalInput, venue) {
         );
       }
     }
-    if (stream.frames !== undefined) cleanStream.frames = stream.frames;
-    if (stream.judged !== undefined) cleanStream.judged = stream.judged;
+    if (stream.frames !== undefined && stream.frames !== null) cleanStream.frames = stream.frames;
+    if (stream.judged !== undefined && stream.judged !== null) cleanStream.judged = stream.judged;
     return { kind: "stream", stream: cleanStream };
   }
-  if (rawPlay.kind !== undefined && rawPlay.kind !== "pattern") {
+  if (rawPlay.kind !== undefined && rawPlay.kind !== null && rawPlay.kind !== "pattern") {
     throw new AdapterError("invalid_request", "goal.play.kind must be pattern or stream", "goal.play.kind");
   }
   const input = { ...accuracy, ...rawPlay };
   const gekisou = ["battleLive", "missionLive", "arenaLive"].includes(venue);
   const fractions = {};
   for (const key of ["greatFraction", "goodFraction", "badFraction", "missFraction", "justFraction"]) {
-    if (input[key] === undefined) continue;
+    if (input[key] === undefined || input[key] === null) continue;
     const rawValue = input[key];
-    if (typeof rawValue !== "number" && typeof rawValue !== "string") {
+    let value;
+    if (typeof rawValue === "number") {
+      value = rawValue;
+    } else if (typeof rawValue === "string") {
+      const text = rawValue.trim();
+      if (!/^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) {
+        throw new AdapterError(
+          "invalid_request",
+          `goal.play.${key} must be a number in [0,1]`,
+          "goal.play"
+        );
+      }
+      value = Number(text);
+    } else {
       throw new AdapterError("invalid_request", `goal.play.${key} must be a number in [0,1]`, "goal.play");
     }
-    const value = typeof rawValue === "number" ? rawValue : Number(rawValue);
     if (!Number.isFinite(value) || value < 0 || value > 1) {
       throw new AdapterError("invalid_request", `goal.play.${key} must be in [0,1]`, "goal.play");
     }
@@ -525,9 +537,10 @@ function parsePlay(goalInput, venue) {
     delete fractions.justFraction;
   }
   const play = {};
-  const pattern = rawPlay.kind === "pattern" || input.missEvery !== undefined;
+  const hasMissEvery = input.missEvery !== undefined && input.missEvery !== null;
+  const pattern = rawPlay.kind === "pattern" || hasMissEvery;
   if (pattern) {
-    if (rawPlay.kind === "pattern" && input.missEvery === undefined) {
+    if (rawPlay.kind === "pattern" && !hasMissEvery) {
       throw new AdapterError(
         "invalid_request",
         "goal.play.missEvery is required for pattern play",
@@ -538,10 +551,12 @@ function parsePlay(goalInput, venue) {
     play.kind = "pattern";
     play.greatFraction = great;
     play.justFraction = just;
-    play.missEvery = integer(input.missEvery ?? 0, "goal.play.missEvery", {
-      min: 0,
-      max: MAX_ENGINE_INT,
-    });
+    play.missEvery = hasMissEvery
+      ? integer(input.missEvery, "goal.play.missEvery", {
+          min: 0,
+          max: MAX_ENGINE_INT,
+        })
+      : 0;
     for (const [key, value] of [["goodFraction", good], ["badFraction", bad], ["missFraction", miss]]) {
       if (value > 0) play[key] = value;
     }
@@ -552,7 +567,7 @@ function parsePlay(goalInput, venue) {
     }
     if (gekisou && fractions.justFraction !== undefined) play.justFraction = fractions.justFraction;
   }
-  if (input.frameRate !== undefined) {
+  if (input.frameRate !== undefined && input.frameRate !== null) {
     const frameRate = integer(input.frameRate, "goal.play.frameRate", { min: 30, max: 120 });
     if (!FRAME_RATES.has(frameRate)) {
       throw new AdapterError(
@@ -563,7 +578,7 @@ function parsePlay(goalInput, venue) {
     }
     play.frameRate = frameRate;
   }
-  if (input.cumulativeTiming !== undefined) {
+  if (input.cumulativeTiming !== undefined && input.cumulativeTiming !== null) {
     const timing = primitiveText(input.cumulativeTiming, "goal.play.cumulativeTiming").trim();
     if (!["nominal", "best", "worst"].includes(timing)) {
       throw new AdapterError(
@@ -578,7 +593,7 @@ function parsePlay(goalInput, venue) {
 }
 
 function parseRoom(goalInput, eventMetric, venue) {
-  if (goalInput.room !== undefined) {
+  if (goalInput.room !== undefined && goalInput.room !== null) {
     const raw = goalInput.room;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       throw new AdapterError("invalid_request", "goal.room must be an object", "goal.room");
@@ -759,7 +774,7 @@ export function buildEngineRequest(request, dataset, catalog, nowMs = Date.now()
   if (challenge) goal.challengeMusicId = challenge.id;
   if (venue === "battleLive") {
     const rank = optionalInteger(goalInput.rank, "goal.rank", { min: 1, max: 5 }) ?? 1;
-    if (goalInput.ranks !== undefined) {
+    if (goalInput.ranks !== undefined && goalInput.ranks !== null) {
       const ranks = integerList(goalInput.ranks, "goal.ranks");
       if (ranks.length !== 3 || ranks.some((value) => value < 1 || value > 5)) {
         throw new AdapterError("invalid_request", "goal.ranks must be three values in [1,5]", "goal.ranks");
@@ -770,7 +785,7 @@ export function buildEngineRequest(request, dataset, catalog, nowMs = Date.now()
     }
   }
   if (venue === "missionLive") {
-    if (goalInput.ranks !== undefined) {
+    if (goalInput.ranks !== undefined && goalInput.ranks !== null) {
       const ranks = integerList(goalInput.ranks, "goal.ranks");
       if (ranks.length !== 3 || ranks.some((value) => value !== 1)) {
         throw new AdapterError("invalid_request", "missionLive only supports rank 1", "goal.ranks");
@@ -862,7 +877,10 @@ export function buildEngineRequest(request, dataset, catalog, nowMs = Date.now()
   };
 
   let seedJson = null;
-  if (typeof goalInput.seedJson === "string") {
+  if (goalInput.seedJson !== undefined && goalInput.seedJson !== null) {
+    if (typeof goalInput.seedJson !== "string") {
+      throw new AdapterError("invalid_request", "goal.seedJson must be a string", "goal.seedJson");
+    }
     if (Buffer.byteLength(goalInput.seedJson, "utf8") > MAX_SEED_JSON_BYTES) {
       throw new AdapterError(
         "invalid_request",
@@ -895,14 +913,25 @@ function ticks(ms) {
 }
 
 function scalarId(value) {
-  if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
-  if (typeof value === "string" && /^\d+$/.test(value)) return Number(value);
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    const number = Number(value);
+    return Number.isSafeInteger(number) && number > 0 ? number : null;
+  }
   return null;
 }
 
 function scalarInt(value) {
-  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
-  if (typeof value === "string" && /^-?\d+$/.test(value)) return Number(value);
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const truncated = Math.trunc(value);
+    return Number.isSafeInteger(truncated) ? truncated : null;
+  }
+  if (typeof value === "string" && /^-?\d+$/.test(value)) {
+    const number = Number(value);
+    return Number.isSafeInteger(number) ? number : null;
+  }
   return null;
 }
 
