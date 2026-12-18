@@ -82,3 +82,33 @@ func TestBuildSaveProgressionCapsLargeCollections(t *testing.T) {
 		t.Fatalf("deck overflow was not bounded to five slots: %+v", progression.Deck)
 	}
 }
+
+func TestBuildSaveProgressionCapsPointOnlyArenaBands(t *testing.T) {
+	player := map[string]any{}
+	rankOnly := make(map[string]any, 200)
+	for i := 1; i <= 200; i++ {
+		rankOnly[strconv.Itoa(i)] = map[string]any{"_rank": 1}
+	}
+	pointOnly := make(map[string]any, 600)
+	for i := 101; i <= 700; i++ {
+		pointOnly[strconv.Itoa(i)] = map[string]any{"_lp": i}
+	}
+	player["_arenaRanks"] = rankOnly
+	player["_arenaPoints"] = pointOnly
+
+	progression := buildSaveProgression(player, model.InventorySummary{})
+	if len(progression.ArenaRanks) > maxProgressionArenaBands ||
+		len(progression.ArenaLP) > maxProgressionArenaBands {
+		t.Fatalf("arena maps too large: ranks=%d lp=%d", len(progression.ArenaRanks), len(progression.ArenaLP))
+	}
+	union := make(map[string]struct{}, len(progression.ArenaRanks)+len(progression.ArenaLP))
+	for id := range progression.ArenaRanks {
+		union[id] = struct{}{}
+	}
+	for id := range progression.ArenaLP {
+		union[id] = struct{}{}
+	}
+	if len(union) > maxProgressionArenaBands {
+		t.Fatalf("distinct arena bands=%d, want <= %d", len(union), maxProgressionArenaBands)
+	}
+}

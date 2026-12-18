@@ -599,6 +599,7 @@ func hasArenaBlock(player map[string]any) bool {
 func extractArenaProgress(player map[string]any) (map[string]int64, map[string]int64) {
 	ranks := make(map[string]int64)
 	points := make(map[string]int64)
+	seenBands := make(map[string]struct{})
 	take := func(row map[string]any, bandHint string) {
 		bandID := scalarInt64(firstPresent(row, "_bandId", "_bandID", "_band", "_leagueId", "_arenaLeagueId", "_masterId"))
 		if bandID <= 0 && bandHint != "" {
@@ -608,10 +609,11 @@ func extractArenaProgress(player map[string]any) (map[string]int64, map[string]i
 			return
 		}
 		bk := strconv.FormatInt(bandID, 10)
-		_, rankExists := ranks[bk]
-		_, pointExists := points[bk]
-		if !rankExists && !pointExists && len(ranks) >= maxProgressionArenaBands {
-			return
+		if _, exists := seenBands[bk]; !exists {
+			if len(seenBands) >= maxProgressionArenaBands {
+				return
+			}
+			seenBands[bk] = struct{}{}
 		}
 		rank := scalarInt64(firstPresent(row, "_rank", "_rankId", "_arenaRank", "_arenaRankId", "_leagueRank", "_tier", "_grade"))
 		val := scalarInt64(firstPresent(row, "_lp", "_point", "_arenaPoint", "_leaguePoint", "_ap", "_arenaAp", "_gekisouPoint"))
