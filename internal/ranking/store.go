@@ -187,7 +187,10 @@ func (s *Store) migrate(ctx context.Context) error {
 		`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&version); err != nil {
 		return fmt.Errorf("read schema version: %w", err)
 	}
-	if version >= schemaVersion {
+	if version > schemaVersion {
+		return fmt.Errorf("ranking database schema version %d is newer than supported version %d", version, schemaVersion)
+	}
+	if version == schemaVersion {
 		return nil
 	}
 	tx, err := s.writeDB.BeginTx(ctx, nil)

@@ -4,8 +4,44 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestOpenRefusesNewerSchemaVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ranking.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+INSERT INTO schema_migrations(version, applied_at) VALUES (?, 1800000000)`, schemaVersion+1); err != nil {
+		t.Fatalf("prepare newer schema: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(path)
+	if err == nil || store != nil {
+		if store != nil {
+			_ = store.Close()
+		}
+		t.Fatal("expected Open to refuse a database newer than the binary")
+	}
+	if !strings.Contains(err.Error(), "newer than supported") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// The refused open must not have changed the recorded version.
+	db, err = sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var version int
+	if err := db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != schemaVersion+1 {
+		t.Fatalf("schema version changed: got %d err=%v, want %d", version, err, schemaVersion+1)
+	}
+}
 
 func TestMigrationAddsIntervalOverrideToExistingState(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ranking.db")
