@@ -50,6 +50,9 @@ type Cache struct {
 	// purges blocks new loads whose keys match an in-progress purge until the
 	// prefix has been removed from both cache levels.
 	purges []*prefixPurge
+	// purgeEpoch increments on every purge registration; a negative miss
+	// started before a purge must not be reinserted after that purge.
+	purgeEpoch uint64
 
 	mu         sync.Mutex
 	lru        *list.List
@@ -155,13 +158,16 @@ func (c *Cache) FetchJSONWithNegative(ctx context.Context, key string, ttl, nega
 	if err, ok := c.negativeResult(key); ok {
 		return nil, err
 	}
+	c.flightMu.Lock()
+	epoch := c.purgeEpoch
+	c.flightMu.Unlock()
 	payload, err := c.FetchJSON(ctx, key, ttl, loader)
 	if err == nil {
 		c.dropNegative(key)
 		return payload, nil
 	}
 	if isNegative != nil && negativeTTL > 0 && isNegative(err) {
-		c.rememberNegative(key, err, negativeTTL)
+		c.rememberNegativeIfCurrent(key, err, negativeTTL, epoch)
 	}
 	return nil, err
 }
@@ -186,6 +192,20 @@ func (c *Cache) negativeResult(key string) (error, bool) {
 // bound. When the map is full it first drops expired entries; if it is still
 // full the miss is simply not remembered (fail open) so lookups keep reaching
 // upstream instead of pinning arbitrary errors.
+// rememberNegativeIfCurrent stores a negative result only when no purge has
+// started since the caller began its fetch and no purge for this key is active.
+// Holding flightMu across the check and insertion orders it with PurgePrefix's
+// gate registration and memory clearing, so a pre-purge miss cannot reappear
+// after a completed purge.
+func (c *Cache) rememberNegativeIfCurrent(key string, err error, ttl time.Duration, epoch uint64) {
+	c.flightMu.Lock()
+	defer c.flightMu.Unlock()
+	if c.purgeEpoch != epoch || c.purgeGateLocked(key) != nil {
+		return
+	}
+	c.rememberNegative(key, err, ttl)
+}
+
 func (c *Cache) rememberNegative(key string, err error, ttl time.Duration) {
 	expiresAt := time.Now().Add(ttl)
 	if !time.Now().Before(expiresAt) {
@@ -505,6 +525,7 @@ func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
 	// clear; new loads for the prefix wait on the gate so they cannot read the
 	// L2 entry while it is still pending deletion.
 	c.flightMu.Lock()
+	c.purgeEpoch++
 	c.purges = append(c.purges, gate)
 	var publishing []chan struct{}
 	for k, f := range c.flights {

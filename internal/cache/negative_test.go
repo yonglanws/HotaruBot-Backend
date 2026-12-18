@@ -155,3 +155,39 @@ func TestPurgePrefixClearsNegativeEntries(t *testing.T) {
 		t.Fatalf("loads = %d, want 2 (purge must drop the negative entry)", loads)
 	}
 }
+
+func TestPurgePrefixPreventsNegativeResurrection(t *testing.T) {
+	c := New(newFakeBackend())
+	miss := errors.New("gone")
+	const key = "profile:tw:6"
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	first := make(chan error, 1)
+	inNegativeCheck := func(error) bool {
+		close(entered)
+		<-release
+		return true
+	}
+	go func() {
+		_, err := c.FetchJSONWithNegative(context.Background(), key, time.Minute, time.Minute,
+			func(context.Context) ([]byte, error) { return nil, miss }, inNegativeCheck)
+		first <- err
+	}()
+	<-entered
+	if _, err := c.PurgePrefix(context.Background(), "profile:"); err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	close(release)
+	if err := <-first; !errors.Is(err, miss) {
+		t.Fatalf("first fetch = %v, want miss", err)
+	}
+	loads := 0
+	_, err := c.FetchJSONWithNegative(context.Background(), key, time.Minute, time.Minute,
+		func(context.Context) ([]byte, error) {
+			loads++
+			return nil, miss
+		}, func(error) bool { return true })
+	if !errors.Is(err, miss) || loads != 1 {
+		t.Fatalf("post-purge fetch = %v loads=%d, want one fresh load", err, loads)
+	}
+}
