@@ -28,18 +28,24 @@ func ParseRanks(raw string, limit int) ([]int, error) {
 	if limit <= 0 || limit > MaxRanks {
 		limit = MaxRanks
 	}
+	if len(raw) > 4096 {
+		return nil, fmt.Errorf("ranks must be at most 4096 bytes")
+	}
 	fields := strings.FieldsFunc(raw, func(r rune) bool {
 		return r == ',' || r == '，' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
 	})
 	if len(fields) == 0 {
 		return nil, fmt.Errorf("ranks must not be empty")
 	}
-	seen := make(map[int]struct{}, len(fields))
-	out := make([]int, 0, len(fields))
+	seen := make(map[int]struct{}, min(len(fields), limit))
+	out := make([]int, 0, min(len(fields), limit))
 	for _, field := range fields {
+		if len(field) > 32 {
+			return nil, fmt.Errorf("invalid ranks: ranks must be positive integers")
+		}
 		value, err := strconv.Atoi(field)
 		if err != nil || value <= 0 {
-			return nil, fmt.Errorf("invalid rank %q: ranks must be positive integers", field)
+			return nil, fmt.Errorf("invalid ranks: ranks must be positive integers")
 		}
 		if _, ok := seen[value]; ok {
 			continue

@@ -138,6 +138,11 @@ func (s *Sampler) tick(ctx context.Context) {
 		s.logger.Error("ranking: list active events")
 		return
 	}
+	active := make(map[string]struct{}, len(events))
+	for _, event := range events {
+		active[eventKey(event.Region, event.EventID)] = struct{}{}
+	}
+	s.pruneNoChange(active)
 	for _, event := range events {
 		key := eventKey(event.Region, event.EventID)
 		state, ok, err := s.store.State(ctx, event.Region, event.EventID)
@@ -430,6 +435,16 @@ func restrictToTiers(scores map[int]int64, anomalies map[int]string, tiers []int
 		}
 	}
 	return filteredScores, filteredAnomalies
+}
+
+func (s *Sampler) pruneNoChange(active map[string]struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key := range s.noChange {
+		if _, ok := active[key]; !ok {
+			delete(s.noChange, key)
+		}
+	}
 }
 
 func (s *Sampler) bumpNoChange(event Event, changed int) int {
