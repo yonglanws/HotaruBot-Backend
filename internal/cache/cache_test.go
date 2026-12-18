@@ -540,3 +540,88 @@ func TestPurgePrefixInvalidatesPublishingFlight(t *testing.T) {
 		t.Fatal("purged flight repopulated stale L2 data")
 	}
 }
+
+// blockedPurgeBackend holds L2 deletion until the test releases it, so a
+// waiter retrying after purge invalidation would see the pre-purge L2 entry if
+// new flights were allowed to start during CacheDeletePrefix.
+type blockedPurgeBackend struct {
+	*fakeBackend
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockedPurgeBackend) CacheDeletePrefix(ctx context.Context, prefix string) (int64, error) {
+	close(b.started)
+	<-b.release
+	return b.fakeBackend.CacheDeletePrefix(ctx, prefix)
+}
+
+func TestPurgePrefixDoesNotRewarmStaleL2FromRetriedWaiter(t *testing.T) {
+	ctx := context.Background()
+	backend := &blockedPurgeBackend{
+		fakeBackend: newFakeBackend(),
+		started:     make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	const key = "profile:tw:9"
+	c := New(backend)
+	firstStarted := make(chan struct{})
+	var loads atomic.Int32
+	loader := func(ctx context.Context) ([]byte, error) {
+		if loads.Add(1) == 1 {
+			close(firstStarted)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return []byte(`{"generation":"new"}`), nil
+	}
+
+	firstCh := make(chan fetchOutcome, 1)
+	go func() {
+		payload, err := c.FetchJSON(ctx, key, time.Minute, loader)
+		firstCh <- fetchOutcome{string(payload), err}
+	}()
+	<-firstStarted
+	// Seed the stale L2 entry while the first flight is still non-publishing.
+	if err := backend.fakeBackend.CacheSet(ctx, key, []byte(`{"generation":"old"}`), "application/json", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	purgeDone := make(chan error, 1)
+	go func() {
+		_, err := c.PurgePrefix(ctx, "profile:")
+		purgeDone <- err
+	}()
+	<-backend.started
+
+	// The invalidated first waiter retries. It must not read the L2 entry that
+	// this purge is about to delete, nor repopulate L1 with it.
+	select {
+	case got := <-firstCh:
+		t.Fatalf("invalidated waiter returned before purge finished: %+v", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(backend.release)
+	if err := <-purgeDone; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-firstCh:
+		if got.err != nil || got.payload != `{"generation":"new"}` {
+			t.Fatalf("retried waiter = %+v, want fresh load", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("retried waiter did not finish")
+	}
+	// A later call must be served from the fresh L1 entry, not the stale one.
+	payload, err := c.FetchJSON(ctx, key, time.Minute, func(context.Context) ([]byte, error) {
+		t.Error("post-purge fetch reached the loader; fresh result was not cached")
+		return []byte(`{"generation":"newer"}`), nil
+	})
+	if err != nil || string(payload) != `{"generation":"new"}` {
+		t.Fatalf("fetch after purge = %q, %v; stale L1/L2 value survived", payload, err)
+	}
+	if got := loads.Load(); got != 2 {
+		t.Fatalf("loads = %d, want 2 (one canceled, one fresh)", got)
+	}
+}

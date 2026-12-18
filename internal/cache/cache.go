@@ -483,11 +483,19 @@ func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
 		f.cancel()
 	}
 	c.flightMu.Unlock()
+	// Wait for loads that are already publishing, then keep new flights out
+	// while clearing L1 and L2. Otherwise an invalidated waiter can retry,
+	// read the pre-purge L2 entry before it is deleted, and warm that stale
+	// value back into L1 after the final memory clear.
 	for _, done := range publishing {
 		<-done
 	}
+	c.flightMu.Lock()
 	c.purgeMemoryPrefix(prefix)
-	return c.store.CacheDeletePrefix(ctx, prefix)
+	deleted, err := c.store.CacheDeletePrefix(ctx, prefix)
+	c.purgeMemoryPrefix(prefix)
+	c.flightMu.Unlock()
+	return deleted, err
 }
 
 func (c *Cache) PurgeExpired(ctx context.Context) (int64, error) {
