@@ -159,6 +159,10 @@ func TestRankingValidation(t *testing.T) {
 			_, err := svc.RankingHistory(ctx, "tw", 42, nil, -1, 0, "1h")
 			return err
 		}},
+		{"negative to", func() error {
+			_, err := svc.RankingHistory(ctx, "tw", 42, nil, 0, -1, "1h")
+			return err
+		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -167,6 +171,11 @@ func TestRankingValidation(t *testing.T) {
 				t.Fatalf("got %v, want a validation error", err)
 			}
 		})
+	}
+	_, err := svc.RankingHistory(ctx, "tw", 42, nil, 0, -1, "1h")
+	var negativeTo *ValidationError
+	if !errors.As(err, &negativeTo) || negativeTo.Field != "to" {
+		t.Fatalf("negative to = %v, want to validation error", err)
 	}
 }
 

@@ -108,8 +108,11 @@ func (s *Service) RankingHistory(ctx context.Context, region string, eventID int
 	default:
 		return nil, &ValidationError{Field: "step", Message: "must be raw, 5m, 1h or 1d"}
 	}
-	if from < 0 || to < 0 {
+	if from < 0 {
 		return nil, &ValidationError{Field: "from", Message: "must not be negative"}
+	}
+	if to < 0 {
+		return nil, &ValidationError{Field: "to", Message: "must not be negative"}
 	}
 	if from > 0 && to > 0 && from >= to {
 		return nil, &ValidationError{Field: "from", Message: "must be earlier than to"}
