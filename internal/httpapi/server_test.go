@@ -1168,3 +1168,30 @@ func TestCircleAndArenaDeckTrendRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestScopeRegionHeaderIsCaseInsensitiveAndNormalized(t *testing.T) {
+	server, cfg := newTestServer(t, &stubProvider{profile: []byte(`{"playerProfile":{"id":"public-player","name":"Tester"}}`)})
+	call := func(method, path string, body any, headers http.Header) (*http.Response, []byte) {
+		return request(t, server.Client(), method, server.URL+path, cfg.APIKey, body, headers)
+	}
+	lower := actorHeaders(testBot, "case-u1", "tw", "group")
+	resp, raw := call(http.MethodPost, "/v1/bindings", map[string]any{
+		"platform": testBot, "platformUserId": "case-u1", "region": "tw", "profileId": "20000000001",
+	}, lower)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create binding: HTTP %d %s", resp.StatusCode, raw)
+	}
+	var binding model.Binding
+	if err := json.Unmarshal(raw, &binding); err != nil || binding.ID <= 0 {
+		t.Fatalf("decode binding: %v %s", err, raw)
+	}
+	upper := actorHeaders(testBot, "case-u1", "TW", "group")
+	resp, raw = call(http.MethodPatch, fmt.Sprintf("/v1/bindings/%d/primary", binding.ID), map[string]any{}, upper)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("uppercase region PATCH: HTTP %d %s", resp.StatusCode, raw)
+	}
+	var switched model.Binding
+	if err := json.Unmarshal(raw, &switched); err != nil || !switched.IsPrimary || switched.Region != "tw" {
+		t.Fatalf("unexpected uppercase-region response: %+v %s", switched, raw)
+	}
+}

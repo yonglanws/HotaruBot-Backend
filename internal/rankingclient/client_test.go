@@ -448,3 +448,75 @@ func TestRankingClientIgnoresStaleInFlightResponses(t *testing.T) {
 		t.Fatalf("stale in-flight success reset the cooldown: calls=%d, want 4", calls.Load())
 	}
 }
+
+func TestErrorResponsesUseFixedSafeCodesAndMessages(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      int
+		body        string
+		wantStatus  int
+		wantCode    string
+		wantMessage string
+	}{
+		{"validation", 400, `{"error":{"code":"invalid_request","message":"raw sql detail"}}`, 400, "invalid_request", "invalid request"},
+		{"unknown validation code", 400, `{"error":{"code":"injected_code","message":"secret"}}`, 400, "invalid_request", "invalid request"},
+		{"event missing", 404, `{"error":{"code":"event_not_found","message":"secret path"}}`, 404, "event_not_found", "ranking resource not found"},
+		{"unknown not found", 404, `{"error":{"code":"injected","message":"secret"}}`, 404, "not_found", "ranking resource not found"},
+		{"rate limited", 429, `{"error":{"code":"rate_limited","message":"secret"}}`, 429, "rate_limited", "ranking request was rate limited"},
+		{"database unavailable", 503, `{"error":{"code":"database_unavailable","message":"sqlite secret"}}`, 503, "ranking_unavailable", "ranking service database is unavailable"},
+		{"gateway timeout raw", 504, `{"error":{"code":"injected","message":"secret"}}`, 504, "ranking_timeout", "ranking request timed out"},
+		{"server error raw", 500, `{"error":{"code":"injected","message":"secret"}}`, 502, "ranking_upstream", "ranking service request failed"},
+		{"bad gateway raw", 502, `{"error":{"code":"injected","message":"secret"}}`, 502, "ranking_upstream", "ranking service request failed"},
+		{"non-database 503", 503, `{"error":{"code":"injected","message":"secret"}}`, 502, "ranking_upstream", "ranking service request failed"},
+		{"credentials", 401, `{"error":{"code":"unauthorized","message":"raw token"}}`, 502, "ranking_upstream", "ranking rejected the cloud credentials"},
+		{"forbidden", 403, `{"error":{"code":"forbidden","message":"raw policy"}}`, 502, "ranking_upstream", "ranking rejected the cloud credentials"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+			client := New(server.URL, "key", "admin", time.Second)
+			_, err := client.Get(context.Background(), "/v1/events/tw", nil)
+			var upstreamErr *upstream.Error
+			if !errors.As(err, &upstreamErr) {
+				t.Fatalf("got %v", err)
+			}
+			if upstreamErr.Status != test.wantStatus || upstreamErr.Code != test.wantCode || upstreamErr.Message != test.wantMessage {
+				t.Fatalf("got %d/%s/%q, want %d/%s/%q", upstreamErr.Status, upstreamErr.Code, upstreamErr.Message, test.wantStatus, test.wantCode, test.wantMessage)
+			}
+			if strings.Contains(upstreamErr.Message, "secret") || strings.Contains(upstreamErr.Message, "raw") {
+				t.Fatalf("leaked raw message: %q", upstreamErr.Message)
+			}
+		})
+	}
+}
+
+func TestEmptySuccessResponseIsRejected(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	client := New(server.URL, "key", "", time.Second)
+	_, err := client.Get(context.Background(), "/v1/events/tw", nil)
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) || upstreamErr.Status != http.StatusBadGateway || upstreamErr.Code != "invalid_response" {
+		t.Fatalf("empty success response = %v, want 502 invalid_response", err)
+	}
+}
+
+func TestTransportFailureUsesDocumentedUpstreamCode(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	server.Close()
+	client := New(server.URL, "key", "", time.Second)
+	_, err := client.Get(context.Background(), "/v1/events/tw", nil)
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) {
+		t.Fatalf("got %v", err)
+	}
+	if upstreamErr.Status != http.StatusBadGateway || upstreamErr.Code != "ranking_upstream" || upstreamErr.Message != "ranking service request failed" {
+		t.Fatalf("transport error = %+v", upstreamErr)
+	}
+}

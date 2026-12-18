@@ -169,7 +169,7 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 	}
 	request, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
-		return nil, &upstream.Error{Status: 0, Code: "ranking_unreachable", Message: "ranking request failed", Upstream: upstreamName}
+		return nil, &upstream.Error{Status: http.StatusBadGateway, Code: "ranking_upstream", Message: "ranking service request failed", Upstream: upstreamName}
 	}
 	request.Header.Set("Authorization", "Bearer "+key)
 	request.Header.Set("Accept", "application/json")
@@ -195,7 +195,12 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 	}
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		if len(payload) == 0 {
-			return json.RawMessage(`{}`), nil
+			return nil, &upstream.Error{
+				Status:   http.StatusBadGateway,
+				Code:     "invalid_response",
+				Message:  "ranking service returned an empty response",
+				Upstream: upstreamName,
+			}
 		}
 		if !json.Valid(payload) {
 			return nil, &upstream.Error{
@@ -218,66 +223,71 @@ func classifyTransport(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
 		return &upstream.Error{Status: http.StatusGatewayTimeout, Code: "ranking_timeout", Message: "ranking request timed out", Upstream: upstreamName}
 	}
-	return &upstream.Error{Status: 0, Code: "ranking_unreachable", Message: "ranking request failed", Upstream: upstreamName}
+	return &upstream.Error{Status: http.StatusBadGateway, Code: "ranking_upstream", Message: "ranking service request failed", Upstream: upstreamName}
 }
 
 func errorFrom(response *http.Response, payload []byte) error {
 	var body struct {
 		Error struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
+			Code string `json:"code"`
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(payload, &body)
-	code := boundErrorCode(body.Error.Code)
-	message := boundErrorMessage(body.Error.Message)
-	if message == "" {
-		message = truncateUTF8(strings.TrimSpace(string(payload)), 240)
+	rawCode := boundErrorCode(body.Error.Code)
+	result := &upstream.Error{
+		RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")),
+		Upstream:   upstreamName,
 	}
-	if message == "" {
-		message = http.StatusText(response.StatusCode)
-	}
-	status := response.StatusCode
-	switch {
-	case status == http.StatusNotFound, status == http.StatusBadRequest, status == http.StatusTooManyRequests:
-		// Pass through: the caller decides whether to fall back.
-	case status == http.StatusServiceUnavailable:
-		if code == "database_unavailable" {
-			status = http.StatusServiceUnavailable
-			code = "ranking_unavailable"
-			message = "ranking service database is unavailable"
+	switch response.StatusCode {
+	case http.StatusBadRequest:
+		// The ranking service uses a single validation code. Never forward
+		// arbitrary raw status bodies or code strings to the plugin.
+		result.Status = http.StatusBadRequest
+		result.Code = "invalid_request"
+		result.Message = "invalid request"
+	case http.StatusNotFound:
+		result.Status = http.StatusNotFound
+		if rawCode == "event_not_found" || rawCode == "not_found" {
+			result.Code = rawCode
+		} else {
+			result.Code = "not_found"
+		}
+		result.Message = "ranking resource not found"
+	case http.StatusTooManyRequests:
+		result.Status = http.StatusTooManyRequests
+		result.Code = "rate_limited"
+		result.Message = "ranking request was rate limited"
+	case http.StatusServiceUnavailable:
+		if rawCode == "database_unavailable" {
+			result.Status = http.StatusServiceUnavailable
+			result.Code = "ranking_unavailable"
+			result.Message = "ranking service database is unavailable"
 		} else {
 			// Only a database outage maps to 503 ranking_unavailable; other
 			// 503 responses (misconfiguration, proxy errors) are upstream
 			// failures and follow the generic 502 ranking_upstream mapping.
-			status = http.StatusBadGateway
-			code = "ranking_upstream"
+			result.Status = http.StatusBadGateway
+			result.Code = "ranking_upstream"
+			result.Message = "ranking service request failed"
 		}
-	case status == http.StatusGatewayTimeout:
-		if code == "" {
-			code = "ranking_timeout"
-		}
-	case status == http.StatusUnauthorized, status == http.StatusForbidden:
-		status = http.StatusBadGateway
-		code = "ranking_upstream"
-		message = "ranking rejected the cloud credentials"
-	case status >= 500:
-		status = http.StatusBadGateway
-		code = "ranking_upstream"
+	case http.StatusGatewayTimeout:
+		// Always normalize 504 to the documented timeout code, regardless of
+		// whatever code or raw message the ranking service included.
+		result.Status = http.StatusGatewayTimeout
+		result.Code = "ranking_timeout"
+		result.Message = "ranking request timed out"
+	case http.StatusUnauthorized, http.StatusForbidden:
+		result.Status = http.StatusBadGateway
+		result.Code = "ranking_upstream"
+		result.Message = "ranking rejected the cloud credentials"
 	default:
-		status = http.StatusBadGateway
-		code = "ranking_upstream"
+		// Never forward raw 5xx(and other) codes or messages from the ranking
+		// service: they may contain SQL, paths, or credential metadata.
+		result.Status = http.StatusBadGateway
+		result.Code = "ranking_upstream"
+		result.Message = "ranking service request failed"
 	}
-	if code == "" {
-		code = "ranking_upstream"
-	}
-	return &upstream.Error{
-		Status:     status,
-		Code:       code,
-		Message:    message,
-		RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")),
-		Upstream:   upstreamName,
-	}
+	return result
 }
 
 func parseRetryAfter(raw string) time.Duration {

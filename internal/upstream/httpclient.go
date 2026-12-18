@@ -174,6 +174,12 @@ func classifyHTTP(upstreamName string, status int, body []byte, header http.Head
 	if message == "" {
 		message = defaultMessage(code)
 	}
+	if message == "" {
+		message = http.StatusText(status)
+	}
+	if message == "" {
+		message = "upstream request failed"
+	}
 	retryAfter := parseRetryAfter(header.Get("Retry-After"))
 	if status == http.StatusTooManyRequests && retryAfter == 0 {
 		retryAfter = 60 * time.Second

@@ -3,10 +3,16 @@ package upstream
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 )
+
+// Save exports are gzip JSON capped at 8 MiB by the importer; never read
+// more than that from the Open Platform even though other endpoints allow a
+// larger generic body limit.
+const maxSaveResponseBytes = 8 << 20
 
 // OpenPlatform talks to StarMoe's developer API at
 // https://passport.bdon.moe/api/open/v1 (or https://bdon.moe/api/open/v1).
@@ -111,5 +117,5 @@ func (o *OpenPlatform) ProfileCard(ctx context.Context, region, profileID string
 }
 
 func (o *OpenPlatform) Save(ctx context.Context, saveServer, accountID string) ([]byte, error) {
-	return o.get(ctx, "saves/"+url.PathEscape(saveServer)+"/"+url.PathEscape(accountID), nil, "application/gzip")
+	return o.do(ctx, http.MethodGet, "saves/"+url.PathEscape(saveServer)+"/"+url.PathEscape(accountID), nil, "application/gzip", nil, maxSaveResponseBytes)
 }

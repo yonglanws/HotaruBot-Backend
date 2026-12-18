@@ -352,6 +352,8 @@ func (s *Server) handleLine(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
 	region, ok := regionFromPath(w, r)
 	if !ok {
 		return
@@ -373,8 +375,12 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "step must be raw, 5m, 1h or 1d")
 		return
 	}
-	event, known, err := s.store.Event(r.Context(), region, eventID)
+	event, known, err := s.store.Event(ctx, region, eventID)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeJSONError(w, http.StatusGatewayTimeout, "timeout", "history query timed out")
+			return
+		}
 		writeServerError(w, r, err)
 		return
 	}
@@ -385,8 +391,12 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pointLimit := historyPointLimit(len(ranks))
-	counts, err := s.store.HistoryCounts(r.Context(), region, eventID, ranks, from, to, width)
+	counts, err := s.store.HistoryCounts(ctx, region, eventID, ranks, from, to, width)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeJSONError(w, http.StatusGatewayTimeout, "timeout", "history query timed out")
+			return
+		}
 		writeServerError(w, r, err)
 		return
 	}
@@ -399,7 +409,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		}
 		streams[rank] = &historyStream{stride: stride, limit: pointLimit}
 	}
-	if err := s.store.StreamSamplesRange(r.Context(), region, eventID, ranks, from, to,
+	if err := s.store.StreamSamplesRange(ctx, region, eventID, ranks, from, to,
 		func(sample Sample) error {
 			stream := streams[sample.Rank]
 			if stream == nil {
@@ -425,8 +435,12 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		response.Series = append(response.Series, HistorySeries{Rank: rank, Points: points})
 	}
 
-	totalLogs, successBuckets, err := s.store.PollLogStats(r.Context(), region, eventID, from, to)
+	totalLogs, successBuckets, err := s.store.PollLogStats(ctx, region, eventID, from, to)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeJSONError(w, http.StatusGatewayTimeout, "timeout", "history query timed out")
+			return
+		}
 		writeServerError(w, r, err)
 		return
 	}
@@ -438,7 +452,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	} else {
 		response.Coverage = historyCoverage(successBuckets, from, to)
 		collector := gapCollector{}
-		if err := s.store.StreamSuccessfulPolls(r.Context(), region, eventID, from, to, collector.add); err != nil {
+		if err := s.store.StreamSuccessfulPolls(ctx, region, eventID, from, to, collector.add); err != nil {
 			writeServerError(w, r, err)
 			return
 		}

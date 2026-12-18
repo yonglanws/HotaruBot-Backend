@@ -122,6 +122,14 @@ func (s *Server) bdonScope(next http.HandlerFunc, policy scopePolicy) http.Handl
 			}
 			*target = values[0]
 		}
+		if scope.Region != "" {
+			region, ok := model.NormalizeRegion(scope.Region)
+			if !ok {
+				writeError(w, r, service.ErrProofRequired)
+				return
+			}
+			scope.Region = region
+		}
 		if !present || !scope.Valid() ||
 			!policy.allowsAudience(scope.Audience) ||
 			policy.requiresRegion() && scope.Region == "" {
