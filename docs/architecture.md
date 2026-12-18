@@ -24,7 +24,7 @@
    - 存档与组卡数据集按 `jp` → `jp`，其余（`tw`/`en`/`kr`）→ `intl` 映射。
 3. **身份与作用域传递**：
    - 前端从 AstrBot 事件提取发送者信息：数值 QQ 发送者统一使用 `X-BDON-Platform: qq` + QQ 号，不受 AstrBot 适配器实例或 `get_self_id()` 在群聊/私聊间变化影响；非 QQ 数值发送者仍使用旧 `bot:<28位hex>` 命名空间。
-   - `ournotes-cloud` 的 `bdonScope` 中间件强制校验范围头一致性：导入、库存等私有接口只接受 `private`；`save-access`、`progression` 与 `/v1/deck/*` 额外接受 `group`（群聊仍按发送者本人校验属主与快照，`progression` 仅用于本人资料卡）。
+   - `ournotes-cloud` 的 `bdonScope` 中间件强制校验范围头一致性：导入、库存等私有接口只接受 `private`；`save-access`、`progression` 与 `/v1/deck/*` 额外接受 `group`（群聊仍按发送者本人校验属主与快照，`progression` 仅用于发送者本人的资料卡、卡箱、歌曲奖励与角色页展示）。`X-BDON-Region` 不区分大小写并在进入业务层前归一化为小写。
 
 ## 3. 核心数据流
 
@@ -40,6 +40,7 @@
 ```
 
 - **默认缓存 TTL**：`profile` 10m、`event` 30s、`gacha` 1h、`announcement` 10m、`card` 24h、组卡目录 1h。
+- **L2 写入上限**：单条 payload 超过 8 MiB 不缓存；事务内清过期行后最多保留 4096 行、总 payload 256 MiB，超出按最旧行淘汰。
 - **404 负缓存**：公开 `profile` 明确返回 404 时在内存独立 map 缓存 20 秒（最多 1024 条，不落盘），防止不存在的 ID 反复冲击上游。
 - **缓存键归一化**：批量查询 `accountIds` 与榜线 `ranks` 在生成缓存键前均会排序去重，确保不同参数顺序共用同一缓存条目。
 - **独立取消**：共享回源请求不绑定首个调用方的取消信号；单个等待者超时退出不会中断其他等待者，只有所有等待者都离开时才取消未启动发布的回源（单次回源总上限 4 分钟）。
@@ -74,6 +75,7 @@ moenotes-ranking 采样器 ──(默认 gateway，支持 openplatform/hybrid，
    - 使用 AES-256-GCM（`nonce || ciphertext+tag`）加密 `_player` 后按 `generation` 与预期 `snapshotVersion` 条件写入 `save_imports`，同时记录来源版本 `source_version` / `source_uploaded_at`；派生的 `summary_json` 也使用同一密钥加密存储（`enc:v1:` 前缀），启动时会迁移历史明文摘要行。
    - `verify-owner` 每次私有访问都会返回当前存档版本；与快照的来源版本不一致时标记 stale。`save-access` 只报告 `stale`，`inventory` / `progression(autoImport=1)` / 组卡创建会自动通过 singleflight 重新下载、校验、加密并 CAS 更新快照；读取路径拒绝 stale 快照，旧版本上创建的组卡任务也会失效。版本未变化时不重复下载（与 Haruki Toolbox 的 `upload_time` 条件刷新思路一致）。
    - **原始明文永不落盘、不写日志、不进共享缓存**；进度查询或组卡计算仅在内存中临时解密，且响应全部携带 `Cache-Control: no-store`。
+   - **资源边界**：存档 gzip 与 Open Platform 下载上限 8 MiB，解压 JSON 上限 32 MiB，并在解码前做 token 流结构校验（深度 48、节点 100 万、数组 10 万项、对象 4096 字段、字符串 1 MiB、数字 128 字节）；下载/解密/解码/加密封存共用 8 槽全局信号量，导入 singleflight 上限 90 秒。
 
 ### 3.4 异步组卡队列与 `ournotes-deck-worker`
 
@@ -90,7 +92,7 @@ moenotes-ranking 采样器 ──(默认 gateway，支持 openplatform/hybrid，
 ```
 
 - **启动与清理**：`ournotes-cloud` 启动时将遗留的 `queued`/`running` 任务收尾为 `failed`；后台维护循环每 10 分钟清理过期缓存与过期配对票据/回执，每小时清理超过 `DECK_JOB_TTL` 的终态任务并按每绑定最多保留 `DECK_JOB_KEEP` 条封顶；解绑时同一事务删除该绑定的 `deck_jobs`，全部绑定解绑后清理 `user_preferences`。
-- **作用域**：组卡请求可由私聊或群聊（`X-BDON-Audience: group`）发起；群聊结果由插件发到群内。导入与库存仍仅限私聊；`save-access`、`progression`（仅用于发送者本人 `/查资料` 资料卡展示）与组卡支持私聊或群聊，群聊仍按发送者本人校验属主与快照。
+- **作用域**：组卡请求可由私聊或群聊（`X-BDON-Audience: group`）发起；群聊结果由插件发到群内。导入与库存仍仅限私聊；`save-access`、`progression`（供发送者本人资料卡、卡箱、歌曲奖励与角色页展示，插件群聊只读现有快照）与组卡支持私聊或群聊，群聊仍按发送者本人校验属主与快照。
 - **引擎与署名**：worker 从 `OURNOTES_DECK_RUNTIME_URL`（默认 `https://bdon.moe/ournotes-deck-engine/runtime.json`）下载并校验 StarMoe-org/ournotes-deck WASM（固定 commit 见 `worker/src/engine-pin.mjs`），返回中固定附带 `attribution: "Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck"` 与 `engine` 元数据，透传至前端结果图与文本展示。
 
 ## 4. 上游路由、限速与熔断
@@ -100,12 +102,12 @@ moenotes-ranking 采样器 ──(默认 gateway，支持 openplatform/hybrid，
 - **熔断器**：网关连续 `5` 次可重试失败后打开 `30s`，期间 `hybrid` 直接走开放平台并计入 `circuitSkips`；冷却期满后放行单个半开探针，成功即关闭。
 - **客户端令牌桶**：`UPSTREAM_RPS`、`GATEWAY_RPS`、`OPEN_PLATFORM_RPS` 为每个上游提供独立令牌桶（burst 固定为 1），与信号量 `UPSTREAM_MAX_CONCURRENCY` 叠加，避免突发流量压垮单账号 1 req/s 网关。
 - **Haneoka 个人激奏查询**：公开 Haneoka 客户端同样使用 `UPSTREAM_MAX_CONCURRENCY` 信号量与 `UPSTREAM_RPS` 可选令牌桶，避免不同 `profileId`/`window` 的缓存未命中并发打满第三方 API。
-- **榜线代理熔断**：`rankingclient` 对 `moenotes-ranking` 连续 3 次可重试失败后熔断 30 秒，超时显式映射为 `504 ranking_timeout`。
+- **榜线代理熔断与错误净化**：`rankingclient` 对 `moenotes-ranking` 连续 3 次可重试失败后熔断 30 秒；超时显式映射为 `504 ranking_timeout`，空 2xx 响应为 `502 invalid_response`，503 `database_unavailable` 为 `503 ranking_unavailable`，其他 5xx/401/403/传输失败为 `502 ranking_upstream`；400/404/429 只保留白名单机器码并使用固定安全文案，不透传上游原始错误文本。
 
 ## 5. 存储与连接池
 
 - **主库（`ournotes.db`）**：SQLite WAL 模式，包含 `bindings`、`save_imports`、`cache`、`deck_jobs`、`binding_links`、`user_preferences` 等表。文件模式下固定 **1 条写连接 + 4 条读连接**，避免 `database is locked`；`:memory:` 模式共用单连接池。`service.Store` 为接口抽象，未来切换 Postgres/Redis 时无需改动业务层。
-- **榜线库（`ranking.db`）**：由 `moenotes-ranking` 独立持有，避免与主库争用单写锁。
+- **榜线库（`ranking.db`）**：由 `moenotes-ranking` 独立持有，避免与主库争用单写锁；`ournotes.db` 的 `PRAGMA user_version` 高于二进制支持的 6 时拒绝启动。
 
 ## 6. 可观测性
 

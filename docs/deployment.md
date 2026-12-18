@@ -61,7 +61,7 @@ cd deploy
 | | `SAVE_ENCRYPTION_KEY` | 32 字节 base64 AES-256-GCM 密钥；留空则首次启动自动生成 `DATA_DIR/save.key` |
 | 上游网关 | `MOENOTES_API_BASE` / `MOENOTES_API_KEY` | Compose 内为 `http://moenotes-api:8080`，Key 与 `config.toml` 一致 |
 | 开放平台 | `OPEN_PLATFORM_APP_KEY` / `OPEN_PLATFORM_CLIENT_ID` | `sm_live_...` 与 Client ID |
-| | `OPEN_PLATFORM_INVITE` | 存档授权账号页，默认 `https://bdon.moe/account`（必须 HTTPS、不含查询串或片段；旧值 `https://bdon.moe/open-platform` 自动归一化） |
+| | `OPEN_PLATFORM_INVITE` | 存档授权账号页，默认 `https://bdon.moe/account`（必须 HTTPS、不含查询串或片段；旧值 `https://bdon.moe/open-platform` 自动归一化）。如改为自定义域名/路径，必须同时把插件配置的 `invite_base` 设为同一地址，否则插件会拒绝云端返回的配对链接 |
 | 属主核验 | `OWNER_VERIFIER_MODE` | `disabled`（未设置时 fail-closed 默认）/ `starmoe`（私聊一次性配对 + 存档归属核验；`.env.example` 已启用）/ `http` / `mock`（仅测试；还需显式 `OWNER_VERIFIER_MOCK_VERIFIED=1`，否则核验失败） |
 | | `OWNER_VERIFIER_BASE` / `OWNER_VERIFIER_PATH` | 仅 `http` 模式使用；外部核验器地址与路径 |
 | | `OWNER_VERIFIER_TOKEN` / `OWNER_VERIFIER_TIMEOUT` | `http` 模式鉴权与超时；`starmoe` 复用 `OPEN_PLATFORM_APP_KEY` 与 `UPSTREAM_TIMEOUT` |

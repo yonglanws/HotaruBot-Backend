@@ -205,6 +205,7 @@ JSON 请求体（上限 1 MiB）必须是 JSON 对象，顶层字段不能显式
   - `stale=true` 条件：`now - lastSuccessAt > max(3 × interval, 180s)`。
   - `history.gaps` 仅统计 `ranking_poll_log` 中的采样断档。
   - `history.gapsTruncated=true` 表示断档段数超过 4096，已按时间顺序保留前 4096 段；`coverage` 仍按完整窗口计算。
+- **错误映射**：`400` 只返回 `invalid_request`，`404` 只返回 `event_not_found`/`not_found`，`429` 返回 `rate_limited` 并保留 `Retry-After`；`503 database_unavailable` 映射为 `503 ranking_unavailable`；任何超时（含 ranking 内部 history 15 秒查询超时）映射为 `504 ranking_timeout`；其他 5xx、401/403 与传输失败映射为 `502 ranking_upstream`；空 2xx 响应或非法 JSON 映射为 `502 invalid_response`。代理统一使用固定安全文案，不转发 ranking 服务原始错误 code/message。
 
 ---
 
@@ -219,7 +220,7 @@ X-BDON-Region: tw|jp|en|kr
 ```
 
 - **`POST /v1/bindings`**：请求体 `{"platform","platformUserId","region","profileId"}`，可选 `"setPrimary": true`（布尔值，默认 `false`）在同一区服内把该绑定原子切换为主号；`region` 与范围头必须一致。会尽力查询公开 profile 补全 `playerId` / `displayName`（上游 404 拒绝创建）。同区同 `profileId` 幂等刷新公开元数据，保留 `bindingId`、`generation` 与已有存档快照；同区不同 `profileId` 新建槽位（受 `MAX_BINDINGS_PER_REGION` 限制），不替换旧槽位。`slotOrder` 恒为同区连续的 `1..N`（新增或解绑后自动重排），即用户槽位 `uN`。换绑需先 `DELETE /v1/bindings/{bindingId}` 再 `POST /v1/bindings`，新行不复用旧快照并需重新导入存档。
-- **`PATCH /v1/bindings/{bindingId}/primary`**：需要与 `POST /v1/bindings` 相同的三组范围头（`X-BDON-Platform`、`X-BDON-Sender`、`X-BDON-Region`），请求体可为空或 `{}`。只允许操作当前发送者在同一区服内的绑定：把该绑定设为该区服唯一主号（同区其他绑定清除主号标记，其他区服不受影响），返回更新后的完整绑定 JSON（含 `isPrimary: true`）。绑定不存在、属于他人或区服不匹配返回 `403 proof_required`；缺少范围头或 `bindingId` 非法返回 `400 invalid_request`。`DELETE /v1/bindings/{bindingId}` 删除主号后会由剩余绑定中 `slotOrder` 最小者自动递补。
+- **`PATCH /v1/bindings/{bindingId}/primary`**：需要与 `POST /v1/bindings` 相同的三组范围头（`X-BDON-Platform`、`X-BDON-Sender`、`X-BDON-Region`），请求体可为空或 `{}`。只允许操作当前发送者在同一区服内的绑定：把该绑定设为该区服唯一主号（同区其他绑定清除主号标记，其他区服不受影响），返回更新后的完整绑定 JSON（含 `isPrimary: true`）。绑定不存在、属于他人或区服不匹配返回 `403 proof_required`；缺少/冲突的范围头返回 `403 proof_required`，`bindingId` 非法返回 `400 invalid_request`。范围头中的 `X-BDON-Region` 不区分大小写并会归一化为小写。`DELETE /v1/bindings/{bindingId}` 删除主号后会由剩余绑定中 `slotOrder` 最小者自动递补。
 - **`GET /v1/bindings/{platform}/{userId}`**：`X-BDON-Region` 存在时按区服过滤，省略时返回该发送者全部区服的绑定列表。
 - **`DELETE /v1/bindings/{bindingId}`**：必须同时匹配平台、发送者与区服。成功删除对应公开绑定并级联删除本地存档快照；**不撤销 Open Platform 上的授权**，但会同时作废该发送者尚未完成的配对票据和完成回执。
 - **`GET /v1/preferences/{platform}/{userId}`**：读取该发送者的默认区服偏好，响应 `{"defaultRegion":"jp"}`；未设置时返回空字符串 `""`（不创建记录）。路径中的 `platform` / `userId` 必须与 `X-BDON-Platform` / `X-BDON-Sender` 范围头一致，否则返回 `403 proof_required`。`metadataScope` 接受 private/group/public audience，响应带 `Cache-Control: no-store`。
@@ -288,7 +289,7 @@ X-BDON-Audience: private      # 导入/库存仅 private；save-access、progres
 ```
 
 - **私聊专属**：`POST /v1/saves/import`、`GET /v1/inventory/{bindingId}` 要求 `X-BDON-Audience: private`；群聊或 `public` 一律返回 `403 proof_required`。
-- **组卡与资料卡可用群聊**：`GET /v1/bindings/{bindingId}/save-access`、`GET /v1/saves/progression/{bindingId}`、`POST /v1/deck/jobs`、`GET /v1/deck/jobs/{jobId}` 接受 `private` 或 `group`，但始终按 `X-BDON-Sender` 本人校验属主与快照；群聊发起不会放宽存档归属，也不会让其他群成员读取私有摘要。群聊 `progression` 仅用于发送者本人 `/查资料` 资料卡展示存档派生字段。
+- **组卡与本人存档页可用群聊**：`GET /v1/bindings/{bindingId}/save-access`、`GET /v1/saves/progression/{bindingId}`、`POST /v1/deck/jobs`、`GET /v1/deck/jobs/{jobId}` 接受 `private` 或 `group`，但始终按 `X-BDON-Sender` 本人校验属主与快照；群聊发起不会放宽存档归属，也不会让其他群成员读取其他玩家的摘要。群聊 `progression` 可供发送者本人资料卡（`/查资料`）、卡箱（`/查箱`）、歌曲奖励（`/歌曲奖励`）与角色页（`/查角色`）展示本人存档派生字段；插件在群聊使用 `autoImport=0` 只读现有快照，不触发下载/导入。
 
 > **重要**：所有私有接口均要求服务端配置 `SaveOwnerVerifier`。默认 `OWNER_VERIFIER_MODE=disabled` 时返回 `503 owner_verifier_unavailable`，拒绝私有存档访问；配置 `OWNER_VERIFIER_MODE=starmoe` 后，核验器调用 StarMoe `POST /api/open/v1/saves/verify-owner`，要求当前 `app+subject` 持有该游戏账号当前生命周期且仍有效的明确授权，拒绝时返回 `403 proof_required`。`subject` 由聊天平台标识与发送者 ID 经应用密钥 HMAC 得出；轮换 `OPEN_PLATFORM_APP_KEY` 会改变 `subject`，用户需重新配对。StarMoe 授权撤销、存档持有人变更或删除重传都会使旧核验失效。
 
@@ -324,7 +325,7 @@ X-BDON-Audience: private      # 导入/库存仅 private；save-access、progres
 
 ### `POST /v1/deck/jobs`
 
-需要私聊或群聊（`group`）作用域与当前已核验的存档快照（`snapshotVersion > 0`）；若来源版本已变化，创建任务前会自动重新导入当前存档并固定新快照（群聊同样按发送者本人授权）。群聊结果由前端发送到群内，导入存档仍需私聊：
+需要私聊或群聊（`group`）作用域与当前已核验的存档快照（`snapshotVersion > 0`）；若来源版本已变化，创建任务前会自动重新导入当前存档并固定新快照（群聊同样按发送者本人授权）。内置插件在群聊中遇到缺少或 stale 的本地快照时会先提示发送者私聊刷新存档，不主动在群聊触发下载；导入存档命令本身仍需私聊。群聊结果由前端发送到群内：
 
 ```json
 {
@@ -369,7 +370,7 @@ X-BDON-Audience: private      # 导入/库存仅 private；save-access、progres
 
 ### `GET /v1/deck/jobs/{jobId}`
 
-校验发送者、绑定代次、快照及证明版本一致后返回任务状态（`queued` / `running` / `done` / `failed` / `unavailable`）；支持私聊或群聊（`group`）作用域，版本不匹配或来源存档版本已变化（stale）返回 `403 proof_required`。完成时 `result` 中固定携带 ournotes-deck 署名与引擎元数据（`engine.name` / `version` / `commit` / `source` / `wasmSha256`）：
+校验发送者、绑定代次、快照及证明版本一致后返回任务状态（`queued` / `running` / `done` / `failed` / `unavailable`）；支持私聊或群聊（`group`）作用域。版本不匹配、来源存档版本已变化（stale）、任务不存在/已清理或属于其他发送者时统一返回 `403 proof_required`（不向调用方暴露任务是否存在）；完成时 `result` 中固定携带 ournotes-deck 署名与引擎元数据（`engine.name` / `version` / `commit` / `source` / `wasmSha256`）：
 
 ```json
 "attribution": "Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck"
