@@ -40,6 +40,9 @@ export function serverLine(region) {
   if (typeof region !== "string") {
     throw new AdapterError("invalid_region", "region must be a string", "region");
   }
+  if (region.length > 64) {
+    throw new AdapterError("invalid_region", "unsupported region", "region");
+  }
   const value = region.trim().toLowerCase();
   if (value === "jp") return "jp";
   if (value === "intl" || value === "tw" || value === "en" || value === "kr") return "intl";
