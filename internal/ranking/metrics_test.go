@@ -135,7 +135,8 @@ func TestMetricsLagUsesEachEligibleEventsInterval(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	sampler := NewSampler(store, &fakeRankingProvider{}, SamplerConfig{EnableMetrics: true}, discardLogger())
+	provider := &fakeRankingProvider{responses: [][]byte{rankingJSON(map[int]int64{1: 100})}}
+	sampler := NewSampler(store, provider, SamplerConfig{EnableMetrics: true}, discardLogger())
 	scrape := scrapeRankingMetrics(t, newMetricsHandler(store, sampler, clock.Now))
 	for series, want := range map[string]float64{
 		`ranking_sampler_lag_seconds{region="tw"}`: 120,
@@ -164,7 +165,8 @@ func TestMetricsLagBeforeFirstSuccessStartsAtEligibilityOrStartup(t *testing.T) 
 		NextDueAt: now + 20, IntervalSecond: 15}); err != nil {
 		t.Fatal(err)
 	}
-	sampler := NewSampler(store, &fakeRankingProvider{}, SamplerConfig{EnableMetrics: true}, discardLogger())
+	provider := &fakeRankingProvider{responses: [][]byte{rankingJSON(map[int]int64{1: 100})}}
+	sampler := NewSampler(store, provider, SamplerConfig{EnableMetrics: true}, discardLogger())
 	handler := newMetricsHandler(store, sampler, clock.Now)
 	for _, region := range []string{"en", "jp", "kr"} {
 		assertRankingMetric(t, scrapeRankingMetrics(t, handler), fmt.Sprintf(`ranking_sampler_lag_seconds{region=%q}`, region), 0)
@@ -181,10 +183,13 @@ func TestMetricsManualLagPersistsBetweenPollsUntilStopped(t *testing.T) {
 	ctx := context.Background()
 	store := openTestStore(t)
 	clock := newFixedClock(time.Unix(1_800_000_000, 0))
-	provider := &fakeRankingProvider{errs: []error{
-		&upstream.Error{Status: http.StatusServiceUnavailable},
-		&upstream.Error{Status: http.StatusServiceUnavailable},
-	}}
+	provider := &fakeRankingProvider{
+		errs: []error{
+			&upstream.Error{Status: http.StatusServiceUnavailable},
+			&upstream.Error{Status: http.StatusServiceUnavailable},
+		},
+		responses: [][]byte{rankingJSON(map[int]int64{1: 100})},
+	}
 	sampler := NewSampler(store, provider, SamplerConfig{
 		EnableMetrics: true, DefaultInterval: 10 * time.Second, RetryBase: 30 * time.Second,
 	}, discardLogger())
@@ -231,7 +236,8 @@ func TestMetricsManualLagPersistsBetweenPollsUntilStopped(t *testing.T) {
 func TestMetricsExpositionIsBoundedAndIsolated(t *testing.T) {
 	store := openTestStore(t)
 	clock := newFixedClock(time.Unix(1_800_000_000, 0))
-	sampler := NewSampler(store, &fakeRankingProvider{}, SamplerConfig{EnableMetrics: true}, discardLogger())
+	provider := &fakeRankingProvider{responses: [][]byte{rankingJSON(map[int]int64{1: 100})}}
+	sampler := NewSampler(store, provider, SamplerConfig{EnableMetrics: true}, discardLogger())
 	sampler.now = clock.Now
 	untrusted := Event{Region: `outside"region`, EventID: 7654321, Name: `untrusted event name`, RankingEnabled: true,
 		StartAt: clock.Unix() - 300, EndAt: clock.Unix() + 300}

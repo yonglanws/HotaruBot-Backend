@@ -579,6 +579,7 @@ func (s *Server) handleAdminSampling(w http.ResponseWriter, r *http.Request) {
 	case "start":
 		if body.IntervalSeconds > 0 {
 			state.IntervalSecond = body.IntervalSeconds
+			state.IntervalOverride = body.IntervalSeconds
 		}
 		if state.IntervalSecond <= 0 {
 			state.IntervalSecond = 60

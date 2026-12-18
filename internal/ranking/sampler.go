@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"net/http"
 	"sync"
 	"time"
 
@@ -180,11 +181,20 @@ func (s *Sampler) tick(ctx context.Context) {
 // event deterministically.
 func (s *Sampler) SampleEvent(ctx context.Context, event Event) error {
 	started := time.Now()
-	now := s.now().Unix()
-	tiers := s.tiersFor(ctx, event.Region)
-
+	tiers, err := s.tiersFor(ctx, event.Region)
+	if err != nil {
+		// A failure to read the configured ladder must not silently poll the
+		// default ladder instead of the region's custom tiers.
+		now := s.now().Unix()
+		s.recordPollLog(ctx, event, now, time.Since(started), 0, 0, "error", "load_tiers")
+		s.recordFailure(ctx, event, "load_tiers", now)
+		return err
+	}
 	raw, err := s.fetch(ctx, event, tiers)
 	elapsed := time.Since(started)
+	// Schedule the next poll from completion time, not the attempt start: a slow
+	// timeout must not already have consumed its entire retry backoff window.
+	now := s.now().Unix()
 	if err != nil {
 		code := upstreamCode(err)
 		s.recordPollLog(ctx, event, now, elapsed, len(tiers), 0, "error", code)
@@ -201,6 +211,17 @@ func (s *Sampler) SampleEvent(ctx context.Context, event Event) error {
 	// ignores the rank filter must not grow the sample table or overwrite the
 	// configured tiers.
 	scores, anomalies = restrictToTiers(scores, anomalies, tiers)
+	if len(tiers) > 0 && len(scores) == 0 {
+		emptyErr := &upstream.Error{
+			Status:   http.StatusBadGateway,
+			Code:     "invalid_response",
+			Message:  "ranking response contained no requested points",
+			Upstream: "moenotes-api",
+		}
+		s.recordPollLog(ctx, event, now, elapsed, len(tiers), 0, "error", "invalid_response")
+		s.recordFailure(ctx, event, "invalid_response", now)
+		return emptyErr
+	}
 	changed, writeErr := s.recordSamples(ctx, event, scores, anomalies, now)
 	if writeErr != nil {
 		s.recordPollLog(ctx, event, now, elapsed, len(tiers), len(scores), "error", "write_samples")
@@ -322,12 +343,25 @@ func (s *Sampler) recordSamples(ctx context.Context, event Event, scores map[int
 
 func (s *Sampler) recordSuccess(ctx context.Context, event Event, now int64, changed int) {
 	streak := s.bumpNoChange(event, changed)
-	interval := NextInterval(event.EndAt, now, streak, s.cfg)
-	if s.cfg.JitterRatio > 0 {
-		spread := s.cfg.JitterRatio
-		interval = time.Duration(float64(interval) * (1 + spread*(2*rand.Float64()-1)))
+	existing, hasExisting, stateErr := s.store.State(ctx, event.Region, event.EventID)
+	if stateErr != nil && ctx.Err() == nil {
+		s.logger.Error("ranking: load sampler state")
 	}
-	seconds := int(interval / time.Second)
+	override := 0
+	if hasExisting && existing.IntervalOverride > 0 {
+		override = existing.IntervalOverride
+	}
+	var seconds int
+	if override > 0 {
+		seconds = override
+	} else {
+		interval := NextInterval(event.EndAt, now, streak, s.cfg)
+		if s.cfg.JitterRatio > 0 {
+			spread := s.cfg.JitterRatio
+			interval = time.Duration(float64(interval) * (1 + spread*(2*rand.Float64()-1)))
+		}
+		seconds = int(interval / time.Second)
+	}
 	if seconds < 1 {
 		seconds = 1
 	}
@@ -335,7 +369,7 @@ func (s *Sampler) recordSuccess(ctx context.Context, event Event, now int64, cha
 		Region: event.Region, EventID: event.EventID,
 		LastAttemptAt: now, LastSuccessAt: now,
 		ConsecutiveFailures: 0, NextDueAt: now + int64(seconds),
-		IntervalSecond: seconds,
+		IntervalSecond: seconds, IntervalOverride: override,
 	}
 	if err := s.store.SaveState(ctx, state); err != nil && ctx.Err() == nil {
 		s.logger.Error("ranking: save sampler state")
@@ -404,15 +438,15 @@ func (s *Sampler) recordPollLog(ctx context.Context, event Event, now int64, ela
 	}
 }
 
-func (s *Sampler) tiersFor(ctx context.Context, region string) []int {
+func (s *Sampler) tiersFor(ctx context.Context, region string) ([]int, error) {
 	tiers, err := s.store.Tiers(ctx, region)
-	if err != nil && ctx.Err() == nil {
-		s.logger.Error("ranking: load tiers")
+	if err != nil {
+		return nil, err
 	}
 	if len(tiers) == 0 {
 		tiers = s.cfg.Tiers
 	}
-	return CopyRanks(tiers)
+	return CopyRanks(tiers), nil
 }
 
 func restrictToTiers(scores map[int]int64, anomalies map[int]string, tiers []int) (map[int]int64, map[int]string) {

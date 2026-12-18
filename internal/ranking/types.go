@@ -54,6 +54,7 @@ type State struct {
 	ConsecutiveFailures int
 	NextDueAt           int64
 	IntervalSecond      int
+	IntervalOverride    int
 	LastError           string
 }
 

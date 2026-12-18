@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	schemaVersion       = 1
+	schemaVersion       = 2
 	samplingLeadSeconds = 60
 	samplingTailSeconds = 120
 
@@ -151,6 +151,7 @@ CREATE TABLE IF NOT EXISTS ranking_sampler_state (
   consecutive_failures INTEGER NOT NULL DEFAULT 0,
   next_due_at          INTEGER NOT NULL DEFAULT 0,
   interval_seconds     INTEGER NOT NULL DEFAULT 60,
+  interval_override_seconds INTEGER NOT NULL DEFAULT 0,
   last_error           TEXT    NOT NULL DEFAULT '',
   PRIMARY KEY (region, event_id)
 );
@@ -197,12 +198,42 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("apply ranking schema: %w", err)
 	}
+	if version < 2 {
+		hasColumn, err := tableHasColumn(ctx, tx, "ranking_sampler_state", "interval_override_seconds")
+		if err != nil {
+			return fmt.Errorf("inspect sampler state schema: %w", err)
+		}
+		if !hasColumn {
+			if _, err := tx.ExecContext(ctx,
+				`ALTER TABLE ranking_sampler_state ADD COLUMN interval_override_seconds INTEGER NOT NULL DEFAULT 0`); err != nil {
+				return fmt.Errorf("add sampler interval override column: %w", err)
+			}
+		}
+	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO schema_migrations (version, applied_at) VALUES (?, strftime('%s','now'))`,
 		schemaVersion); err != nil {
 		return fmt.Errorf("record schema version: %w", err)
 	}
 	return tx.Commit()
+}
+
+func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // UpsertEvents inserts or updates the given calendar rows and returns how many
@@ -723,10 +754,10 @@ func (s *Store) previousSuccessfulPoll(ctx context.Context, current PollLog) (Po
 func (s *Store) State(ctx context.Context, region string, eventID int64) (State, bool, error) {
 	var state State
 	err := s.readDB.QueryRowContext(ctx, `SELECT region, event_id, last_attempt_at, last_success_at,
-	       consecutive_failures, next_due_at, interval_seconds, last_error
+	       consecutive_failures, next_due_at, interval_seconds, interval_override_seconds, last_error
 	FROM ranking_sampler_state WHERE region = ? AND event_id = ?`, region, eventID).
 		Scan(&state.Region, &state.EventID, &state.LastAttemptAt, &state.LastSuccessAt,
-			&state.ConsecutiveFailures, &state.NextDueAt, &state.IntervalSecond, &state.LastError)
+			&state.ConsecutiveFailures, &state.NextDueAt, &state.IntervalSecond, &state.IntervalOverride, &state.LastError)
 	if errors.Is(err, sql.ErrNoRows) {
 		return State{}, false, nil
 	}
@@ -739,17 +770,18 @@ func (s *Store) State(ctx context.Context, region string, eventID int64) (State,
 // SaveState upserts the sampler state.
 func (s *Store) SaveState(ctx context.Context, state State) error {
 	_, err := s.writeDB.ExecContext(ctx, `INSERT INTO ranking_sampler_state
-	  (region, event_id, last_attempt_at, last_success_at, consecutive_failures, next_due_at, interval_seconds, last_error)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	  (region, event_id, last_attempt_at, last_success_at, consecutive_failures, next_due_at, interval_seconds, interval_override_seconds, last_error)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(region, event_id) DO UPDATE SET
 	  last_attempt_at = excluded.last_attempt_at,
 	  last_success_at = excluded.last_success_at,
 	  consecutive_failures = excluded.consecutive_failures,
 	  next_due_at = excluded.next_due_at,
 	  interval_seconds = excluded.interval_seconds,
+	  interval_override_seconds = excluded.interval_override_seconds,
 	  last_error = excluded.last_error`,
 		state.Region, state.EventID, state.LastAttemptAt, state.LastSuccessAt,
-		state.ConsecutiveFailures, state.NextDueAt, state.IntervalSecond, state.LastError)
+		state.ConsecutiveFailures, state.NextDueAt, state.IntervalSecond, state.IntervalOverride, state.LastError)
 	return err
 }
 
