@@ -162,7 +162,7 @@ func Load() (Config, error) {
 		OwnerVerifierAuthHeader:       env("OWNER_VERIFIER_AUTH_HEADER", "Authorization"),
 		OwnerVerifierToken:            env("OWNER_VERIFIER_TOKEN", ""),
 		OwnerVerifierTimeout:          envDuration("OWNER_VERIFIER_TIMEOUT", 5*time.Second),
-		OwnerVerifierMockVerified:     envBool("OWNER_VERIFIER_MOCK_VERIFIED", true),
+		OwnerVerifierMockVerified:     envBool("OWNER_VERIFIER_MOCK_VERIFIED", false),
 		OwnerVerifierMockAccountID:    env("OWNER_VERIFIER_MOCK_ACCOUNT_ID", ""),
 		OwnerVerifierMockProofVersion: env("OWNER_VERIFIER_MOCK_PROOF_VERSION", "mock-v1"),
 		MaxBindingsPerRegion:          envInt("MAX_BINDINGS_PER_REGION", 5),
