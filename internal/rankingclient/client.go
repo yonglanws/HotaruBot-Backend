@@ -242,8 +242,16 @@ func errorFrom(response *http.Response, payload []byte) error {
 	case status == http.StatusNotFound, status == http.StatusBadRequest, status == http.StatusTooManyRequests:
 		// Pass through: the caller decides whether to fall back.
 	case status == http.StatusServiceUnavailable:
-		if code == "" || code == "database_unavailable" {
+		if code == "database_unavailable" {
+			status = http.StatusServiceUnavailable
 			code = "ranking_unavailable"
+			message = "ranking service database is unavailable"
+		} else {
+			// Only a database outage maps to 503 ranking_unavailable; other
+			// 503 responses (misconfiguration, proxy errors) are upstream
+			// failures and follow the generic 502 ranking_upstream mapping.
+			status = http.StatusBadGateway
+			code = "ranking_upstream"
 		}
 	case status == http.StatusGatewayTimeout:
 		if code == "" {
