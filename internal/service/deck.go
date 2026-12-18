@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"hotarubot-backend/ournotes-cloud/internal/cache"
 	"hotarubot-backend/ournotes-cloud/internal/model"
@@ -25,9 +26,8 @@ const maxCatalogResponse = 4 << 20
 const deckCatalogTTL = time.Hour
 
 func (s *Service) CreateDeckJob(ctx context.Context, bindingID, eventID, songID int64, difficulty string, goal json.RawMessage) (model.DeckJob, error) {
-	state, err := s.authorizeDeckSave(ctx, bindingID)
-	if err != nil {
-		return model.DeckJob{}, err
+	if bindingID <= 0 {
+		return model.DeckJob{}, ErrProofRequired
 	}
 	if eventID < 0 {
 		return model.DeckJob{}, &ValidationError{Field: "eventId", Message: "must not be negative"}
@@ -48,6 +48,10 @@ func (s *Service) CreateDeckJob(ctx context.Context, bindingID, eventID, songID 
 	}
 	if _, ok := probe.(map[string]any); !ok {
 		return model.DeckJob{}, &ValidationError{Field: "goal", Message: "must be a JSON object"}
+	}
+	state, err := s.authorizeDeckSave(ctx, bindingID)
+	if err != nil {
+		return model.DeckJob{}, err
 	}
 	snapshot := state.snapshot
 	if state.stale {
@@ -415,11 +419,11 @@ func workerHTTPError(status int, body []byte) error {
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(body, &parsed)
-	code := parsed.Error.Code
+	code := truncateUTF8(strings.TrimSpace(parsed.Error.Code), 64)
 	if code == "" {
 		code = "worker_error"
 	}
-	message := parsed.Error.Message
+	message := truncateUTF8(strings.TrimSpace(parsed.Error.Message), 512)
 	if message == "" {
 		message = truncate(strings.TrimSpace(string(body)), 400)
 	}
@@ -438,8 +442,26 @@ func randomID() string {
 }
 
 func truncate(value string, limit int) string {
+	value = strings.TrimSpace(value)
 	if len(value) <= limit {
 		return value
 	}
-	return value[:limit] + "…"
+	const ellipsis = "…"
+	if limit <= len(ellipsis) {
+		return truncateUTF8(value, limit)
+	}
+	return truncateUTF8(value, limit-len(ellipsis)) + ellipsis
+}
+
+func truncateUTF8(value string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if len(value) <= limit {
+		return value
+	}
+	for limit > 0 && !utf8.RuneStart(value[limit]) {
+		limit--
+	}
+	return value[:limit]
 }

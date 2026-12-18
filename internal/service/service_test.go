@@ -758,6 +758,60 @@ func TestRebindingPreservesMetadataOnTransientProfileFailure(t *testing.T) {
 	}
 }
 
+func TestCreateDeckJobValidatesBeforeOwnerVerifier(t *testing.T) {
+	fake := &fakeProvider{profileJSON: []byte(`{"playerProfile":{"id":"player-1","profileId":"21111111111","name":"Test"}}`)}
+	verifierCalls := 0
+	verifier := fixtureVerifierFunc(func(context.Context, model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+		verifierCalls++
+		return model.SaveOwnerGrant{}, ErrProofRequired
+	})
+	svc := newFixtureService(t, testConfig(t), fake, verifier)
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	binding, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", "21111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		eventID, songID int64
+		difficulty      string
+		goal            json.RawMessage
+		field           string
+	}{
+		{-1, 7, "expert", nil, "eventId"},
+		{42, -1, "expert", nil, "songId"},
+		{42, 7, strings.Repeat("x", 33), nil, "difficulty"},
+		{42, 7, "expert", json.RawMessage(`[]`), "goal"},
+		{42, 7, "expert", json.RawMessage(`null`), "goal"},
+		{42, 7, "expert", json.RawMessage(`{`), "goal"},
+	}
+	for _, tc := range cases {
+		_, err := svc.CreateDeckJob(ctx, binding.ID, tc.eventID, tc.songID, tc.difficulty, tc.goal)
+		var validation *ValidationError
+		if !errors.As(err, &validation) || validation.Field != tc.field {
+			t.Fatalf("case %+v: err=%v, want %s validation error", tc, err, tc.field)
+		}
+	}
+	if verifierCalls != 0 {
+		t.Fatalf("malformed deck request reached owner verifier %d times", verifierCalls)
+	}
+	if _, err := svc.CreateDeckJob(ctx, 0, -1, -1, "bad", json.RawMessage(`[]`)); !errors.Is(err, ErrProofRequired) {
+		t.Fatalf("invalid bindingID should still require proof, got %v", err)
+	}
+}
+
+func TestWorkerHTTPErrorBoundsUntrustedFields(t *testing.T) {
+	body := []byte(`{"error":{"code":"` + strings.Repeat("c", 500) +
+		`","message":"` + strings.Repeat("错", 1000) + `"}}`)
+	err := workerHTTPError(http.StatusBadRequest, body)
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) {
+		t.Fatalf("got %v", err)
+	}
+	if len(upstreamErr.Code) > 64 || len(upstreamErr.Message) > 512 {
+		t.Fatalf("unbounded worker error fields: code=%d message=%d", len(upstreamErr.Code), len(upstreamErr.Message))
+	}
+}
+
 func TestParsePlayerRejectsTrailingData(t *testing.T) {
 	raw := gzipRaw(t, []byte(`{"_player":{"_profileId":21111111111}} trailing`))
 	if _, _, err := parsePlayer(raw); !errors.Is(err, ErrSaveFormat) {
