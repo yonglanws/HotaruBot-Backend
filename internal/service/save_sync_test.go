@@ -212,6 +212,44 @@ func TestSaveVersionAutoRefreshesOnInventoryAndDeck(t *testing.T) {
 	}
 }
 
+func TestStaleInventoryDoesNotDoubleVerify(t *testing.T) {
+	const profileID = "21111111111"
+	firstGzip, firstDigest := saveArchive(t, "First", 101)
+	secondGzip, secondDigest := saveArchive(t, "Second", 202)
+	fake := &fakeProvider{saveGzip: firstGzip}
+	grant := fixtureGrant(profileID, "51")
+	grant.SaveVersion = firstDigest
+	var calls int
+	svc := newFixtureService(t, testConfig(t), fake, fixtureVerifierFunc(func(_ context.Context, subject model.SaveOwnerSubject) (model.SaveOwnerGrant, error) {
+		calls++
+		if subject != grant.Subject {
+			return model.SaveOwnerGrant{}, ErrProofRequired
+		}
+		return grant, nil
+	}))
+	ctx := WithRequestScope(t.Context(), fixtureScope)
+	binding, err := svc.CreateBinding(ctx, fixtureBot, fixtureSender, "tw", profileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ImportSave(ctx, binding.ID); err != nil {
+		t.Fatal(err)
+	}
+	calls = 0
+	fake.saveGzip = secondGzip
+	grant.SaveVersion = secondDigest
+	summary, err := svc.Inventory(ctx, binding.ID)
+	if err != nil || summary.SHA256 != secondDigest || summary.SnapshotVersion != 2 || fake.saveHits != 2 {
+		t.Fatalf("stale inventory refresh: %+v err=%v hits=%d", summary, err, fake.saveHits)
+	}
+	// authorizeSave + singleflight pre-download + singleflight post-download +
+	// readInventory's final snapshot check: four verifier calls, no duplicate
+	// pre-read verification.
+	if calls != 4 {
+		t.Fatalf("stale inventory verify-owner calls = %d, want 4", calls)
+	}
+}
+
 func TestSaveUploadedAtDoesNotInvalidateSnapshot(t *testing.T) {
 	const profileID = "21111111111"
 	firstGzip, firstDigest := saveArchive(t, "First", 101)

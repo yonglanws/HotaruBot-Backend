@@ -173,9 +173,9 @@ func (s *Service) Inventory(ctx context.Context, bindingID int64) (model.Invento
 		if err != nil {
 			return model.InventorySummary{}, err
 		}
-		if err := s.checkCurrentSnapshot(ctx, state.snapshot); err != nil {
-			return model.InventorySummary{}, err
-		}
+		// readInventory re-verifies the exact refreshed snapshot after reading
+		// its summary; checking here too only added a redundant verify-owner
+		// call to every stale inventory request.
 	}
 	if state.snapshot.Version == 0 {
 		return model.InventorySummary{}, store.ErrNotFound
