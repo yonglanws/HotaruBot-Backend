@@ -163,6 +163,7 @@ node --test "test/*.test.mjs"
 | `WORKER_JOB_GRACE_MS` | `15000` | 超过搜索预算后的硬终止宽限期（毫秒） |
 | `WORKER_MAX_BODY_BYTES` | `41943040` | 请求体大小上限（40 MiB；高于云端 32 MiB 存档上限，给信封与请求字段留余量） |
 | `WORKER_DOWNLOAD_TIMEOUT_MS` | `30000` | 启动下载引擎/数据集的超时（毫秒） |
+| `WORKER_INIT_TIMEOUT_MS` | `120000` | 单个 Worker 线程初始化的超时（毫秒）；超时会终止线程并调度重启，避免静默初始化永久卡住就绪状态 |
 | `LOG_LEVEL` | `info` | 日志级别（`debug` / `info` / `warn` / `error`） |
 | `OURNOTES_DECK_RUNTIME_URL` | `https://bdon.moe/ournotes-deck-engine/runtime.json` | ournotes-deck 引擎运行时清单；支持 `file://` |
 | `MUSIC_DATA_INTL` | `https://storage.bdon.moe/moenotes/music-data` | 国际服数据基址 |

@@ -58,5 +58,6 @@ export const config = {
   maxBodyBytes: intEnv("WORKER_MAX_BODY_BYTES", 40 << 20),
   jobGraceMs: intEnv("WORKER_JOB_GRACE_MS", 15_000),
   downloadTimeoutMs: intEnv("WORKER_DOWNLOAD_TIMEOUT_MS", 30_000),
+  initTimeoutMs: Math.max(1, intEnv("WORKER_INIT_TIMEOUT_MS", 120_000)),
   logLevel: (process.env.LOG_LEVEL || "info").toLowerCase(),
 };

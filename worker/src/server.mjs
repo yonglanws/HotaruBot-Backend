@@ -143,6 +143,7 @@ const pool = new Pool({
   jobGraceMs: config.jobGraceMs,
   maxQueue: config.maxQueue,
   maxQueueBytes: config.maxQueueBytes,
+  initTimeoutMs: config.initTimeoutMs,
 });
 
 const meta = {};

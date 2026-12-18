@@ -20,11 +20,13 @@ function datasetKeyOf(info) {
 }
 
 export class Pool {
-  constructor({ size, jobGraceMs, maxQueue, maxQueueBytes = Infinity }) {
+  constructor({ size, jobGraceMs, maxQueue, maxQueueBytes = Infinity, initTimeoutMs = 120_000 }) {
     this.size = size;
     this.jobGraceMs = jobGraceMs;
     this.maxQueue = maxQueue;
     this.maxQueueBytes = maxQueueBytes;
+    this.initTimeoutMs =
+      Number.isFinite(initTimeoutMs) && initTimeoutMs > 0 ? Math.trunc(initTimeoutMs) : 120_000;
     this.queuedBytes = 0;
     this.activeBytes = 0;
     this.reservedBytes = 0;
@@ -59,6 +61,7 @@ export class Pool {
       generation: 0,
       job: null,
       timer: null,
+      initTimer: null,
       restartTimer: null,
       info: null,
       datasetKey: null,
@@ -93,6 +96,15 @@ export class Pool {
       return;
     }
     slot.worker = worker;
+    this.clearInitTimer(slot);
+    slot.initTimer = setTimeout(() => {
+      slot.initTimer = null;
+      if (slot.generation !== generation || slot.dead || slot.ready || slot.worker !== worker) {
+        return;
+      }
+      this.onInitTimeout(slot);
+    }, this.initTimeoutMs);
+    slot.initTimer.unref?.();
     worker.on("message", (message) => {
       if (slot.generation !== generation || slot.dead) return;
       this.onMessage(slot, message);
@@ -120,7 +132,14 @@ export class Pool {
     else this.rejectReady(new PoolError("unavailable", failureMessage));
   }
 
+  clearInitTimer(slot) {
+    if (!slot.initTimer) return;
+    clearTimeout(slot.initTimer);
+    slot.initTimer = null;
+  }
+
   terminateSlotWorker(slot) {
+    this.clearInitTimer(slot);
     const worker = slot.worker;
     slot.worker = null;
     return this.terminateWorker(worker);
@@ -155,6 +174,7 @@ export class Pool {
 
   onMessage(slot, message) {
     if (message?.type === "ready") {
+      this.clearInitTimer(slot);
       slot.ready = true;
       slot.info = message;
       slot.failures = 0;
@@ -231,6 +251,31 @@ export class Pool {
       if (slot.stale && !slot.dead) this.recycleStaleSlot(slot);
       this.pump();
     }
+  }
+
+  onInitTimeout(slot) {
+    const message = `worker initialization timed out after ${this.initTimeoutMs} ms`;
+    slot.ready = false;
+    slot.dead = true;
+    slot.stale = false;
+    slot.fatal = message;
+    slot.fatalInit = true;
+    slot.info = null;
+    slot.datasetKey = null;
+    this.terminateSlotWorker(slot);
+    slot.failures += 1;
+    if (!slot.initialSettled) {
+      this.markInitialSettled(slot);
+      this.settleInitialReady(message);
+      if (!this.slots.some((entry) => this.isServing(entry))) {
+        this.rejectQueued(new PoolError("unavailable", message));
+      }
+    }
+    if (slot.failures <= 3) this.scheduleRestart(slot);
+    else if (!this.slots.some((entry) => entry.dead && entry.restartTimer)) {
+      this.settleInitialReady(message);
+    }
+    this.pump();
   }
 
   onWorkerFailure(slot, error) {
@@ -562,6 +607,7 @@ export class Pool {
           slot.stale = false;
           slot.info = null;
           slot.datasetKey = null;
+          this.clearInitTimer(slot);
           if (slot.restartTimer) {
             clearTimeout(slot.restartTimer);
             slot.restartTimer = null;
