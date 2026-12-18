@@ -115,6 +115,16 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("%s must be a non-negative duration (got %q)", key, raw)
 		}
 	}
+	for _, key := range intEnvKeys {
+		raw := env(key, "")
+		if raw == "" {
+			continue
+		}
+		value, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || int64(int(value)) != value {
+			return Config{}, fmt.Errorf("%s must be an integer (got %q)", key, raw)
+		}
+	}
 
 	cfg := Config{
 		ListenAddr:                    env("LISTEN_ADDR", ":8081"),
@@ -328,6 +338,11 @@ var durationEnvKeys = []string{
 	"RANKING_CLIENT_TIMEOUT", "RANKING_CACHE_TTL_LINE", "RANKING_CACHE_TTL_HISTORY",
 	"RANKING_CACHE_TTL_PREDICT", "RANKING_CACHE_TTL_EVENTS",
 	"OWNER_VERIFIER_TIMEOUT", "BINDING_LINK_COOLDOWN", "DECK_JOB_TTL",
+}
+
+var intEnvKeys = []string{
+	"UPSTREAM_MAX_CONCURRENCY", "MAX_BINDINGS_PER_REGION",
+	"DECK_MAX_CONCURRENT", "DECK_QUEUE_SIZE", "DECK_MAX_PENDING_PER_USER", "DECK_JOB_KEEP",
 }
 
 func parseDurationValue(raw string) (time.Duration, error) {

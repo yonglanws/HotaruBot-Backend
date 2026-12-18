@@ -171,6 +171,30 @@ func TestDurationConfigRejectsInvalidValues(t *testing.T) {
 	}
 }
 
+func TestIntConfigRejectsInvalidValues(t *testing.T) {
+	for _, test := range []struct {
+		key, value string
+	}{
+		{"UPSTREAM_MAX_CONCURRENCY", "abc"},
+		{"DECK_MAX_CONCURRENT", "1.5"},
+		{"DECK_QUEUE_SIZE", "999999999999999999999"},
+		{"MAX_BINDINGS_PER_REGION", " 12x"},
+	} {
+		t.Run(test.key+"_"+test.value, func(t *testing.T) {
+			baseEnv(t)
+			t.Setenv(test.key, test.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected invalid %s=%q to fail startup", test.key, test.value)
+			}
+		})
+	}
+	baseEnv(t)
+	t.Setenv("DECK_QUEUE_SIZE", "0")
+	if cfg, err := Load(); err != nil || cfg.DeckQueueSize != 0 {
+		t.Fatalf("explicit zero queue size should remain accepted: cfg=%v err=%v", cfg.DeckQueueSize, err)
+	}
+}
+
 func TestArenaLookupConfig(t *testing.T) {
 	baseEnv(t)
 	cfg, err := Load()

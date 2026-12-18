@@ -74,6 +74,8 @@ cp .env.example .env
 | | `DECK_MAX_PENDING_PER_USER` | 单个发送者允许同时处于 `queued`/`running` 的组卡任务上限（默认 `4`）；超出返回 `429 deck_user_limit` |
 | | `DECK_JOB_TTL` / `DECK_JOB_KEEP` | 旧组卡任务清理周期与每绑定保留条数（默认 `168h` / `20`；负数会阻止启动） |
 
+> 配置解析采用 fail-fast：所有时长变量必须是非负 duration（或纯秒数），`UPSTREAM_MAX_CONCURRENCY`、`MAX_BINDINGS_PER_REGION`、`DECK_MAX_CONCURRENT`、`DECK_QUEUE_SIZE`、`DECK_MAX_PENDING_PER_USER`、`DECK_JOB_KEEP` 必须是整数；格式错误或溢出会阻止启动，而不是静默回退默认值。
+
 调整挂载目录权限并启动：
 
 ```bash
