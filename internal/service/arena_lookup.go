@@ -197,7 +197,7 @@ func (s *Service) ArenaPlayer(ctx context.Context, region string, seasonID, band
 		}
 		searchRaw, err := s.arenaLookup.ArenaPlayer(ctx, r, seasonID, bandID, id)
 		if err != nil {
-			return nil, err
+			return nil, publicArenaLookupError(err)
 		}
 		var search haneokaSearchEnvelope
 		if err := json.Unmarshal(searchRaw, &search); err != nil {
@@ -229,7 +229,7 @@ func (s *Service) ArenaPlayer(ctx context.Context, region string, seasonID, band
 		}
 		windowRaw, err := s.arenaLookup.ArenaRankingWindow(ctx, r, seasonID, bandID, start)
 		if err != nil {
-			return nil, err
+			return nil, publicArenaLookupError(err)
 		}
 		var board haneokaWindowEnvelope
 		if err := json.Unmarshal(windowRaw, &board); err != nil {
@@ -357,6 +357,34 @@ func normalizeArenaEntry(row haneokaRow, position int64, selfID string) ArenaPla
 		})
 	}
 	return entry
+}
+
+// publicArenaLookupError keeps the public machine code/status/retry hint but
+// replaces any upstream-supplied message with a fixed public string. The Arena
+// lookup contract never forwards upstream error text to callers.
+func publicArenaLookupError(err error) error {
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) {
+		return err
+	}
+	sanitized := *upstreamErr
+	switch sanitized.Code {
+	case "arena_player_not_found":
+		sanitized.Message = "该玩家未在当前激奏榜单上榜"
+	case "arena_lookup_disabled":
+		sanitized.Message = "arena player lookup is not configured"
+	case "arena_lookup_unavailable":
+		sanitized.Message = "arena lookup is temporarily unavailable"
+	case "arena_lookup_timeout":
+		sanitized.Message = "arena lookup timed out"
+	case "arena_lookup_rate_limited":
+		sanitized.Message = "arena lookup is rate limited"
+	case "arena_lookup_invalid_response":
+		sanitized.Message = "arena lookup returned an unexpected response"
+	default:
+		sanitized.Message = "arena lookup failed"
+	}
+	return &sanitized
 }
 
 func arenaLookupBadResponse() error {

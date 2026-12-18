@@ -66,25 +66,18 @@ func (h *Haneoka) get(ctx context.Context, path string, query url.Values) ([]byt
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, &Error{Status: 0, Code: "arena_lookup_unreachable", Message: "arena lookup request failed", Upstream: "haneoka"}
+		return nil, arenaLookupUnavailable()
 	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("User-Agent", "HotaruBot-OurNotes/1.0")
 	response, err := h.client.Do(request)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return nil, localError("haneoka", context.Canceled, true)
-		}
-		var netErr net.Error
-		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
-			return nil, &Error{Status: http.StatusGatewayTimeout, Code: "arena_lookup_timeout", Message: "arena lookup timed out", Upstream: "haneoka"}
-		}
-		return nil, &Error{Status: 0, Code: "arena_lookup_unreachable", Message: "arena lookup is unreachable", Upstream: "haneoka"}
+		return nil, haneokaTransportError(ctx, err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	payload, readErr := io.ReadAll(io.LimitReader(response.Body, h.maxBody+1))
 	if readErr != nil {
-		return nil, &Error{Status: 0, Code: "arena_lookup_unreachable", Message: "arena lookup read failed", Upstream: "haneoka"}
+		return nil, haneokaTransportError(ctx, readErr)
 	}
 	if int64(len(payload)) > h.maxBody {
 		return nil, &Error{Status: http.StatusBadGateway, Code: "arena_lookup_response_too_large", Message: "arena lookup response is too large", Upstream: "haneoka"}
@@ -93,6 +86,21 @@ func (h *Haneoka) get(ctx context.Context, path string, query url.Values) ([]byt
 		return payload, nil
 	}
 	return nil, haneokaHTTPError(response, payload)
+}
+
+func arenaLookupUnavailable() *Error {
+	return &Error{Status: http.StatusServiceUnavailable, Code: "arena_lookup_unavailable", Message: "arena lookup is temporarily unavailable", Upstream: "haneoka"}
+}
+
+func haneokaTransportError(ctx context.Context, err error) *Error {
+	if errors.Is(err, context.Canceled) {
+		return localError("haneoka", context.Canceled, ctx.Err() == context.Canceled)
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return &Error{Status: http.StatusGatewayTimeout, Code: "arena_lookup_timeout", Message: "arena lookup timed out", Upstream: "haneoka"}
+	}
+	return arenaLookupUnavailable()
 }
 
 func haneokaHTTPError(response *http.Response, payload []byte) *Error {
@@ -114,7 +122,7 @@ func haneokaHTTPError(response *http.Response, payload []byte) *Error {
 	case http.StatusTooManyRequests:
 		return &Error{Status: http.StatusTooManyRequests, Code: "arena_lookup_rate_limited", Message: "arena lookup is rate limited", RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")), Upstream: "haneoka"}
 	case http.StatusServiceUnavailable:
-		return &Error{Status: http.StatusServiceUnavailable, Code: "arena_lookup_unavailable", Message: "arena lookup is temporarily unavailable", Upstream: "haneoka"}
+		return arenaLookupUnavailable()
 	default:
 		code := "arena_lookup_failed"
 		if kind == "invalid_request" {

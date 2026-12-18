@@ -158,6 +158,13 @@ func TestArenaPlayerEndpointErrors(t *testing.T) {
 	}
 
 	lookup.search = arenaPlayerFixture().search
+	lookup.err = &upstream.Error{Status: http.StatusServiceUnavailable, Code: "arena_lookup_unavailable", Message: "internal detail", Upstream: "haneoka"}
+	serverUnavailable, cfg4 := newArenaPlayerServer(t, lookup)
+	resp, raw = request(t, serverUnavailable.Client(), http.MethodGet, serverUnavailable.URL+"/v1/arena/tw/2/player/21111111111?bandId=1", cfg4.APIKey, nil)
+	if resp.StatusCode != http.StatusServiceUnavailable || !bytes.Contains(raw, []byte(`arena_lookup_unavailable`)) || bytes.Contains(raw, []byte("internal detail")) {
+		t.Fatalf("unavailable status=%d body=%s", resp.StatusCode, raw)
+	}
+
 	lookup.window = `{"region":"tw","seasonId":"2","bandId":"1","start":5,"rows":[]}`
 	lookup.err = nil
 	server2, cfg3 := newArenaPlayerServer(t, lookup)

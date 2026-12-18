@@ -84,3 +84,32 @@ func TestHaneokaDisabled(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestHaneokaTransportFailuresMapToUnavailableOrTimeout(t *testing.T) {
+	t.Run("unreachable", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+		url := server.URL
+		server.Close()
+		client := NewHaneoka(url, time.Second)
+		_, err := client.ArenaPlayer(context.Background(), "tw", 2, 1, "21111111111")
+		var upstreamErr *Error
+		if !errors.As(err, &upstreamErr) || upstreamErr.Status != http.StatusServiceUnavailable || upstreamErr.Code != "arena_lookup_unavailable" {
+			t.Fatalf("got %v", err)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		release := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			<-release
+		}))
+		defer server.Close()
+		defer close(release)
+		client := NewHaneoka(server.URL, 50*time.Millisecond)
+		_, err := client.ArenaPlayer(context.Background(), "tw", 2, 1, "21111111111")
+		var upstreamErr *Error
+		if !errors.As(err, &upstreamErr) || upstreamErr.Status != http.StatusGatewayTimeout || upstreamErr.Code != "arena_lookup_timeout" {
+			t.Fatalf("got %v", err)
+		}
+	})
+}
