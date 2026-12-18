@@ -24,7 +24,7 @@ const maxRequestBytes = 1 << 20
 const (
 	// A history window is bounded so coverage arithmetic and SQLite range
 	// scans stay predictable; 400 days matches the planned hourly retention.
-	maxHistoryWindowSeconds = 400 * 24 * 60 * 60
+	maxHistoryWindowSeconds  = 400 * 24 * 60 * 60
 	historyPointLimitPerRank = 5000
 	maxHistoryPoints         = 20000
 )
@@ -375,30 +375,44 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	samples, err := s.store.SamplesRange(r.Context(), region, eventID, ranks, from, to)
+	pointLimit := historyPointLimit(len(ranks))
+	counts, err := s.store.HistoryCounts(r.Context(), region, eventID, ranks, from, to, width)
 	if err != nil {
 		writeServerError(w, r, err)
 		return
 	}
-	byRank := make(map[int][]HistoryPoint, len(ranks))
-	if step == "raw" {
-		for _, sample := range samples {
-			byRank[sample.Rank] = append(byRank[sample.Rank], HistoryPoint{T: sample.SampledAt, Score: sample.Score})
+	streams := make(map[int]*historyStream, len(ranks))
+	for _, rank := range ranks {
+		total := counts[rank]
+		stride := 1
+		if total > pointLimit {
+			stride = (total + pointLimit - 1) / pointLimit
 		}
-	} else {
-		byRank = bucketize(samples, width)
+		streams[rank] = &historyStream{stride: stride, limit: pointLimit}
+	}
+	if err := s.store.StreamSamplesRange(r.Context(), region, eventID, ranks, from, to,
+		func(sample Sample) error {
+			stream := streams[sample.Rank]
+			if stream == nil {
+				return nil
+			}
+			stream.add(sample, width)
+			return nil
+		}); err != nil {
+		writeServerError(w, r, err)
+		return
 	}
 	response := HistoryResponse{Region: region, EventID: eventID, Step: step, From: from, To: to}
 	response.Series = make([]HistorySeries, 0, len(ranks))
-	pointLimit := historyPointLimit(len(ranks))
 	for _, rank := range ranks {
-		points := byRank[rank]
+		stream := streams[rank]
+		points := stream.finish()
 		if points == nil {
 			points = []HistoryPoint{}
 		}
-		var downsampled bool
-		points, downsampled = downsample(points, pointLimit)
-		response.Downsampled = response.Downsampled || downsampled
+		if stream.downsampled {
+			response.Downsampled = true
+		}
 		response.Series = append(response.Series, HistorySeries{Rank: rank, Points: points})
 	}
 
@@ -692,6 +706,75 @@ func bucketize(samples []Sample, width int64) map[int][]HistoryPoint {
 		out[sample.Rank] = append(points, HistoryPoint{T: bucket, Score: sample.Score})
 	}
 	return out
+}
+
+// historyStream incrementally applies the same bucketization and equal-stride
+// downsampling as bucketize/downsample while rows are streamed from SQLite.
+// It retains at most one selected point per stride plus the final point.
+type historyStream struct {
+	stride      int
+	limit       int
+	count       int
+	points      []HistoryPoint
+	haveLast    bool
+	last        HistoryPoint
+	haveCurrent bool
+	bucket      int64
+	bucketScore int64
+	downsampled bool
+}
+
+func (s *historyStream) add(sample Sample, width int64) {
+	if width <= 0 {
+		point := HistoryPoint{T: sample.SampledAt, Score: sample.Score}
+		s.emit(point)
+		s.last, s.haveLast = point, true
+		return
+	}
+	bucket := sample.SampledAt - sample.SampledAt%width
+	if !s.haveCurrent {
+		s.haveCurrent = true
+		s.bucket, s.bucketScore = bucket, sample.Score
+		return
+	}
+	if bucket == s.bucket {
+		s.bucketScore = sample.Score
+		return
+	}
+	s.flushBucket()
+	s.bucket, s.bucketScore = bucket, sample.Score
+}
+
+func (s *historyStream) flushBucket() {
+	point := HistoryPoint{T: s.bucket, Score: s.bucketScore}
+	s.emit(point)
+	s.last, s.haveLast = point, true
+}
+
+func (s *historyStream) emit(point HistoryPoint) {
+	if s.count%s.stride == 0 {
+		s.points = append(s.points, point)
+	}
+	s.count++
+}
+
+func (s *historyStream) finish() []HistoryPoint {
+	if s.haveCurrent {
+		s.flushBucket()
+		s.haveCurrent = false
+	}
+	if s.count > 0 && (s.count-1)%s.stride != 0 {
+		if len(s.points) == 0 {
+			s.points = append(s.points, s.last)
+		} else {
+			s.points[len(s.points)-1] = s.last
+		}
+	}
+	// More points than the per-rank cap means downsampling was applied.
+	if s.limit > 0 && s.count > s.limit {
+		s.downsampled = true
+	}
+	return s.points
 }
 
 // downsample keeps at most limit points and always keeps the newest one.

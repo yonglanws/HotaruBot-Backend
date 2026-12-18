@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -471,6 +472,104 @@ func TestBucketedHistoryIsAlsoDownsampled(t *testing.T) {
 	}
 	if total == 0 || total > maxHistoryPoints {
 		t.Fatalf("total history points = %d, want within (0, %d]", total, maxHistoryPoints)
+	}
+}
+
+func TestHistoryStreamMatchesLegacyDownsample(t *testing.T) {
+	base := int64(1_800_000_000)
+	for _, width := range []int64{0, 300, 3600, 86400} {
+		for _, count := range []int{0, 1, 5, 199, 200, 201, 401, 1001} {
+			for _, limit := range []int{1, 3, 200, 5000} {
+				samples := make([]Sample, 0, count)
+				for i := 0; i < count; i++ {
+					samples = append(samples, Sample{
+						Region: "tw", EventID: 42, Rank: 1,
+						Score: int64(i*2 + 1), SampledAt: base + int64(i)*60,
+					})
+				}
+				var legacy []HistoryPoint
+				if width <= 0 {
+					for _, sample := range samples {
+						legacy = append(legacy, HistoryPoint{T: sample.SampledAt, Score: sample.Score})
+					}
+				} else {
+					legacy = bucketize(samples, width)[1]
+				}
+				expected, expectedDownsampled := downsample(legacy, limit)
+				if expected == nil {
+					expected = []HistoryPoint{}
+				}
+				stride := 1
+				if len(legacy) > limit {
+					stride = (len(legacy) + limit - 1) / limit
+				}
+				stream := &historyStream{stride: stride, limit: limit}
+				for _, sample := range samples {
+					stream.add(sample, width)
+				}
+				got := stream.finish()
+				if got == nil {
+					got = []HistoryPoint{}
+				}
+				if !reflect.DeepEqual(got, expected) || stream.downsampled != expectedDownsampled {
+					t.Fatalf("width=%d count=%d limit=%d: got=%v ds=%t want=%v ds=%t",
+						width, count, limit, got, stream.downsampled, expected, expectedDownsampled)
+				}
+			}
+		}
+	}
+}
+
+func TestHistoryRawDownsamplesManyRanksAndKeepsNewest(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	ctx := context.Background()
+	base := clock.Unix()
+	const ranks = 100 // historyPointLimit(100) = 200
+	samples := make([]Sample, 0, 201)
+	for i := 0; i < 201; i++ {
+		samples = append(samples, Sample{
+			Region: "tw", EventID: 42, Rank: 1, Score: int64(1000 + i),
+			SampledAt: base + int64(i), Source: "gateway",
+		})
+	}
+	if _, err := store.InsertSamples(ctx, samples); err != nil {
+		t.Fatal(err)
+	}
+	rankList := make([]string, ranks)
+	for i := range rankList {
+		rankList[i] = strconv.Itoa(i + 1)
+	}
+	path := "/v1/events/tw/42/history?ranks=" + strings.Join(rankList, ",") +
+		"&step=raw&from=" + strconv.FormatInt(base, 10) + "&to=" + strconv.FormatInt(base+200, 10)
+	rec := request(t, testServer(t, store, clock).Handler(), http.MethodGet, path, "", "api-key")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("history status %d: %s", rec.Code, rec.Body.String())
+	}
+	var response HistoryResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.Downsampled {
+		t.Fatal("raw history over the per-rank cap was not marked downsampled")
+	}
+	if len(response.Series) != ranks {
+		t.Fatalf("series = %d, want %d", len(response.Series), ranks)
+	}
+	points := response.Series[0].Points
+	if len(points) != 101 {
+		t.Fatalf("points = %d, want 101 (stride 2 over 201 samples)", len(points))
+	}
+	if points[0].T != base || points[0].Score != 1000 {
+		t.Fatalf("first point = %+v", points[0])
+	}
+	if points[len(points)-1].T != base+200 || points[len(points)-1].Score != 1200 {
+		t.Fatalf("newest point = %+v", points[len(points)-1])
+	}
+	for i := 1; i < len(points)-1; i++ {
+		if points[i].T != base+int64(i*2) {
+			t.Fatalf("point %d = %+v, want stride 2", i, points[i])
+		}
 	}
 }
 

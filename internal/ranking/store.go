@@ -564,6 +564,80 @@ func (s *Store) SamplesRange(ctx context.Context, region string, eventID int64, 
 	return out, rows.Err()
 }
 
+// HistoryCounts returns the number of raw samples (width <= 0) or distinct
+// bucket timestamps (width > 0) per requested rank inside [from, to]. It lets
+// the history endpoint choose a downsample stride before streaming rows, so a
+// long window never has to be materialized as a large Go slice.
+func (s *Store) HistoryCounts(ctx context.Context, region string, eventID int64, ranks []int, from, to, width int64) (map[int]int, error) {
+	out := make(map[int]int, len(ranks))
+	if len(ranks) == 0 {
+		return out, nil
+	}
+	args := make([]any, 0, len(ranks)+5)
+	countExpr := `COUNT(*)`
+	if width > 0 {
+		countExpr = `COUNT(DISTINCT sampled_at - (sampled_at % ?))`
+		args = append(args, width)
+	}
+	args = append(args, region, eventID)
+	for _, rank := range ranks {
+		args = append(args, rank)
+	}
+	args = append(args, from, to)
+	query := `SELECT rank, ` + countExpr + ` FROM ranking_samples
+	WHERE region = ? AND event_id = ? AND rank IN (` + placeholders(len(ranks)) + `)
+	  AND sampled_at >= ? AND sampled_at <= ?
+	GROUP BY rank`
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var rank, count int
+		if err := rows.Scan(&rank, &count); err != nil {
+			return nil, err
+		}
+		out[rank] = count
+	}
+	return out, rows.Err()
+}
+
+// StreamSamplesRange visits samples for the requested ranks inside [from, to]
+// in (rank, sampled_at) order without retaining the full result in memory.
+func (s *Store) StreamSamplesRange(ctx context.Context, region string, eventID int64, ranks []int, from, to int64, visit func(Sample) error) error {
+	if len(ranks) == 0 {
+		return nil
+	}
+	args := make([]any, 0, len(ranks)+4)
+	args = append(args, region, eventID)
+	for _, rank := range ranks {
+		args = append(args, rank)
+	}
+	args = append(args, from, to)
+	query := `SELECT rank, score, sampled_at FROM ranking_samples
+	WHERE region = ? AND event_id = ? AND rank IN (` + placeholders(len(ranks)) + `)
+	  AND sampled_at >= ? AND sampled_at <= ?
+	ORDER BY rank, sampled_at`
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var sample Sample
+		sample.Region = region
+		sample.EventID = eventID
+		if err := rows.Scan(&sample.Rank, &sample.Score, &sample.SampledAt); err != nil {
+			return err
+		}
+		if err := visit(sample); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 // InsertPollLog records one sampling attempt.
 func (s *Store) InsertPollLog(ctx context.Context, log PollLog) error {
 	_, err := s.writeDB.ExecContext(ctx, `INSERT INTO ranking_poll_log
