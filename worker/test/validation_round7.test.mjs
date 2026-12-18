@@ -126,6 +126,33 @@ test("seedJson rejects non-string values and accepts null", () => {
   assert.equal(request({ kind: "score", seedJson: '{"seed":1}' }).seedJson, '{"seed":1}');
 });
 
+test("Gekisou justFraction participates in the total fraction bound", () => {
+  assert.throws(
+    () =>
+      request({
+        kind: "battle",
+        play: { greatFraction: 0.5, justFraction: 0.9 },
+      }),
+    (error) =>
+      error instanceof AdapterError &&
+      error.code === "invalid_request" &&
+      error.field === "goal.play"
+  );
+  const valid = request({
+    kind: "battle",
+    play: { greatFraction: 0.5, justFraction: 0.5 },
+  });
+  assert.deepEqual(valid.request.goal.play, {
+    greatFraction: 0.5,
+    justFraction: 0.5,
+  });
+  const derived = request({
+    kind: "battle",
+    play: { greatFraction: 0.25 },
+  });
+  assert.deepEqual(derived.request.goal.play, { greatFraction: 0.25 });
+});
+
 test("card metadata drops overflowing scalar ids and values instead of emitting Infinity", () => {
   const hugeDigits = "9".repeat(400);
   const meta = buildCardMeta(

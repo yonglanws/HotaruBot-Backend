@@ -830,6 +830,22 @@ export async function loadDataset(line, config) {
   ) {
     throw new RuntimeError("format", `${line}: deck data lacks master/charts`);
   }
+  for (const [name, table] of Object.entries(data.master)) {
+    if (
+      !table ||
+      typeof table !== "object" ||
+      Array.isArray(table) ||
+      !Array.isArray(table.columns) ||
+      !table.columns.every((column) => typeof column === "string") ||
+      !Array.isArray(table.rows) ||
+      !table.rows.every((row) => Array.isArray(row))
+    ) {
+      throw new RuntimeError(
+        "format",
+        `${line}: master.${name} must have string columns and array rows`
+      );
+    }
+  }
   log(config, "info", "deck data loaded", {
     line,
     region: data.provenance?.region,

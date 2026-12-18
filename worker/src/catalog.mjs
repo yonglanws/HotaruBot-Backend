@@ -3,9 +3,12 @@ const DIFFICULTIES = ["easy", "normal", "hard", "expert"];
 function tableRows(data, name) {
   const table = data.master?.[name];
   if (!table || !Array.isArray(table.columns) || !Array.isArray(table.rows)) return [];
-  return table.rows.map((row) =>
-    Object.fromEntries(table.columns.map((column, index) => [column.replace(/^_/, ""), row[index]]))
-  );
+  const columns = table.columns
+    .map((column, index) => [column, index])
+    .filter(([column]) => typeof column === "string");
+  return table.rows
+    .filter((row) => Array.isArray(row))
+    .map((row) => Object.fromEntries(columns.map(([column, index]) => [column.replace(/^_/, ""), row[index]])));
 }
 
 function levelTable(data, name) {

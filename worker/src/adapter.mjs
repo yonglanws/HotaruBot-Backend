@@ -517,10 +517,13 @@ function parsePlay(goalInput, venue) {
   const good = fractions.goodFraction ?? 0;
   const bad = fractions.badFraction ?? 0;
   const miss = fractions.missFraction ?? 0;
-  if (great + good + bad + miss > 1 + 1e-9) {
+  const explicitJust = fractions.justFraction ?? 0;
+  if (great + good + bad + miss + (gekisou ? explicitJust : 0) > 1 + 1e-9) {
     throw new AdapterError(
       "invalid_request",
-      "greatFraction + goodFraction + badFraction + missFraction must not exceed 1",
+      gekisou
+        ? "greatFraction + goodFraction + badFraction + missFraction + justFraction must not exceed 1"
+        : "greatFraction + goodFraction + badFraction + missFraction must not exceed 1",
       "goal.play"
     );
   }

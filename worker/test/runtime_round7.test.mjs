@@ -203,6 +203,70 @@ test("malformed nullable JSON produces format errors instead of TypeError", asyn
   await assert.rejects(() => loadMusicMeta("intl", makeConfig(songsNullDir)), isFormat);
 });
 
+test("hashed deck data with malformed master tables fails with format error", async (t) => {
+  const root = await tempDir(t);
+  const malformed = [
+    { MasterEvent: { columns: [1], rows: [] } },
+    { MasterEvent: { columns: ["_id"], rows: [null] } },
+    { MasterEvent: { columns: ["_id"], rows: ["row"] } },
+    { MasterEvent: { columns: "columns", rows: [] } },
+    { MasterEvent: null },
+  ];
+  for (const [index, master] of malformed.entries()) {
+    const dir = path.join(root, `malformed-${index}`);
+    await fs.mkdir(path.join(dir, "replay"), { recursive: true });
+    const deck = Buffer.from(
+      JSON.stringify({
+        format: "nnnotes.deck-data/1",
+        provenance: { region: "tw" },
+        master,
+        charts: [],
+      })
+    );
+    const manifest = Buffer.from(
+      JSON.stringify({
+        format: "nnnotes.replay-manifest/1",
+        deckData: {
+          format: "nnnotes.deck-data/1",
+          url: "deck-data.json",
+          sha256: hash(deck),
+          bytes: deck.length,
+        },
+      })
+    );
+    await fs.writeFile(path.join(dir, "replay", "deck-data.json"), deck);
+    await fs.writeFile(path.join(dir, "replay", "manifest.json"), manifest);
+    await fs.writeFile(
+      path.join(dir, "build.json"),
+      JSON.stringify({
+        format: "moenotes.music-data-build/1",
+        replay: {
+          format: "nnnotes.replay-manifest/1",
+          manifestUrl: "replay/manifest.json",
+          sha256: hash(manifest),
+        },
+      })
+    );
+    await assert.rejects(
+      () =>
+        loadDataset("intl", {
+          dataDir: path.join(root, `cache-${index}`),
+          musicData: {
+            intl: `${pathToFileURL(dir).href}/`,
+            jp: `${pathToFileURL(dir).href}/`,
+          },
+          downloadTimeoutMs: 5_000,
+          logLevel: "error",
+        }),
+      (error) =>
+        error instanceof RuntimeError &&
+        error.code === "format" &&
+        /master\.MasterEvent/.test(error.message),
+      JSON.stringify(master)
+    );
+  }
+});
+
 test("missing redirect Location fails immediately without retries", async (t) => {
   let requests = 0;
   const server = http.createServer((_req, res) => {

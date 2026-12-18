@@ -218,7 +218,7 @@ export class Pool {
         this.terminateSlotWorker(slot);
         this.markInitialSettled(slot);
         this.settleInitialReady(fatalMessage);
-        if (!this.slots.some((entry) => this.isServing(entry))) {
+        if (!this.slots.some((entry) => !entry.dead)) {
           this.rejectQueued(new PoolError("unavailable", fatalMessage));
         }
         slot.failures += 1;
@@ -255,6 +255,17 @@ export class Pool {
 
   onInitTimeout(slot) {
     const message = `worker initialization timed out after ${this.initTimeoutMs} ms`;
+    if (slot.initialSettled) {
+      // A slot respawned after startup (recycle or job timeout) is governed by
+      // the same fail-fast rules as a post-ready fatal error: surface queued
+      // failures immediately when no slot can still become ready, and keep the
+      // bounded restart budget.
+      this.onSlotFailure(slot, new Error(message), {
+        rejectCode: "worker_failed",
+        fatalInit: true,
+      });
+      return;
+    }
     slot.ready = false;
     slot.dead = true;
     slot.stale = false;
@@ -264,12 +275,10 @@ export class Pool {
     slot.datasetKey = null;
     this.terminateSlotWorker(slot);
     slot.failures += 1;
-    if (!slot.initialSettled) {
-      this.markInitialSettled(slot);
-      this.settleInitialReady(message);
-      if (!this.slots.some((entry) => this.isServing(entry))) {
-        this.rejectQueued(new PoolError("unavailable", message));
-      }
+    this.markInitialSettled(slot);
+    this.settleInitialReady(message);
+    if (!this.slots.some((entry) => !entry.dead)) {
+      this.rejectQueued(new PoolError("unavailable", message));
     }
     if (slot.failures <= 3) this.scheduleRestart(slot);
     else if (!this.slots.some((entry) => entry.dead && entry.restartTimer)) {
@@ -304,7 +313,7 @@ export class Pool {
       this.markInitialSettled(slot);
       this.settleInitialReady(slot.fatal || "no ournotes-deck worker thread is available");
     }
-    if (fatalInit && !this.slots.some((entry) => this.isServing(entry))) {
+    if (fatalInit && !this.slots.some((entry) => !entry.dead)) {
       this.rejectQueued(new PoolError("unavailable", slot.fatal));
     }
     if (this.slots.every((entry) => entry.dead && !entry.restartTimer)) {
