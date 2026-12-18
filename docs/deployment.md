@@ -144,14 +144,17 @@ RANKING_CACHE_TTL_EVENTS=300s
 本机无 Docker 运行 Go 服务与 Worker：
 
 ```bash
-# 启动 cloud
+# 启动 cloud（CLOUD_API_KEY 必填；仅本地开发可显式用 ALLOW_DEV_API_KEY=1 允许开发回退密钥）
 export GOTOOLCHAIN=local
+export CLOUD_API_KEY=change-me-local
 ./.toolchain/go/bin/go.exe run ./cmd/ournotes-cloud
 
 # 启动 worker（另一终端）
 cd worker
 WORKER_TOKEN=dev-token DATA_DIR=./data node src/server.mjs
 ```
+
+> `OWNER_VERIFIER_MODE` 默认 `disabled`（私聊读取/组卡私有接口会拒绝）；本地调试存档相关接口时需显式设置 `OWNER_VERIFIER_MODE=mock OWNER_VERIFIER_MOCK_VERIFIED=1`，mock 仅限本地测试。生产环境禁止 `ALLOW_DEV_API_KEY=1` 与 mock 核验。
 
 运行全量检查与前后端联合契约验证：
 
