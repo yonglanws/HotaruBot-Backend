@@ -42,6 +42,7 @@ ournotes-cloud ──POST /v1/recommend──▶ ournotes-deck worker (Node.js +
 - **`goal.kind` 支持**：`eventPoints`（默认）、`eventItems`、`eventPointsSkip`、`score`、`skipScore`、`power`、`battle`、`mission`、`challenge`、`challengePoints`（`cp`）、`challengeSkip`。
 - **常用可选参数**：`aggregation`（`expected` / `maximum`）、`metric`、`timeLimitMs`（1000–120000）、`consumption`、`k`、`vipRank`、`accuracy` / `play`（含 `missEvery` / `frameRate` / `cumulativeTiming`）、`leader`、`includeMembers` / `excludeMembers`、`includeSnaps` / `excludeSnaps`、`noSnaps`、`bindings`、`minMissionMembers`、`musicIds` / `multiSong`、`room`、`rank` / `ranks`、`challengeMusicId`。
 - **协议适配要点**：
+  - 请求体读取受 `WORKER_REQUEST_TIMEOUT_MS`（默认 30 秒）总时限约束；超时返回 `408 request_timeout`、关闭连接并释放预占的队列与字节预算，防止慢速上传长期占用容量。
   - 账号信封 `coverage` 只包含 ournotes-deck 要求的七个键（含 `_player._bandItems`，不含旧的 `_player._memory` 汇总键）。
   - `challengeLive` / `challengeSkip` 只发送 `challengeMusicId`，不再同时发送 `musicId`（引擎将其视为互斥）；`challengeMusicId`/挑战跳过与 `goal.musicIds` 同时出现时直接返回 `invalid_request`，不会静默丢弃曲目。
   - `goal.play`：带 `missEvery` 时发送 `kind: "pattern"`（显式 `greatFraction` / `justFraction` / `missEvery`）；非撃奏目标自动丢弃 `justFraction`；`kind: "stream"` 仅透传 `stream.frames` / `stream.judged`（拒绝其他字段）。
@@ -164,6 +165,7 @@ node --test "test/*.test.mjs"
 | `WORKER_MAX_BODY_BYTES` | `41943040` | 请求体大小上限（40 MiB；高于云端 32 MiB 存档上限，给信封与请求字段留余量） |
 | `WORKER_DOWNLOAD_TIMEOUT_MS` | `30000` | 启动下载引擎/数据集的超时（毫秒） |
 | `WORKER_INIT_TIMEOUT_MS` | `120000` | 单个 Worker 线程初始化的超时（毫秒）；超时会终止线程并调度重启，避免静默初始化永久卡住就绪状态 |
+| `WORKER_REQUEST_TIMEOUT_MS` | `30000` | 单个 HTTP 请求读取请求体的总时限（毫秒，必须为正整数）；超时返回 `408 request_timeout` 并释放预占容量 |
 | `LOG_LEVEL` | `info` | 日志级别（`debug` / `info` / `warn` / `error`） |
 | `OURNOTES_DECK_RUNTIME_URL` | `https://bdon.moe/ournotes-deck-engine/runtime.json` | ournotes-deck 引擎运行时清单；支持 `file://` |
 | `MUSIC_DATA_INTL` | `https://storage.bdon.moe/moenotes/music-data` | 国际服数据基址 |

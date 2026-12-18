@@ -37,6 +37,11 @@ if (datasetLines.length === 0 || datasetLines.some((line) => !["intl", "jp"].inc
   throw new Error("WORKER_DATASETS must be a comma-separated subset of intl,jp");
 }
 
+const requestTimeoutMs = intEnv("WORKER_REQUEST_TIMEOUT_MS", 30_000);
+if (requestTimeoutMs <= 0) {
+  throw new Error("WORKER_REQUEST_TIMEOUT_MS must be a positive integer");
+}
+
 export const config = {
   listen,
   dataDir: path.resolve(process.env.DATA_DIR || "data"),
@@ -59,5 +64,6 @@ export const config = {
   jobGraceMs: intEnv("WORKER_JOB_GRACE_MS", 15_000),
   downloadTimeoutMs: intEnv("WORKER_DOWNLOAD_TIMEOUT_MS", 30_000),
   initTimeoutMs: Math.max(1, intEnv("WORKER_INIT_TIMEOUT_MS", 120_000)),
+  requestTimeoutMs,
   logLevel: (process.env.LOG_LEVEL || "info").toLowerCase(),
 };

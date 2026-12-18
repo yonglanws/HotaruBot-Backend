@@ -70,13 +70,18 @@ function authorized(req) {
   return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
 }
 
-function readBody(req, limit, onChunk) {
+function readBody(req, limit, onChunk, timeoutMs = config.requestTimeoutMs) {
   if (req.readableEnded) return Promise.resolve(Buffer.alloc(0));
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     let settled = false;
+    let timer = null;
     const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       req.off("data", onData);
       req.off("end", onEnd);
       req.off("error", onError);
@@ -95,8 +100,8 @@ function readBody(req, limit, onChunk) {
       }
     };
     const discardRest = () => {
-      // Keep the socket alive long enough to deliver a clean 413/429 instead
-      // of letting the async iterator destroy it while unwinding.
+      // Keep the socket alive long enough to deliver a clean 413/408/429
+      // instead of letting the async iterator destroy it while unwinding.
       drainRequest(req);
     };
     const onData = (chunk) => {
@@ -135,6 +140,17 @@ function readBody(req, limit, onChunk) {
     req.once("error", onError);
     req.once("aborted", onAborted);
     req.once("close", onClose);
+    const timeout = Number(timeoutMs);
+    if (Number.isFinite(timeout) && timeout > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        const error = new Error("request body timed out");
+        error.code = "timeout";
+        finish(error);
+        discardRest();
+      }, Math.trunc(timeout));
+      timer.unref?.();
+    }
   });
 }
 
@@ -344,6 +360,19 @@ const server = http.createServer(async (req, res) => {
             status = 499;
             return;
           }
+          if (error?.code === "timeout") {
+            status = 408;
+            writeError(
+              res,
+              status,
+              "request_timeout",
+              "cannot read JSON body: request timed out",
+              requestId,
+              null,
+              { connection: "close" }
+            );
+            return;
+          }
           status = error?.code === "too_large" ? 413 : 400;
           const message =
             status === 413
@@ -430,6 +459,9 @@ const server = http.createServer(async (req, res) => {
 server.on("close", () => {
   void pool.close();
 });
+
+server.requestTimeout = config.requestTimeoutMs + 5_000;
+server.headersTimeout = Math.min(60_000, config.requestTimeoutMs);
 
 server.on("clientError", (_error, socket) => {
   if (socket.writable) {

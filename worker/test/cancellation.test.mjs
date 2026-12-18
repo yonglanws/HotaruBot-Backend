@@ -423,6 +423,64 @@ test("oversized chunked upload is rejected before the client finishes sending", 
   assert.equal(result.body.error.code, "invalid_request");
 });
 
+test("stalled request body times out, releases its reservation and keeps serving", { timeout: 5_000 }, async (t) => {
+  const { send, status, server, token, config, thread } = await startServer(t);
+  const previousTimeout = config.requestTimeoutMs;
+  config.requestTimeoutMs = 300;
+  t.after(() => {
+    config.requestTimeoutMs = previousTimeout;
+  });
+
+  let slowReq;
+  const slowResponse = new Promise((resolve, reject) => {
+    slowReq = http.request(
+      {
+        host: "127.0.0.1",
+        port: server.address().port,
+        path: "/v1/recommend?slow",
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "content-length": "1000",
+        },
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+          });
+        });
+      }
+    );
+    slowReq.on("error", reject);
+    slowReq.write('{"partial":');
+  });
+
+  await waitFor(async () => (await status()).reservedBytes === 1000, "slow upload reservation");
+  const blocked = await send("/v1/recommend?blocked", { id: "blocked" }).response;
+  assert.equal(blocked.status, 429);
+  assert.equal(blocked.body.error.code, "busy");
+
+  const timedOut = await slowResponse;
+  slowReq.destroy();
+  assert.equal(timedOut.status, 408);
+  assert.equal(timedOut.headers.connection, "close");
+  assert.equal(timedOut.body.error.code, "request_timeout");
+  assert.match(timedOut.body.error.message, /timed out/);
+  await waitFor(async () => (await status()).reservedBytes === 0, "reservation release");
+
+  const after = send("/v1/recommend?after", { id: "after" });
+  await waitFor(() => thread.running, "follow-up request dispatch");
+  thread.finish({ id: "after result" });
+  assert.deepEqual(await after.response, { status: 200, body: { id: "after result" } });
+});
+
 test("queue admission rejects malformed JSON before parsing when the pool is full", { timeout: 5_000 }, async (t) => {
   const { send, status, server, token, thread } = await startServer(t);
   const active = send("/v1/recommend?active", { id: "active" });
