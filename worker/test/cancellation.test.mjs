@@ -347,7 +347,34 @@ test("oversized declared body gets a clean 413 without hanging the connection", 
   });
   assert.equal(response.status, 413);
   assert.equal(response.headers.connection, "close");
+  assert.equal(response.headers["x-content-type-options"], "nosniff");
   assert.equal(response.body.error.code, "invalid_request");
+});
+
+test("JSON responses include X-Content-Type-Options nosniff", { timeout: 5_000 }, async (t) => {
+  const { server, token } = await startServer(t);
+  const response = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: server.address().port,
+        path: "/v1/status",
+        method: "GET",
+        headers: { authorization: `Bearer ${token}` },
+        agent: false,
+      },
+      (res) => {
+        res.resume();
+        res.on("end", () =>
+          resolve({ status: res.statusCode, headers: res.headers })
+        );
+      }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers["x-content-type-options"], "nosniff");
 });
 
 test("oversized chunked upload is rejected before the client finishes sending", { timeout: 5_000 }, async (t) => {

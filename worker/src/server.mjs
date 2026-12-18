@@ -36,6 +36,7 @@ function writeJson(res, status, payload, requestId, headers = {}) {
     "content-length": body.length,
     "x-request-id": requestId,
     "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
     ...headers,
   });
   res.end(body);
