@@ -709,6 +709,22 @@ func TestCircleSearchValidatesAndCaches(t *testing.T) {
 	if len(fake.circleSearchNames) != 1 || fake.circleSearchNames[0] != "My Circle" {
 		t.Fatalf("upstream received names %v", fake.circleSearchNames)
 	}
+	// The documented limit is 100 characters, not 100 bytes. A 100-rune CJK
+	// circle name fits even though its UTF-8 encoding is 300 bytes; 101 runes
+	// must still be rejected before reaching upstream.
+	cjk100 := strings.Repeat("あ", 100)
+	if _, err := svc.CircleSearch(ctx, "jp", "  "+cjk100+"  "); err != nil {
+		t.Fatalf("100-character CJK circle name rejected: %v", err)
+	}
+	if fake.circleSearchHits != 2 || len(fake.circleSearchNames) != 2 || fake.circleSearchNames[1] != cjk100 {
+		t.Fatalf("upstream received names %v (hits=%d)", fake.circleSearchNames, fake.circleSearchHits)
+	}
+	if _, err := svc.CircleSearch(ctx, "jp", strings.Repeat("あ", 101)); err == nil {
+		t.Fatal("101-character CJK circle name accepted")
+	}
+	if fake.circleSearchHits != 2 || len(fake.circleSearchNames) != 2 {
+		t.Fatalf("overlong name reached upstream: %v", fake.circleSearchNames)
+	}
 }
 
 func TestNormalizeProfileRejectsDoubleHash(t *testing.T) {

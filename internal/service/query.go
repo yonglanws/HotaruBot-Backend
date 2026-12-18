@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"hotarubot-backend/ournotes-cloud/internal/cache"
 	"hotarubot-backend/ournotes-cloud/internal/model"
@@ -352,7 +353,7 @@ func (s *Service) CircleSearch(ctx context.Context, region, name string) (json.R
 	if name == "" {
 		return nil, &ValidationError{Field: "name", Message: "is required"}
 	}
-	if len(name) > 100 {
+	if utf8.RuneCountInString(name) > 100 {
 		return nil, &ValidationError{Field: "name", Message: "must be at most 100 characters"}
 	}
 	if strings.ContainsAny(name, "/\r\n") {
