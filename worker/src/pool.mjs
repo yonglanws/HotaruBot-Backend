@@ -26,6 +26,11 @@ export class Pool {
     this.maxQueue = maxQueue;
     this.maxQueueBytes = maxQueueBytes;
     this.queuedBytes = 0;
+    this.activeBytes = 0;
+    this.reservedBytes = 0;
+    this.reservations = new Set();
+    this.terminations = new Set();
+    this.terminatingWorkers = new WeakMap();
     this.queue = [];
     this.slots = [];
     this.closing = null;
@@ -118,8 +123,26 @@ export class Pool {
   terminateSlotWorker(slot) {
     const worker = slot.worker;
     slot.worker = null;
-    if (!worker) return;
-    Promise.resolve(worker.terminate()).catch(() => {});
+    return this.terminateWorker(worker);
+  }
+
+  terminateWorker(worker) {
+    if (!worker || typeof worker.terminate !== "function") return Promise.resolve();
+    const existing = this.terminatingWorkers.get(worker);
+    if (existing) return existing;
+    let promise;
+    try {
+      promise = Promise.resolve(worker.terminate()).catch(() => {});
+    } catch {
+      promise = Promise.resolve();
+    }
+    this.terminatingWorkers.set(worker, promise);
+    this.terminations.add(promise);
+    const cleanup = () => {
+      this.terminations.delete(promise);
+    };
+    promise.then(cleanup, cleanup);
+    return promise;
   }
 
   scheduleRestart(slot) {
@@ -263,6 +286,13 @@ export class Pool {
       clearTimeout(slot.timer);
       slot.timer = null;
     }
+    const job = slot.job;
+    if (job) {
+      if (job.sizeBytes > 0) {
+        this.activeBytes = Math.max(0, this.activeBytes - job.sizeBytes);
+      }
+      job.payload = null;
+    }
     slot.busy = false;
     slot.job = null;
   }
@@ -276,16 +306,15 @@ export class Pool {
     job.abortSubscription = null;
   }
 
-  async submit(payload, timeLimitMs, signal, sizeBytes = 0) {
-    signal?.throwIfAborted();
-    if (this.closing) throw new PoolError("unavailable", "worker pool is closed");
-    const size = Number.isFinite(sizeBytes) && sizeBytes > 0 ? Math.trunc(sizeBytes) : 0;
-    if (this.queue.length >= this.maxQueue) {
-      throw new PoolError("busy", "worker queue is full");
-    }
-    if (this.maxQueueBytes !== Infinity && this.queuedBytes + size > this.maxQueueBytes) {
-      throw new PoolError("busy", "worker queue is full");
-    }
+  normalizeSize(sizeBytes) {
+    return Number.isFinite(sizeBytes) && sizeBytes > 0 ? Math.trunc(sizeBytes) : 0;
+  }
+
+  bufferedBytes() {
+    return this.queuedBytes + this.activeBytes + this.reservedBytes;
+  }
+
+  assertSlotsAvailable() {
     if (
       this.slots.every(
         (slot) => slot.dead && (slot.fatalInit || !slot.restartTimer)
@@ -293,6 +322,85 @@ export class Pool {
     ) {
       throw new PoolError("unavailable", "no ournotes-deck worker thread is available");
     }
+  }
+
+  checkByteBudget(sizeBytes) {
+    if (
+      this.maxQueueBytes !== Infinity &&
+      this.bufferedBytes() + sizeBytes > this.maxQueueBytes
+    ) {
+      throw new PoolError("busy", "worker queue is full");
+    }
+  }
+
+  reserve(sizeBytes = 0) {
+    if (this.closing) throw new PoolError("unavailable", "worker pool is closed");
+    this.assertSlotsAvailable();
+    const size = this.normalizeSize(sizeBytes);
+    if (this.queue.length + this.reservations.size >= this.maxQueue) {
+      throw new PoolError("busy", "worker queue is full");
+    }
+    this.checkByteBudget(size);
+    const reservation = {
+      pool: this,
+      sizeBytes: size,
+      released: false,
+      resize: (nextSizeBytes) => this.resizeReservation(reservation, nextSizeBytes),
+      release: () => this.releaseReservation(reservation),
+    };
+    this.reservations.add(reservation);
+    this.reservedBytes += size;
+    return reservation;
+  }
+
+  resizeReservation(reservation, sizeBytes) {
+    if (!reservation || reservation.pool !== this || reservation.released) {
+      throw new PoolError("unavailable", "reservation is not active");
+    }
+    const next = this.normalizeSize(sizeBytes);
+    const delta = next - reservation.sizeBytes;
+    if (delta > 0) this.checkByteBudget(delta);
+    if (delta !== 0) {
+      this.reservedBytes = Math.max(0, this.reservedBytes + delta);
+    }
+    reservation.sizeBytes = next;
+  }
+
+  releaseReservation(reservation) {
+    if (!reservation || reservation.released || reservation.pool !== this) return;
+    reservation.released = true;
+    this.reservations.delete(reservation);
+    this.reservedBytes = Math.max(0, this.reservedBytes - reservation.sizeBytes);
+  }
+
+  consumeReservation(reservation, sizeBytes) {
+    if (!reservation || reservation.pool !== this || reservation.released) {
+      throw new PoolError("unavailable", "reservation is not active");
+    }
+    try {
+      this.resizeReservation(
+        reservation,
+        Math.max(this.normalizeSize(sizeBytes), reservation.sizeBytes)
+      );
+      const size = reservation.sizeBytes;
+      this.releaseReservation(reservation);
+      return size;
+    } catch (error) {
+      this.releaseReservation(reservation);
+      throw error;
+    }
+  }
+
+  async submit(payload, timeLimitMs, signal, sizeBytes = 0, reservation = null) {
+    let size = this.normalizeSize(sizeBytes);
+    if (reservation) size = this.consumeReservation(reservation, size);
+    signal?.throwIfAborted();
+    if (this.closing) throw new PoolError("unavailable", "worker pool is closed");
+    if (this.queue.length + this.reservations.size >= this.maxQueue) {
+      throw new PoolError("busy", "worker queue is full");
+    }
+    this.checkByteBudget(size);
+    this.assertSlotsAvailable();
     const limit =
       Number.isFinite(timeLimitMs) && timeLimitMs > 0 ? Math.trunc(timeLimitMs) : 20_000;
     const timeoutMs = Math.max(5_000, limit + this.jobGraceMs);
@@ -357,11 +465,15 @@ export class Pool {
         this.detachJob(job);
         slot.busy = true;
         slot.job = job;
+        if (job.sizeBytes > 0) this.activeBytes += job.sizeBytes;
         const remaining = Math.max(1, job.deadline - Date.now());
         slot.timer = setTimeout(() => this.onJobTimeout(slot), remaining);
         slot.timer.unref?.();
         try {
           slot.worker.postMessage({ type: "job", id: slot.index, payload: job.payload });
+          // The worker now owns the structured clone; release the main-thread
+          // copy so queued/active byte accounting matches retained payloads.
+          job.payload = null;
         } catch (error) {
           this.finishJob(slot);
           job.reject(new PoolError("worker_failed", error?.message || "worker postMessage failed"));
@@ -382,13 +494,8 @@ export class Pool {
     slot.info = null;
     slot.datasetKey = null;
     slot.stopping = true;
-    const worker = slot.worker;
-    slot.worker = null;
-    try {
-      await worker?.terminate();
-    } catch {
-      // ignore
-    }
+    await this.terminateSlotWorker(slot);
+    if (this.closing) return;
     slot.failures = 0;
     slot.stopping = false;
     this.spawn(slot);
@@ -414,6 +521,9 @@ export class Pool {
       busy: this.slots.filter((slot) => slot.busy).length,
       queued: this.queue.length,
       queuedBytes: this.queuedBytes,
+      activeBytes: this.activeBytes,
+      reservedBytes: this.reservedBytes,
+      bufferedBytes: this.bufferedBytes(),
       fatal: this.slots.filter((slot) => slot.fatal).map((slot) => slot.fatal),
       datasets: datasets
         ? Object.fromEntries(
@@ -438,8 +548,14 @@ export class Pool {
   async close() {
     if (!this.closing) {
       this.rejectQueued(new PoolError("unavailable", "worker pool is closed"));
-      this.closing = Promise.all(
-        this.slots.map((slot) => {
+      for (const reservation of this.reservations) {
+        reservation.released = true;
+      }
+      this.reservations.clear();
+      this.reservedBytes = 0;
+      this.closing = Promise.resolve().then(async () => {
+        const terminating = [];
+        for (const slot of this.slots) {
           const job = slot.job;
           slot.dead = true;
           slot.ready = false;
@@ -452,11 +568,15 @@ export class Pool {
           }
           this.finishJob(slot);
           job?.reject(new PoolError("worker_failed", "worker pool is closed"));
-          const worker = slot.worker;
-          slot.worker = null;
-          return Promise.resolve(worker?.terminate?.()).catch(() => {});
-        })
-      );
+          terminating.push(this.terminateSlotWorker(slot));
+        }
+        this.queuedBytes = 0;
+        this.activeBytes = 0;
+        await Promise.allSettled(terminating);
+        while (this.terminations.size > 0) {
+          await Promise.allSettled([...this.terminations]);
+        }
+      });
     }
     await this.closing;
   }

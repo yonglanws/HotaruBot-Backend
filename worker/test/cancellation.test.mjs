@@ -207,7 +207,7 @@ async function startServer(t) {
   }
 
   const status = async () => (await send("/v1/status").response).body;
-  return { send, status, received, thread: threads.at(-1), server, token };
+  return { send, status, received, thread: threads.at(-1), server, token, config };
 }
 
 async function waitFor(check, description) {
@@ -260,6 +260,183 @@ test("HTTP disconnect does not terminate active work or write a late response", 
   assert.equal(res.listenerCount("close"), 0);
   assert.equal((await status()).busy, 0);
   assert.equal(thread.terminations, 0);
+});
+
+test("oversized chunked request gets a clean 413 and keeps serving", { timeout: 5_000 }, async (t) => {
+  const { server, token, config, send } = await startServer(t);
+  const previousLimit = config.maxBodyBytes;
+  config.maxBodyBytes = 1024;
+  t.after(() => {
+    config.maxBodyBytes = previousLimit;
+  });
+  const response = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: server.address().port,
+        path: "/v1/recommend",
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "transfer-encoding": "chunked",
+        },
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+          });
+        });
+      }
+    );
+    req.on("error", reject);
+    req.write(Buffer.alloc(1024, "a"));
+    req.write(Buffer.alloc(16, "b"));
+    req.end();
+  });
+  assert.equal(response.status, 413);
+  assert.equal(response.headers.connection, "close");
+  assert.equal(response.body.error.code, "invalid_request");
+  assert.match(response.body.error.message, /too large/);
+  const next = await send("/v1/status").response;
+  assert.equal(next.status, 200);
+});
+
+test("oversized declared body gets a clean 413 without hanging the connection", { timeout: 5_000 }, async (t) => {
+  const { server, token, config } = await startServer(t);
+  const previousLimit = config.maxBodyBytes;
+  config.maxBodyBytes = 1024;
+  t.after(() => {
+    config.maxBodyBytes = previousLimit;
+  });
+  const response = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: server.address().port,
+        path: "/v1/recommend",
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "content-length": "1040",
+          connection: "close",
+        },
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+          });
+        });
+      }
+    );
+    req.on("error", reject);
+    req.write(Buffer.alloc(1040, "a"));
+    req.end();
+  });
+  assert.equal(response.status, 413);
+  assert.equal(response.headers.connection, "close");
+  assert.equal(response.body.error.code, "invalid_request");
+});
+
+test("oversized chunked upload is rejected before the client finishes sending", { timeout: 5_000 }, async (t) => {
+  const { server, token, config } = await startServer(t);
+  const previousLimit = config.maxBodyBytes;
+  config.maxBodyBytes = 1024;
+  t.after(() => {
+    config.maxBodyBytes = previousLimit;
+  });
+  const result = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: server.address().port,
+        path: "/v1/recommend",
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "transfer-encoding": "chunked",
+        },
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode,
+            body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+          });
+        });
+      }
+    );
+    req.on("error", reject);
+    req.write(Buffer.alloc(2048, "a"));
+    // Deliberately do not end the request: the server must still answer and close.
+    setTimeout(() => {
+      try {
+        req.destroy();
+      } catch {
+        // ignore cleanup failure
+      }
+    }, 1_000).unref();
+  });
+  assert.equal(result.status, 413);
+  assert.equal(result.body.error.code, "invalid_request");
+});
+
+test("queue admission rejects malformed JSON before parsing when the pool is full", { timeout: 5_000 }, async (t) => {
+  const { send, status, server, token, thread } = await startServer(t);
+  const active = send("/v1/recommend?active", { id: "active" });
+  await waitFor(() => thread.running, "active request dispatch");
+  const queued = send("/v1/recommend?queued", { id: "queued" });
+  await waitFor(async () => (await status()).queued === 1, "queued request admission");
+  const overflow = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: server.address().port,
+        path: "/v1/recommend?overflow",
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "content-length": "4",
+          connection: "close",
+        },
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode,
+            body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+          });
+        });
+      }
+    );
+    req.on("error", reject);
+    req.end("{bad");
+  });
+  assert.equal(overflow.status, 429);
+  assert.equal(overflow.body.error.code, "busy");
+  thread.finish({ id: "active result" });
+  assert.deepEqual(await active.response, { status: 200, body: { id: "active result" } });
+  thread.finish({ id: "queued result" });
+  assert.deepEqual(await queued.response, { status: 200, body: { id: "queued result" } });
 });
 
 test("pool startup settled count ignores post-ready crashes and transient respawn stays available", { timeout: 5_000 }, async (t) => {
@@ -401,6 +578,68 @@ test("queue byte budget rejects oversized queued work and releases bytes", async
   thread.finish("second");
   assert.equal(await queued, "second");
   assert.equal(pool.status().queuedBytes, 0);
+});
+
+test("byte budget accounts active and reserved payload bytes", async (t) => {
+  const pool = new Pool({ size: 1, jobGraceMs: 0, maxQueue: 4, maxQueueBytes: 10 });
+  const thread = threads.at(-1);
+  t.after(async () => {
+    while (thread.running) thread.finish({});
+    await pool.close();
+  });
+  await pool.readyPromise;
+  const active = pool.submit({ id: "active" }, 20_000, undefined, 8);
+  assert.equal(pool.status().activeBytes, 8);
+  assert.equal(pool.status().bufferedBytes, 8);
+  await assert.rejects(pool.submit({ id: "too-large" }, 20_000, undefined, 3), {
+    code: "busy",
+  });
+  const reservation = pool.reserve(2);
+  assert.equal(pool.status().reservedBytes, 2);
+  assert.throws(() => pool.reserve(1), { code: "busy" });
+  assert.throws(() => reservation.resize(3), { code: "busy" });
+  assert.equal(pool.status().reservedBytes, 2);
+  const queued = pool.submit({ id: "queued" }, 20_000, undefined, 2, reservation);
+  assert.equal(pool.status().queuedBytes, 2);
+  assert.equal(pool.status().reservedBytes, 0);
+  thread.finish("active result");
+  assert.equal(await active, "active result");
+  assert.equal(pool.status().activeBytes, 2);
+  thread.finish("queued result");
+  assert.equal(await queued, "queued result");
+  assert.equal(pool.status().activeBytes, 0);
+  assert.equal(pool.status().bufferedBytes, 0);
+});
+
+test("pool close waits for termination started by a job timeout and does not respawn", { timeout: 5_000 }, async (t) => {
+  const { pool, thread } = makePool(t);
+  await pool.readyPromise;
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let terminateCalls = 0;
+  thread.terminate = () => {
+    terminateCalls += 1;
+    return gate;
+  };
+  const job = submit(pool, "active").catch((error) => error);
+  const timingOut = pool.onJobTimeout(pool.slots[0]);
+  assert.equal(terminateCalls, 1);
+  const spawned = threads.length;
+  let closed = false;
+  const closing = pool.close().then(() => {
+    closed = true;
+  });
+  await delay(20);
+  assert.equal(closed, false, "close must wait for an in-flight termination");
+  release();
+  await timingOut;
+  await closing;
+  assert.equal(closed, true);
+  assert.equal((await job).code, "timeout");
+  assert.equal(pool.slots[0].worker, null);
+  assert.equal(threads.length, spawned, "closing pool must not respawn the timed-out slot");
 });
 
 test("post-ready fatal failures reject assigned work and retry the slot", { timeout: 5_000 }, async (t) => {

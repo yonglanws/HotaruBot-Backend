@@ -29,19 +29,26 @@ function log(level, message, fields = {}) {
   else console.log(line);
 }
 
-function writeJson(res, status, payload, requestId) {
+function writeJson(res, status, payload, requestId, headers = {}) {
   const body = Buffer.from(JSON.stringify(payload));
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": body.length,
     "x-request-id": requestId,
     "cache-control": "no-store",
+    ...headers,
   });
   res.end(body);
 }
 
-function writeError(res, status, code, message, requestId, field = null) {
-  writeJson(res, status, { error: { code, message, ...(field ? { field } : {}) } }, requestId);
+function writeError(res, status, code, message, requestId, field = null, headers = {}) {
+  writeJson(
+    res,
+    status,
+    { error: { code, message, ...(field ? { field } : {}) } },
+    requestId,
+    headers
+  );
 }
 
 function authorized(req) {
@@ -55,19 +62,68 @@ function authorized(req) {
   return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
 }
 
-async function readBody(req, limit) {
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > limit) {
-      const error = new Error("request body too large");
-      error.code = "too_large";
-      throw error;
-    }
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
+function readBody(req, limit, onChunk) {
+  if (req.readableEnded) return Promise.resolve(Buffer.alloc(0));
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    const cleanup = () => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+      req.off("close", onClose);
+    };
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error) reject(error);
+      else resolve(Buffer.concat(chunks, size));
+    };
+    const discardRest = () => {
+      // Keep the socket alive long enough to deliver a clean 413/429 instead
+      // of letting the async iterator destroy it while unwinding.
+      req.resume();
+    };
+    const onData = (chunk) => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > limit) {
+        const error = new Error("request body too large");
+        error.code = "too_large";
+        finish(error);
+        discardRest();
+        return;
+      }
+      if (onChunk) {
+        try {
+          onChunk(size);
+        } catch (error) {
+          finish(error);
+          discardRest();
+          return;
+        }
+      }
+      chunks.push(chunk);
+    };
+    const onEnd = () => finish();
+    const onError = (error) => finish(error);
+    const onAborted = () => {
+      const error = new Error("request aborted");
+      error.code = "aborted";
+      finish(error);
+    };
+    const onClose = () => {
+      if (!settled) onAborted();
+    };
+    req.on("data", onData);
+    req.once("end", onEnd);
+    req.once("error", onError);
+    req.once("aborted", onAborted);
+    req.once("close", onClose);
+  });
 }
 
 const pool = new Pool({
@@ -202,42 +258,134 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (path === "/v1/recommend" && req.method === "POST") {
-      const declaredLength = Number(req.headers["content-length"]);
-      if (Number.isFinite(declaredLength) && declaredLength > config.maxBodyBytes) {
+      const declaredHeader = req.headers["content-length"];
+      const declaredLength = Number(declaredHeader);
+      const hasDeclaredLength =
+        typeof declaredHeader === "string" &&
+        declaredHeader.trim() !== "" &&
+        Number.isFinite(declaredLength) &&
+        declaredLength >= 0;
+      if (hasDeclaredLength && declaredLength > config.maxBodyBytes) {
         status = 413;
-        writeError(res, status, "invalid_request", "cannot read JSON body: request body too large", requestId);
+        req.resume();
+        writeError(
+          res,
+          status,
+          "invalid_request",
+          "cannot read JSON body: request body too large",
+          requestId,
+          null,
+          { connection: "close" }
+        );
         return;
       }
-      let payload;
-      let bodyLength = 0;
+      let reservation = null;
       try {
-        const body = await readBody(req, config.maxBodyBytes);
-        bodyLength = body.length;
-        payload = JSON.parse(body.toString("utf8"));
-      } catch (error) {
-        status = error.code === "too_large" ? 413 : 400;
-        writeError(res, status, "invalid_request", `cannot read JSON body: ${error.message}`, requestId);
-        return;
-      }
-      const timeLimitMs = safeTimeLimit(payload);
-      const controller = new AbortController();
-      const socket = req.socket;
-      // IncomingMessage can close after a normal upload. Watch the response, or
-      // the socket if a preceding pipelined response still owns it.
-      const closeTarget = res.socket ? res : socket;
-      const onClose = () => controller.abort();
-      const disconnected = () => controller.signal.aborted || res.destroyed || socket.destroyed;
-      closeTarget.once("close", onClose);
-      try {
-        if (disconnected()) onClose();
-        const result = await pool.submit(payload, timeLimitMs, controller.signal, bodyLength);
-        status = disconnected() ? 499 : 200;
-        if (status === 200) writeJson(res, status, result, requestId);
-      } catch (error) {
-        if (!disconnected()) throw error;
-        status = 499; // For access logs only; the client is gone.
+        const declaredSize = hasDeclaredLength
+          ? Math.min(Math.trunc(declaredLength), config.maxBodyBytes)
+          : 0;
+        try {
+          reservation = pool.reserve(declaredSize);
+        } catch (error) {
+          if (error instanceof PoolError) {
+            req.resume();
+            status = AUTH_ERRORS[error.code] ?? 500;
+            writeError(
+              res,
+              status,
+              error.code,
+              error.message,
+              requestId,
+              error.field ?? null,
+              { connection: "close" }
+            );
+            return;
+          }
+          throw error;
+        }
+        let body;
+        try {
+          body = await readBody(req, config.maxBodyBytes, (size) => {
+            if (size > reservation.sizeBytes) reservation.resize(size);
+          });
+        } catch (error) {
+          if (res.destroyed || req.destroyed) {
+            status = 499;
+            return;
+          }
+          req.resume();
+          if (error instanceof PoolError) {
+            status = AUTH_ERRORS[error.code] ?? 500;
+            writeError(
+              res,
+              status,
+              error.code,
+              error.message,
+              requestId,
+              error.field ?? null,
+              { connection: "close" }
+            );
+            return;
+          }
+          if (error?.code === "aborted") {
+            status = 499;
+            return;
+          }
+          status = error?.code === "too_large" ? 413 : 400;
+          const message =
+            status === 413
+              ? "cannot read JSON body: request body too large"
+              : `cannot read JSON body: ${String(error?.message || "invalid request body").slice(0, 200)}`;
+          writeError(
+            res,
+            status,
+            "invalid_request",
+            message,
+            requestId,
+            null,
+            status === 413 ? { connection: "close" } : undefined
+          );
+          return;
+        }
+        if (body.length !== reservation.sizeBytes) reservation.resize(body.length);
+        const bodyLength = body.length;
+        let payload;
+        try {
+          payload = JSON.parse(body.toString("utf8"));
+        } catch {
+          status = 400;
+          writeError(res, status, "invalid_request", "cannot read JSON body: invalid JSON", requestId);
+          return;
+        }
+        const timeLimitMs = safeTimeLimit(payload);
+        const controller = new AbortController();
+        const socket = req.socket;
+        // IncomingMessage can close after a normal upload. Watch the response, or
+        // the socket if a preceding pipelined response still owns it.
+        const closeTarget = res.socket ? res : socket;
+        const onClose = () => controller.abort();
+        const disconnected = () => controller.signal.aborted || res.destroyed || socket.destroyed;
+        closeTarget.once("close", onClose);
+        try {
+          if (disconnected()) onClose();
+          const result = await pool.submit(
+            payload,
+            timeLimitMs,
+            controller.signal,
+            bodyLength,
+            reservation
+          );
+          reservation = null;
+          status = disconnected() ? 499 : 200;
+          if (status === 200) writeJson(res, status, result, requestId);
+        } catch (error) {
+          if (!disconnected()) throw error;
+          status = 499; // For access logs only; the client is gone.
+        } finally {
+          closeTarget.off("close", onClose);
+        }
       } finally {
-        closeTarget.off("close", onClose);
+        reservation?.release();
       }
       return;
     }
@@ -245,7 +393,9 @@ const server = http.createServer(async (req, res) => {
     status = 404;
     writeError(res, status, "not_found", "route not found", requestId);
   } catch (error) {
-    if (error instanceof PoolError) {
+    if (res.destroyed) {
+      status = 499;
+    } else if (error instanceof PoolError) {
       status = AUTH_ERRORS[error.code] ?? 500;
       writeError(res, status, error.code, error.message, requestId, error.field ?? null);
     } else {
@@ -273,6 +423,11 @@ server.on("clientError", (_error, socket) => {
     socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
   }
 });
+
+// Register signal handlers before waiting on worker startup so a slow or
+// stuck pool initialization can still be shut down gracefully.
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
 await new Promise((resolve, reject) => {
   server.once("error", reject);
@@ -302,18 +457,30 @@ metaPromise.then((results) => {
 });
 
 async function shutdown(signal) {
-  if (shuttingDown) return;
+  if (shuttingDown) {
+    log("warn", "received second signal, forcing exit", { signal });
+    server.closeAllConnections?.();
+    process.exit(1);
+  }
   shuttingDown = true;
   log("info", "shutting down", { signal });
-  const serverClosed = new Promise((resolve) => server.close(() => resolve()));
+  const serverClosed = new Promise((resolve) => {
+    if (!server.listening) {
+      resolve();
+      return;
+    }
+    server.close(() => resolve());
+  });
   server.closeIdleConnections?.();
-  await pool.close();
-  server.closeIdleConnections?.();
-  const forceTimer = setTimeout(() => server.closeAllConnections?.(), 2000);
-  forceTimer.unref?.();
-  await serverClosed;
+  // Arm the hard deadline before awaiting pool.close() so a stuck worker
+  // termination cannot keep the process alive indefinitely.
+  const forceTimer = setTimeout(() => {
+    log("warn", "shutdown deadline reached, forcing exit", { signal });
+    server.closeAllConnections?.();
+    process.exit(1);
+  }, 2000);
+  await Promise.allSettled([pool.close(), serverClosed]);
   clearTimeout(forceTimer);
+  server.closeIdleConnections?.();
   process.exit(0);
 }
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
