@@ -1,8 +1,8 @@
 # HotaruBot-Backend HTTP API 契约
 
 - **服务入口**：`ournotes-cloud`（默认监听 `:8081`，仅限内网访问）
-- **兼容前端**：`astrbot_plugin_bdon`（`v1.12.0`）
-- **修订日期**：2026-12-16
+- **兼容前端**：`astrbot_plugin_bdon`（`v1.13.0`）
+- **修订日期**：2026-12-19
 
 ---
 
@@ -26,7 +26,7 @@
 
 | 状态码 | 含义 |
 |---|---|
-| `400` | 参数或请求体不合法（`invalid_request`） |
+| `400` | 参数或请求体不合法（`invalid_request` / `invalid_body`） |
 | `401` | Bearer Token 缺失或无效 |
 | `403` | 私有范围/属主核验未通过（`proof_required`），或管理员鉴权被禁用 |
 | `404` | 资源不存在，或已核验属主但无可用存档 |
@@ -37,6 +37,8 @@
 | `504` | 上游或内部请求超时（`request_timeout` / `ranking_timeout` / `save_timeout` / `binding_link_timeout`） |
 
 `/v1/binding*`、`/v1/saves*`、`/v1/inventory*` 与 `/v1/deck*` 路径上的上游或内部依赖错误只返回按机器码映射的固定安全文案；原始上游错误文本仅用于内部日志（不含票据、确认码、令牌或存档内容）。
+
+JSON 请求体（上限 1 MiB）必须是 JSON 对象，顶层字段不能显式写 `null`（例如 `{"defaultRegion":null}` 或 `{"prefix":null}` 返回 `400 invalid_body` 而不是清空偏好或触发清理）；JSON 数组/字符串/数字/null 及尾随数据同样拒绝。
 
 ### 公开区服与 ID 规则
 
@@ -66,7 +68,7 @@
 
 ### `GET /v1/profile/{region}/{profileId}/card/{page}`
 
-返回玩家自制名片原图（`image/png`），`page` 从 `1` 开始。
+返回玩家自制名片原图（`image/png`），`page` 从 `1` 开始。上游 HTTP 200 但不是 PNG 签名时返回 `502 invalid_response`，不会写入缓存（避免 24 小时缓存被错误/HTML 页面污染）。
 
 ### `GET /v1/profiles/{region}?accountIds=id1,id2`
 
