@@ -18,6 +18,11 @@ var (
 	ErrBindingLimitExceeded = errors.New("binding limit exceeded for region")
 )
 
+// cloudSchemaVersion is the newest SQLite schema this binary can read and
+// migrate. A database written by a newer binary must fail closed instead of
+// being treated as an older layout or having its user_version rewritten.
+const cloudSchemaVersion = 6
+
 // Store wraps SQLite with a serialized single-connection writer pool and a
 // bounded reader pool so WAL reads do not contend with background cache writes.
 type Store struct {
@@ -171,6 +176,9 @@ CREATE INDEX IF NOT EXISTS binding_links_expiry ON binding_links(expires_at);
 	if err := s.writeDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&preVersion); err != nil {
 		return err
 	}
+	if preVersion > cloudSchemaVersion {
+		return fmt.Errorf("sqlite schema version %d is newer than supported version %d", preVersion, cloudSchemaVersion)
+	}
 	fkDisabled := false
 	if preVersion < 3 {
 		// Rebuilding bindings while save_imports holds a foreign key requires
@@ -198,6 +206,9 @@ CREATE INDEX IF NOT EXISTS binding_links_expiry ON binding_links(expires_at);
 	var version int
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
+	}
+	if version > cloudSchemaVersion {
+		return fmt.Errorf("sqlite schema version %d is newer than supported version %d", version, cloudSchemaVersion)
 	}
 	if version < 1 {
 		// Legacy blobs have no verifiable download target. Leave them encrypted

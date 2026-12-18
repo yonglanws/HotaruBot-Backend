@@ -372,6 +372,11 @@ func (s *Service) prepareApprovedBindingAccount(ctx context.Context, scope model
 	// Import is best-effort: an unavailable or temporarily missing export
 	// leaves the verified account bound, and the normal query/import path can
 	// retry it later.
+	release, err := s.acquireSaveOp(ctx)
+	if err != nil {
+		return commit, nil
+	}
+	defer release()
 	raw, err := s.upstream.Save(ctx, account.SaveServer, account.AccountID)
 	if err != nil {
 		return commit, nil

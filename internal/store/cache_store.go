@@ -7,6 +7,14 @@ import (
 	"time"
 )
 
+var (
+	// L2 is persistent SQLite storage; it still needs explicit ceilings so
+	// many distinct keys or large responses cannot grow ournotes.db forever.
+	cacheMaxPayloadBytes = 8 << 20
+	cacheMaxRows         = 4096
+	cacheMaxTotalBytes   = int64(256 << 20)
+)
+
 func (s *Store) CacheGet(ctx context.Context, key string) ([]byte, string, time.Time, bool, error) {
 	var payload []byte
 	var contentType string
@@ -27,6 +35,9 @@ func (s *Store) CacheGet(ctx context.Context, key string) ([]byte, string, time.
 }
 
 func (s *Store) CacheSet(ctx context.Context, key string, payload []byte, contentType string, ttl time.Duration) error {
+	if len(payload) > cacheMaxPayloadBytes {
+		return nil
+	}
 	now := time.Now().UTC()
 	expires := now.Add(ttl)
 	expiresAt := expires.Unix()
@@ -35,15 +46,68 @@ func (s *Store) CacheSet(ctx context.Context, key string, payload []byte, conten
 		// not stored as already expired.
 		expiresAt++
 	}
-	_, err := s.writeDB.ExecContext(ctx, `
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cache WHERE expires_at <= ?`, now.Unix()); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
 INSERT INTO cache(key, payload, content_type, fetched_at, expires_at) VALUES(?,?,?,?,?)
 ON CONFLICT(key) DO UPDATE SET
   payload=excluded.payload,
   content_type=excluded.content_type,
   fetched_at=excluded.fetched_at,
   expires_at=excluded.expires_at`,
-		key, payload, contentType, now.Unix(), expiresAt)
-	return err
+		key, payload, contentType, now.Unix(), expiresAt); err != nil {
+		return err
+	}
+	type cacheRow struct {
+		key  string
+		size int64
+	}
+	rows, err := tx.QueryContext(ctx, `
+SELECT key, length(payload) FROM cache
+ORDER BY CASE WHEN key=? THEN 1 ELSE 0 END, fetched_at ASC, expires_at ASC, key ASC`, key)
+	if err != nil {
+		return err
+	}
+	var ordered []cacheRow
+	var total int64
+	for rows.Next() {
+		var row cacheRow
+		if err := rows.Scan(&row.key, &row.size); err != nil {
+			rows.Close()
+			return err
+		}
+		ordered = append(ordered, row)
+		total += row.size
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	remaining := len(ordered)
+	var deleteKeys []string
+	for index := 0; index < len(ordered) &&
+		(remaining > cacheMaxRows || total > cacheMaxTotalBytes); index++ {
+		row := ordered[index]
+		if row.key == key {
+			continue
+		}
+		total -= row.size
+		remaining--
+		deleteKeys = append(deleteKeys, row.key)
+	}
+	for _, evicted := range deleteKeys {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM cache WHERE key=?`, evicted); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) CacheDeletePrefix(ctx context.Context, prefix string) (int64, error) {

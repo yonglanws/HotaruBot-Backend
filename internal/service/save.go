@@ -23,14 +23,132 @@ import (
 )
 
 const (
-	maxSaveGzipBytes    = 8 << 20
-	maxSaveJSONBytes    = 32 << 20
-	maxSummaryIDs       = 2000
-	maxSummaryKeys      = 256
-	maxSummaryNameBytes = 256
+	maxSaveGzipBytes       = 8 << 20
+	maxSaveJSONBytes       = 32 << 20
+	maxSummaryIDs          = 2000
+	maxSummaryKeys         = 256
+	maxSummaryNameBytes    = 256
+	maxSaveJSONDepth       = 48
+	maxSaveJSONNodes       = 1_000_000
+	maxSaveJSONArrayItems  = 100_000
+	maxSaveJSONObjectField = 4096
+	maxSaveJSONStringBytes = 1 << 20
+	maxSaveJSONNumberBytes = 128
+
+	// Save import, decryption and JSON decoding hold up to 32 MiB of plaintext
+	// in memory. Bound how many of these operations run at once across all
+	// bindings so a burst of concurrent chats cannot multiply that budget.
+	maxConcurrentSaveOps = 8
 )
 
 var ErrSaveFormat = errors.New("save format is not valid")
+
+// validateSaveJSON walks the JSON token stream without building a Go object
+// tree. Save files are capped by bytes (32 MiB) but a small gzip can expand
+// into millions of tiny values; bounding depth, node count, collection sizes
+// and string/number lengths prevents unbounded map/slice allocation.
+func validateSaveJSON(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	nodes := 0
+	var walk func(depth int) error
+	walk = func(depth int) error {
+		nodes++
+		if nodes > maxSaveJSONNodes {
+			return fmt.Errorf("%w: too many JSON nodes", ErrSaveFormat)
+		}
+		if depth > maxSaveJSONDepth {
+			return fmt.Errorf("%w: JSON nesting is too deep", ErrSaveFormat)
+		}
+		token, err := decoder.Token()
+		if err != nil {
+			return fmt.Errorf("%w: invalid JSON", ErrSaveFormat)
+		}
+		delim, ok := token.(json.Delim)
+		if !ok {
+			switch value := token.(type) {
+			case string:
+				if len(value) > maxSaveJSONStringBytes {
+					return fmt.Errorf("%w: JSON string is too long", ErrSaveFormat)
+				}
+			case json.Number:
+				if len(value.String()) > maxSaveJSONNumberBytes {
+					return fmt.Errorf("%w: JSON number is too long", ErrSaveFormat)
+				}
+			}
+			return nil
+		}
+		switch delim {
+		case '{':
+			fields := 0
+			for decoder.More() {
+				keyToken, err := decoder.Token()
+				if err != nil {
+					return fmt.Errorf("%w: invalid JSON object key", ErrSaveFormat)
+				}
+				key, ok := keyToken.(string)
+				if !ok {
+					return fmt.Errorf("%w: invalid JSON object key", ErrSaveFormat)
+				}
+				fields++
+				if fields > maxSaveJSONObjectField {
+					return fmt.Errorf("%w: JSON object has too many fields", ErrSaveFormat)
+				}
+				if len(key) > maxSaveJSONStringBytes {
+					return fmt.Errorf("%w: JSON object key is too long", ErrSaveFormat)
+				}
+				if err := walk(depth + 1); err != nil {
+					return err
+				}
+			}
+			end, err := decoder.Token()
+			if err != nil || end != json.Delim('}') {
+				return fmt.Errorf("%w: invalid JSON object", ErrSaveFormat)
+			}
+		case '[':
+			items := 0
+			for decoder.More() {
+				items++
+				if items > maxSaveJSONArrayItems {
+					return fmt.Errorf("%w: JSON array has too many items", ErrSaveFormat)
+				}
+				if err := walk(depth + 1); err != nil {
+					return err
+				}
+			}
+			end, err := decoder.Token()
+			if err != nil || end != json.Delim(']') {
+				return fmt.Errorf("%w: invalid JSON array", ErrSaveFormat)
+			}
+		default:
+			return fmt.Errorf("%w: invalid JSON delimiter", ErrSaveFormat)
+		}
+		return nil
+	}
+	if err := walk(0); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: trailing data after JSON object", ErrSaveFormat)
+	}
+	return nil
+}
+
+func decodeJSONObject(data []byte) (map[string]any, error) {
+	if len(data) == 0 || len(data) > maxSaveJSONBytes {
+		return nil, fmt.Errorf("%w: JSON size is out of range", ErrSaveFormat)
+	}
+	if err := validateSaveJSON(data); err != nil {
+		return nil, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var root map[string]any
+	if err := decoder.Decode(&root); err != nil {
+		return nil, fmt.Errorf("%w: not a JSON object", ErrSaveFormat)
+	}
+	return root, nil
+}
 
 // extractPlayer decompresses one gzip save and returns its _player object.
 func extractPlayer(raw []byte) (map[string]any, error) {
@@ -65,14 +183,9 @@ func parsePlayer(raw []byte) (map[string]any, string, error) {
 	sum := sha256.Sum256(decoded)
 	digest := hex.EncodeToString(sum[:])
 
-	decoder := json.NewDecoder(bytes.NewReader(decoded))
-	decoder.UseNumber()
-	var root map[string]any
-	if err := decoder.Decode(&root); err != nil {
-		return nil, "", fmt.Errorf("%w: not a JSON object", ErrSaveFormat)
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return nil, "", fmt.Errorf("%w: trailing data after JSON object", ErrSaveFormat)
+	root, err := decodeJSONObject(decoded)
+	if err != nil {
+		return nil, "", err
 	}
 	if player, ok := root["_player"].(map[string]any); ok {
 		return player, digest, nil
@@ -99,7 +212,27 @@ func (s *Service) ImportSave(ctx context.Context, bindingID int64) (model.Invent
 	return s.readInventory(ctx, snapshot)
 }
 
+func (s *Service) acquireSaveOp(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.saveOps == nil {
+		return func() {}, nil
+	}
+	select {
+	case s.saveOps <- struct{}{}:
+		return func() { <-s.saveOps }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (s *Service) downloadSave(ctx context.Context, snapshot model.SaveSnapshot) ([]byte, model.InventorySummary, error) {
+	release, err := s.acquireSaveOp(ctx)
+	if err != nil {
+		return nil, model.InventorySummary{}, err
+	}
+	defer release()
 	grant := snapshot.Grant
 	raw, err := s.upstream.Save(ctx, model.SaveServer(grant.Subject.Region), grant.DownloadAccountID)
 	if err != nil {
@@ -151,6 +284,11 @@ func (s *Service) importApprovedSave(ctx context.Context, binding model.Binding,
 	if eligible > 0 && !stale {
 		return nil
 	}
+	release, err := s.acquireSaveOp(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	player, digest, err := parsePlayer(raw)
 	if err != nil {
 		return err
@@ -197,9 +335,9 @@ func (s *Service) readInventory(ctx context.Context, snapshot model.SaveSnapshot
 }
 
 func (s *Service) SaveProgression(ctx context.Context, bindingID int64, refresh, autoImport bool) (model.SaveProgression, error) {
-	// Group scope is allowed here only so a sender's own /查资料 profile card
-	// can render save-derived bands/ranks/song progress; import and inventory
-	// remain private-only.
+	// Group scope is allowed here only for the sender's own profile card, card
+	// box, reward-mining and character pages reading an existing snapshot;
+	// import and inventory remain private-only.
 	state, err := s.authorizeDeckSave(ctx, bindingID)
 	if err != nil {
 		return model.SaveProgression{}, err
@@ -258,7 +396,7 @@ func (s *Service) importSaveSingleflight(ctx context.Context, state authorizedSa
 	defer s.flightWG.Done()
 	resVal, resErr := s.importFlights.do(ctx, s.flightCtx, key, &s.flightWG,
 		func(parent context.Context) (any, error) {
-			flightCtx, cancel := context.WithTimeout(parent, 2*time.Minute)
+			flightCtx, cancel := context.WithTimeout(parent, 90*time.Second)
 			defer cancel()
 			if hasScope {
 				flightCtx = WithRequestScope(flightCtx, scope)
@@ -291,6 +429,11 @@ func (s *Service) importSaveSingleflight(ctx context.Context, state authorizedSa
 // readPlayer must only be called after authorizing the exact snapshot. SQLite
 // checks the binding and the expected metadata in the same BLOB lookup.
 func (s *Service) readPlayer(ctx context.Context, snapshot model.SaveSnapshot) (map[string]any, model.InventorySummary, error) {
+	release, err := s.acquireSaveOp(ctx)
+	if err != nil {
+		return nil, model.InventorySummary{}, err
+	}
+	defer release()
 	blob, summary, err := s.store.GetSaveImport(ctx, snapshot)
 	if err != nil {
 		return nil, model.InventorySummary{}, hideStalePrivate(err)
@@ -299,10 +442,8 @@ func (s *Service) readPlayer(ctx context.Context, snapshot model.SaveSnapshot) (
 	if err != nil {
 		return nil, model.InventorySummary{}, err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(plain))
-	decoder.UseNumber()
-	var player map[string]any
-	if err := decoder.Decode(&player); err != nil {
+	player, err := decodeJSONObject(plain)
+	if err != nil {
 		return nil, model.InventorySummary{}, err
 	}
 	if saveAccountID(player["_profileId"]) != snapshot.Grant.DownloadAccountID {

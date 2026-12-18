@@ -75,6 +75,7 @@ type Service struct {
 	ranking           *rankingclient.Client
 	worker            *http.Client
 	deckQueue         chan deckTask
+	saveOps           chan struct{}
 	deckActive        atomic.Int64
 	deckFailed        atomic.Uint64
 	deckRuns          atomic.Uint64
@@ -136,6 +137,7 @@ func NewWithSaveOwnerVerifier(cfg config.Config, st Store, c *cache.Cache, box *
 			return http.ErrUseLastResponse
 		}},
 		deckQueue:     make(chan deckTask, queueSize),
+		saveOps:       make(chan struct{}, maxConcurrentSaveOps),
 		deckCtx:       deckCtx,
 		deckCancel:    deckCancel,
 		flightCtx:     flightCtx,

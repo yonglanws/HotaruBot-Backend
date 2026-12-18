@@ -188,6 +188,104 @@ func extractCharacterExps(player map[string]any) map[string]int64 {
 	return out
 }
 
+func numericDifficulty(raw any) (int, bool) {
+	switch v := raw.(type) {
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n >= 0 && n <= 4 {
+			return int(n), true
+		}
+	case float64:
+		if n := int(v); v == float64(n) && n >= 0 && n <= 4 {
+			return n, true
+		}
+	case int64:
+		if v >= 0 && v <= 4 {
+			return int(v), true
+		}
+	case int:
+		if v >= 0 && v <= 4 {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+// subListOneBased mirrors the plugin's _difficulty_scheme so nested old-format
+// save rows map to the same difficulties in cloud progression responses:
+// explicit 0 means zero-based, explicit 4 means one-based, numeric
+// _liveDifficulty rows default one-based and legacy _difficulty rows default
+// zero-based when 0/4 is absent.
+func subListOneBased(subList []any) bool {
+	hasValue, hasZero, hasFour, hasLive := false, false, false, false
+	for index, item := range subList {
+		if index >= maxProgressionSubRows {
+			break
+		}
+		row, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		raw := firstPresent(row, difficultyKeys...)
+		n, ok := numericDifficulty(raw)
+		if !ok {
+			continue
+		}
+		hasValue = true
+		switch n {
+		case 0:
+			hasZero = true
+		case 4:
+			hasFour = true
+		}
+		if row["_difficulty"] == nil && row["_liveDifficulty"] != nil {
+			hasLive = true
+		}
+	}
+	if !hasValue || hasZero {
+		return false
+	}
+	if hasFour {
+		return true
+	}
+	return hasLive
+}
+
+func resolveDifficultyWithScheme(raw any, index int, oneBased bool) string {
+	switch v := raw.(type) {
+	case bool:
+		return ""
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return resolveDifficultyIntScheme(int(n), oneBased)
+		}
+		return ""
+	case float64:
+		return resolveDifficultyIntScheme(int(v), oneBased)
+	case int64:
+		return resolveDifficultyIntScheme(int(v), oneBased)
+	case int:
+		return resolveDifficultyIntScheme(v, oneBased)
+	default:
+		return resolveDifficulty(raw, index)
+	}
+}
+
+func resolveDifficultyIntScheme(n int, oneBased bool) string {
+	if n == 0 {
+		return "easy"
+	}
+	if n == 4 {
+		return "expert"
+	}
+	if n >= 1 && n <= 3 {
+		if oneBased {
+			return difficultyNames[n-1]
+		}
+		return difficultyNames[n]
+	}
+	return ""
+}
+
 func resolveDifficulty(raw any, index int) string {
 	switch v := raw.(type) {
 	case bool:
@@ -348,6 +446,7 @@ func extractSongProgress(player map[string]any) []model.SongProgressEntry {
 				}
 			}
 			if subList != nil {
+				oneBased := subListOneBased(subList)
 				for idx, subItem := range subList {
 					if idx >= maxProgressionSubRows {
 						break
@@ -356,7 +455,7 @@ func extractSongProgress(player map[string]any) []model.SongProgressEntry {
 					if !ok {
 						continue
 					}
-					diff := resolveDifficulty(firstPresent(subRow, difficultyKeys...), idx)
+					diff := resolveDifficultyWithScheme(firstPresent(subRow, difficultyKeys...), idx, oneBased)
 					if diff != "" {
 						put(songID, diff, songRowStatus(subRow))
 					}
