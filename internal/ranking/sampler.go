@@ -192,6 +192,10 @@ func (s *Sampler) SampleEvent(ctx context.Context, event Event) error {
 		s.recordFailure(ctx, event, "parse", now)
 		return parseErr
 	}
+	// Store only the rows for the ladder that was requested. An upstream that
+	// ignores the rank filter must not grow the sample table or overwrite the
+	// configured tiers.
+	scores, anomalies = restrictToTiers(scores, anomalies, tiers)
 	changed, writeErr := s.recordSamples(ctx, event, scores, anomalies, now)
 	if writeErr != nil {
 		s.recordPollLog(ctx, event, now, elapsed, len(tiers), len(scores), "error", "write_samples")
@@ -404,6 +408,28 @@ func (s *Sampler) tiersFor(ctx context.Context, region string) []int {
 		tiers = s.cfg.Tiers
 	}
 	return CopyRanks(tiers)
+}
+
+func restrictToTiers(scores map[int]int64, anomalies map[int]string, tiers []int) (map[int]int64, map[int]string) {
+	if len(tiers) == 0 || len(scores) == 0 {
+		return scores, anomalies
+	}
+	allowed := make(map[int]struct{}, len(tiers))
+	for _, rank := range tiers {
+		allowed[rank] = struct{}{}
+	}
+	filteredScores := make(map[int]int64, len(scores))
+	filteredAnomalies := make(map[int]string)
+	for rank, score := range scores {
+		if _, ok := allowed[rank]; !ok {
+			continue
+		}
+		filteredScores[rank] = score
+		if anomaly := anomalies[rank]; anomaly != "" {
+			filteredAnomalies[rank] = anomaly
+		}
+	}
+	return filteredScores, filteredAnomalies
 }
 
 func (s *Sampler) bumpNoChange(event Event, changed int) int {

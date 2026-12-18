@@ -163,6 +163,36 @@ func TestSampleEventUsesTheRegionTiers(t *testing.T) {
 	}
 }
 
+func TestSampleEventStoresOnlyRequestedTiers(t *testing.T) {
+	store := openTestStore(t)
+	clock := newFixedClock(time.Unix(1_800_000_000, 0))
+	provider := &fakeRankingProvider{responses: [][]byte{
+		[]byte(`{"ranking":[{"rank":1,"point":100.5},{"rank":10,"point":50},{"rank":999,"point":7}]}`),
+	}}
+	sampler := testSampler(store, provider, clock)
+	event := Event{Region: "tw", EventID: 42, StartAt: clock.Unix() - 100, EndAt: clock.Unix() + 3600}
+	if err := sampler.SampleEvent(context.Background(), event); err != nil {
+		t.Fatal(err)
+	}
+	latest, err := store.LatestSamples(context.Background(), "tw", 42, []int{1, 10, 999})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := latest[999]; ok {
+		t.Fatal("rank outside the requested ladder was stored")
+	}
+	if latest[1].Score != 101 || latest[1].Anomaly != "rounded_point" || latest[10].Score != 50 {
+		t.Fatalf("requested tiers: %+v", latest)
+	}
+	var returned int
+	if err := store.readDB.QueryRow(`SELECT tiers_returned FROM ranking_poll_log LIMIT 1`).Scan(&returned); err != nil {
+		t.Fatal(err)
+	}
+	if returned != 2 {
+		t.Fatalf("poll log tiers_returned = %d, want 2", returned)
+	}
+}
+
 func TestSampleEventRecordsFailureAndBacksOff(t *testing.T) {
 	store := openTestStore(t)
 	clock := newFixedClock(time.Unix(1_800_000_000, 0))
