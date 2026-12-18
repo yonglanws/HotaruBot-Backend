@@ -294,3 +294,17 @@ func TestHTTPSaveOwnerVerifierIgnoresStaleInFlightResponses(t *testing.T) {
 		t.Fatalf("stale in-flight success reset the cooldown: calls=%d, want 2", calls.Load())
 	}
 }
+
+func TestParseVerifierRetryAfterClampsAbsurdValues(t *testing.T) {
+	for _, raw := range []string{"99999999999999999999", "999999999"} {
+		if got := parseVerifierRetryAfter(raw); got != 24*time.Hour {
+			t.Fatalf("parseVerifierRetryAfter(%q)=%v, want 24h", raw, got)
+		}
+	}
+	if got := parseVerifierRetryAfter("7"); got != 7*time.Second {
+		t.Fatalf("parseVerifierRetryAfter(7)=%v", got)
+	}
+	if got := parseVerifierRetryAfter("-7"); got != 0 {
+		t.Fatalf("parseVerifierRetryAfter(-7)=%v, want 0", got)
+	}
+}

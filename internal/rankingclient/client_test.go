@@ -216,6 +216,48 @@ func TestSuccessResetsTheFailureStreak(t *testing.T) {
 	}
 }
 
+func TestNonJSONSuccessRejected(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html>proxy error</html>`))
+	}))
+	defer server.Close()
+	client := New(server.URL, "key", "", time.Second)
+	_, err := client.Get(context.Background(), "/v1/events/tw", nil)
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) {
+		t.Fatalf("got %v", err)
+	}
+	if upstreamErr.Status != http.StatusBadGateway || upstreamErr.Code != "invalid_response" {
+		t.Fatalf("unexpected error: %+v", upstreamErr)
+	}
+}
+
+func TestErrorFieldsAndRetryAfterBounded(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "99999999999999999999")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"code":"` + strings.Repeat("c", 500) +
+			`","message":"` + strings.Repeat("错", 1000) + `"}}`))
+	}))
+	defer server.Close()
+	client := New(server.URL, "key", "", time.Second)
+	_, err := client.Get(context.Background(), "/v1/events/tw", nil)
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) {
+		t.Fatalf("got %v", err)
+	}
+	if len(upstreamErr.Code) > 64 {
+		t.Fatalf("code length=%d", len(upstreamErr.Code))
+	}
+	if len(upstreamErr.Message) > 512 {
+		t.Fatalf("message length=%d", len(upstreamErr.Message))
+	}
+	if upstreamErr.RetryAfter != 24*time.Hour {
+		t.Fatalf("retry after=%v", upstreamErr.RetryAfter)
+	}
+}
+
 func TestOversizedResponseReturnsTooLargeError(t *testing.T) {
 	oversized := strings.Repeat("a", int(maxBody)+128)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

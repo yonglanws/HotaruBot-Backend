@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
@@ -196,6 +197,14 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 		if len(payload) == 0 {
 			return json.RawMessage(`{}`), nil
 		}
+		if !json.Valid(payload) {
+			return nil, &upstream.Error{
+				Status:   http.StatusBadGateway,
+				Code:     "invalid_response",
+				Message:  "ranking service returned invalid JSON",
+				Upstream: upstreamName,
+			}
+		}
 		return json.RawMessage(payload), nil
 	}
 	return nil, errorFrom(response, payload)
@@ -220,10 +229,10 @@ func errorFrom(response *http.Response, payload []byte) error {
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(payload, &body)
-	code := strings.TrimSpace(body.Error.Code)
-	message := strings.TrimSpace(body.Error.Message)
+	code := boundErrorCode(body.Error.Code)
+	message := boundErrorMessage(body.Error.Message)
 	if message == "" {
-		message = truncate(strings.TrimSpace(string(payload)), 240)
+		message = truncateUTF8(strings.TrimSpace(string(payload)), 240)
 	}
 	if message == "" {
 		message = http.StatusText(response.StatusCode)
@@ -268,15 +277,54 @@ func parseRetryAfter(raw string) time.Duration {
 	if raw == "" {
 		return 0
 	}
-	if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
+	const maxRetryAfter = 24 * time.Hour
+	if seconds, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		if seconds >= int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter
+		}
 		return time.Duration(seconds) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
+		return maxRetryAfter
 	}
 	if when, err := http.ParseTime(raw); err == nil {
 		if remaining := time.Until(when); remaining > 0 {
+			if remaining > maxRetryAfter {
+				return maxRetryAfter
+			}
 			return remaining
 		}
 	}
 	return 0
+}
+
+func boundErrorCode(value string) string {
+	return truncateUTF8(strings.TrimSpace(value), 64)
+}
+
+func boundErrorMessage(value string) string {
+	value = strings.TrimSpace(value)
+	const limit = 512
+	if len(value) <= limit {
+		return value
+	}
+	const ellipsis = "…"
+	return truncateUTF8(value, limit-len(ellipsis)) + ellipsis
+}
+
+func truncateUTF8(value string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if len(value) <= limit {
+		return value
+	}
+	for limit > 0 && !utf8.RuneStart(value[limit]) {
+		limit--
+	}
+	return value[:limit]
 }
 
 func (c *Client) allow() (probe bool, ok bool, generation uint64) {
@@ -341,15 +389,4 @@ func (c *Client) record(err error, probe bool, generation uint64) {
 		c.failures = 0
 		c.generation++
 	}
-}
-
-func truncate(value string, limit int) string {
-	if len(value) <= limit {
-		return value
-	}
-	runes := []rune(value)
-	if len(runes) <= limit {
-		return value
-	}
-	return string(runes[:limit])
 }

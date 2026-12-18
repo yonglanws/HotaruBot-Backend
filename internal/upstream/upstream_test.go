@@ -79,6 +79,17 @@ func TestHTTPClientBoundsUpstreamErrorFields(t *testing.T) {
 	}
 }
 
+func TestParseRetryAfterClampsAbsurdValues(t *testing.T) {
+	for _, raw := range []string{"99999999999999999999", "999999999"} {
+		if got := parseRetryAfter(raw); got != 24*time.Hour {
+			t.Fatalf("parseRetryAfter(%q)=%v, want 24h", raw, got)
+		}
+	}
+	if got := parseRetryAfter("7"); got != 7*time.Second {
+		t.Fatalf("parseRetryAfter(7)=%v", got)
+	}
+}
+
 func TestOpenPlatformSavePath(t *testing.T) {
 	var gotPath, gotAccept string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

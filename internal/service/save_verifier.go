@@ -363,11 +363,23 @@ func parseVerifierRetryAfter(raw string) time.Duration {
 	if raw == "" {
 		return 0
 	}
-	if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
+	const maxRetryAfter = 24 * time.Hour
+	if seconds, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		if seconds >= int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter
+		}
 		return time.Duration(seconds) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
+		return maxRetryAfter
 	}
 	if when, err := http.ParseTime(raw); err == nil {
 		if remaining := time.Until(when); remaining > 0 {
+			if remaining > maxRetryAfter {
+				return maxRetryAfter
+			}
 			return remaining
 		}
 	}
