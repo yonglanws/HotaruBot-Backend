@@ -66,7 +66,9 @@ node scripts/build-ournotes-engine.mjs --out /tmp/ournotes-engine --source /path
 脚本固定拉取 `src/engine-pin.mjs` 中的 StarMoe-org/ournotes-deck commit（当前
 `9b175a041b995f3856d7c76bd87228f63f0c5052`，`feat/moenotes-search-port` 分支，版本 `0.0.12`），
 生成 `runtime.json`、`ournotes_recommend_wasm.js`、`ournotes_recommend_wasm_bg.wasm` 与两份上游许可证。
-本地可用 `file://` URL 加载。
+本地可用 `file://` URL 加载。构建脚本可选环境变量：`OURNOTES_DECK_TARGET_DIR` 覆盖默认输出目录
+（`worker/engine/`）；`OURNOTES_DATASET_STORAGE_BASE` / `OURNOTES_DATASET_SITE_BASE` 覆盖
+`build-live-dataset.mjs` 拉取数据与站点的默认基址。
 
 ### 构建合并后的当前数据集（推荐）
 
