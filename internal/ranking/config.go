@@ -13,6 +13,13 @@ import (
 	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
+// Bounds prevent pathological worker pools or retry loops (and int overflow
+// in MaxRetries+1) from env values.
+const (
+	maxRankingSampleWorkers = 256
+	maxRankingRetryMax      = 100
+)
+
 // Config is the moenotes-ranking process configuration. Every field comes from
 // an environment variable; values are never written to logs.
 type Config struct {
@@ -123,8 +130,8 @@ func LoadConfig() (Config, error) {
 	if cfg.SampleWorkers, err = envInt("RANKING_SAMPLE_WORKERS", 2); err != nil {
 		return Config{}, err
 	}
-	if cfg.SampleWorkers < 1 {
-		return Config{}, fmt.Errorf("RANKING_SAMPLE_WORKERS must be at least 1")
+	if cfg.SampleWorkers < 1 || cfg.SampleWorkers > maxRankingSampleWorkers {
+		return Config{}, fmt.Errorf("RANKING_SAMPLE_WORKERS must be between 1 and %d", maxRankingSampleWorkers)
 	}
 	if cfg.Timeout, err = envDuration("RANKING_TIMEOUT", 10*time.Second); err != nil {
 		return Config{}, err
@@ -132,8 +139,8 @@ func LoadConfig() (Config, error) {
 	if cfg.RetryMax, err = envInt("RANKING_RETRY_MAX", 3); err != nil {
 		return Config{}, err
 	}
-	if cfg.RetryMax < 0 {
-		return Config{}, fmt.Errorf("RANKING_RETRY_MAX must not be negative")
+	if cfg.RetryMax < 0 || cfg.RetryMax > maxRankingRetryMax {
+		return Config{}, fmt.Errorf("RANKING_RETRY_MAX must be between 0 and %d", maxRankingRetryMax)
 	}
 	defaultSample := 60 * time.Second
 	defaultFast := 30 * time.Second

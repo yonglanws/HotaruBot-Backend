@@ -235,7 +235,14 @@ func (s *Sampler) SampleEvent(ctx context.Context, event Event) error {
 }
 
 func (s *Sampler) fetch(ctx context.Context, event Event, tiers []int) (json.RawMessage, error) {
-	attempts := s.cfg.MaxRetries + 1
+	maxRetries := s.cfg.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	if maxRetries > maxRankingRetryMax {
+		maxRetries = maxRankingRetryMax
+	}
+	attempts := maxRetries + 1
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
 		// Every attempt consumes the shared gateway budget, not just the first.

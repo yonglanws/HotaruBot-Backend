@@ -195,6 +195,28 @@ func TestIntConfigRejectsInvalidValues(t *testing.T) {
 	}
 }
 
+func TestIntConfigRejectsOutOfRangeValues(t *testing.T) {
+	for _, test := range []struct {
+		key, value string
+	}{
+		{"UPSTREAM_MAX_CONCURRENCY", "1025"},
+		{"MAX_BINDINGS_PER_REGION", "1001"},
+		{"DECK_MAX_CONCURRENT", "1025"},
+		{"DECK_QUEUE_SIZE", "100001"},
+		{"DECK_MAX_PENDING_PER_USER", "10001"},
+		{"DECK_JOB_KEEP", "10001"},
+		{"DECK_MAX_CONCURRENT", "9223372036854775807"},
+	} {
+		t.Run(test.key+"_"+test.value, func(t *testing.T) {
+			baseEnv(t)
+			t.Setenv(test.key, test.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected out-of-range %s=%q to fail startup", test.key, test.value)
+			}
+		})
+	}
+}
+
 func TestArenaLookupConfig(t *testing.T) {
 	baseEnv(t)
 	cfg, err := Load()

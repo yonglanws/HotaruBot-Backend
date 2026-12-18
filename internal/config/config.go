@@ -238,11 +238,29 @@ func Load() (Config, error) {
 			return cfg, fmt.Errorf("CLOUD_API_KEY is required (set ALLOW_DEV_API_KEY=1 only for local development)")
 		}
 	}
+	if cfg.UpstreamMaxConcurrency > maxUpstreamMaxConcurrency {
+		return cfg, fmt.Errorf("UPSTREAM_MAX_CONCURRENCY must be at most %d (got %d)", maxUpstreamMaxConcurrency, cfg.UpstreamMaxConcurrency)
+	}
 	if cfg.UpstreamMaxConcurrency < 1 {
 		cfg.UpstreamMaxConcurrency = 1
 	}
+	if cfg.DeckMaxConcurrent > maxDeckMaxConcurrent {
+		return cfg, fmt.Errorf("DECK_MAX_CONCURRENT must be at most %d (got %d)", maxDeckMaxConcurrent, cfg.DeckMaxConcurrent)
+	}
+	if cfg.DeckQueueSize > maxDeckQueueSize {
+		return cfg, fmt.Errorf("DECK_QUEUE_SIZE must be at most %d (got %d)", maxDeckQueueSize, cfg.DeckQueueSize)
+	}
+	if cfg.DeckMaxPendingPerUser > maxDeckMaxPendingPerUser {
+		return cfg, fmt.Errorf("DECK_MAX_PENDING_PER_USER must be at most %d (got %d)", maxDeckMaxPendingPerUser, cfg.DeckMaxPendingPerUser)
+	}
 	if cfg.DeckJobKeep < 0 {
 		return cfg, fmt.Errorf("DECK_JOB_KEEP must not be negative (got %d)", cfg.DeckJobKeep)
+	}
+	if cfg.DeckJobKeep > maxDeckJobKeep {
+		return cfg, fmt.Errorf("DECK_JOB_KEEP must be at most %d (got %d)", maxDeckJobKeep, cfg.DeckJobKeep)
+	}
+	if cfg.MaxBindingsPerRegion > maxBindingsPerRegion {
+		return cfg, fmt.Errorf("MAX_BINDINGS_PER_REGION must be at most %d (got %d)", maxBindingsPerRegion, cfg.MaxBindingsPerRegion)
 	}
 	// Rate limits are resolved strictly: a typo must fail startup instead of
 	// silently leaving the limiter disabled.
@@ -378,6 +396,17 @@ var durationEnvKeys = []string{
 	"RANKING_CACHE_TTL_PREDICT", "RANKING_CACHE_TTL_EVENTS",
 	"OWNER_VERIFIER_TIMEOUT", "BINDING_LINK_COOLDOWN", "DECK_JOB_TTL",
 }
+
+// Upper bounds keep a typo or malicious env value from allocating an
+// enormous worker pool, queue channel or per-binding retention cap at startup.
+const (
+	maxUpstreamMaxConcurrency = 1024
+	maxDeckMaxConcurrent      = 1024
+	maxDeckQueueSize          = 100000
+	maxDeckMaxPendingPerUser  = 10000
+	maxDeckJobKeep            = 10000
+	maxBindingsPerRegion      = 1000
+)
 
 var intEnvKeys = []string{
 	"UPSTREAM_MAX_CONCURRENCY", "MAX_BINDINGS_PER_REGION",

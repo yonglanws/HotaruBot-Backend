@@ -78,7 +78,7 @@ cd deploy
 | | `DECK_MAX_PENDING_PER_USER` | 单个发送者允许同时处于 `queued`/`running` 的组卡任务上限（默认 `4`）；超出返回 `429 deck_user_limit` |
 | | `DECK_JOB_TTL` / `DECK_JOB_KEEP` | 旧组卡任务清理周期与每绑定保留条数（默认 `168h` / `20`；负数会阻止启动） |
 
-> 配置解析采用 fail-fast：所有时长变量必须是非负 duration（或纯秒数），`UPSTREAM_MAX_CONCURRENCY`、`MAX_BINDINGS_PER_REGION`、`DECK_MAX_CONCURRENT`、`DECK_QUEUE_SIZE`、`DECK_MAX_PENDING_PER_USER`、`DECK_JOB_KEEP` 必须是整数；格式错误或溢出会阻止启动，而不是静默回退默认值。密钥/Token 变量若仍是模板占位符（如 `change-me...`、`sm_live_xxxx...`），cloud、ranking 与 worker 均会拒绝启动；错误信息只包含变量名，不回显值。
+> 配置解析采用 fail-fast：所有时长变量必须是非负 duration（或纯秒数），`UPSTREAM_MAX_CONCURRENCY`、`MAX_BINDINGS_PER_REGION`、`DECK_MAX_CONCURRENT`、`DECK_QUEUE_SIZE`、`DECK_MAX_PENDING_PER_USER`、`DECK_JOB_KEEP` 必须是整数；格式错误、溢出或超出上限（分别为 `1024`、`1000`、`1024`、`100000`、`10000`、`10000`）会阻止启动，而不是静默回退默认值或尝试分配超大通道/协程池。密钥/Token 变量若仍是模板占位符（如 `change-me...`、`sm_live_xxxx...`），cloud、ranking 与 worker 均会拒绝启动；错误信息只包含变量名，不回显值。
 
 调整挂载目录权限并启动：
 
