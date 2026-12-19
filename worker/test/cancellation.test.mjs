@@ -1166,6 +1166,44 @@ test("dense JSON below 4 MiB is charged by structural heap estimate before parsi
   assert.equal(thread.posted.length, 0, "dense JSON must be rejected before parsing");
 });
 
+test("pathological JSON token count is rejected before parsing", { timeout: 10_000 }, async (t) => {
+  const { server, token, thread } = await startServer(t);
+  const count = 4_000_001;
+  const payload = Buffer.from("[" + "0,".repeat(count - 1) + "0]");
+  const result = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: server.address().port,
+        path: "/v1/recommend?too-many-tokens",
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "content-length": String(payload.length),
+        },
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode,
+            body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+          });
+        });
+      }
+    );
+    req.on("error", reject);
+    req.end(payload);
+  });
+  assert.equal(result.status, 413);
+  assert.equal(result.body.error.code, "invalid_request");
+  assert.match(result.body.error.message, /too complex/);
+  assert.equal(thread.posted.length, 0, "pathological JSON must not be parsed");
+});
+
 test("postMessage failures reject the job instead of crashing the pool", async (t) => {
   const { pool, thread } = makePool(t);
   await pool.readyPromise;

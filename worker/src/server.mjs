@@ -533,7 +533,6 @@ const server = http.createServer(async (req, res) => {
             null,
             { connection: "close" }
           );
-          res.once("finish", () => req.destroy());
           return;
         }
         const accountedLength = Math.max(
