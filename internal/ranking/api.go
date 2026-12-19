@@ -470,7 +470,10 @@ type rankingEventInput struct {
 	RankingEnabled *bool  `json:"rankingEnabled"`
 }
 
-var errTooManyRankingEvents = errors.New("too many ranking events")
+var (
+	errTooManyRankingEvents = errors.New("too many ranking events")
+	errTooManyRankingRanks  = errors.New("too many ranking ranks")
+)
 
 // decodeBoundedRawJSONArray validates an array one element at a time and stops
 // before materializing entries beyond the limit. The admin event import uses
@@ -510,6 +513,61 @@ func decodeBoundedRawJSONArray(raw []byte, limit int) ([]json.RawMessage, error)
 		return nil, errors.New("trailing JSON data")
 	}
 	return items, nil
+}
+
+// decodeBoundedRankArray streams a JSON array of integers, deduplicating while
+// walking so a 1 MiB array of repeated or unique ranks cannot materialize an
+// unbounded []int before the MaxRanks limit is enforced. Non-integer or
+// malformed entries are reported as errors; NormalizeRanks keeps validating
+// positivity, sorting and empty-input semantics.
+func decodeBoundedRankArray(raw []byte, limit int) ([]int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] != '[' {
+		return nil, errors.New("expected JSON array")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.UseNumber()
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '[' {
+		return nil, errors.New("expected JSON array")
+	}
+	ranks := make([]int, 0, min(limit, 16))
+	seen := make(map[int]struct{}, min(limit, 16))
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return nil, err
+		}
+		number, ok := token.(json.Number)
+		if !ok {
+			return nil, errors.New("expected integer rank")
+		}
+		value, err := strconv.Atoi(number.String())
+		if err != nil {
+			return nil, errors.New("expected integer rank")
+		}
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		if len(ranks) >= limit {
+			return nil, errTooManyRankingRanks
+		}
+		seen[value] = struct{}{}
+		ranks = append(ranks, value)
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, err
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("trailing JSON data")
+	}
+	return ranks, nil
 }
 
 func (s *Server) handleAdminImportEvents(w http.ResponseWriter, r *http.Request) {
@@ -600,12 +658,22 @@ func (s *Server) handleAdminTiers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Ranks []int `json:"ranks"`
+		Ranks json.RawMessage `json:"ranks"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	ranks, err := NormalizeRanks(body.Ranks, MaxRanks)
+	rawRanks, err := decodeBoundedRankArray(body.Ranks, MaxRanks)
+	if errors.Is(err, errTooManyRankingRanks) {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request",
+			fmt.Sprintf("too many ranks: at most %d unique ranks", MaxRanks))
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	ranks, err := NormalizeRanks(rawRanks, MaxRanks)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return

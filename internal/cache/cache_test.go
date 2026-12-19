@@ -594,35 +594,43 @@ func TestPurgePrefixDoesNotRewarmStaleL2FromRetriedWaiter(t *testing.T) {
 	}()
 	<-backend.started
 
-	// The invalidated first waiter retries. It must not read the L2 entry that
-	// this purge is about to delete, nor repopulate L1 with it.
-	select {
-	case got := <-firstCh:
-		t.Fatalf("invalidated waiter returned before purge finished: %+v", got)
-	case <-time.After(100 * time.Millisecond):
-	}
-	close(backend.release)
-	if err := <-purgeDone; err != nil {
-		t.Fatal(err)
-	}
+	// The invalidated first waiter retries through the purge gate: it bypasses
+	// stale L2/L1 and may return fresh data while the backend delete is still
+	// running, without blocking unrelated cache keys.
 	select {
 	case got := <-firstCh:
 		if got.err != nil || got.payload != `{"generation":"new"}` {
 			t.Fatalf("retried waiter = %+v, want fresh load", got)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("retried waiter did not finish")
+		t.Fatal("retried waiter did not finish while purge was deleting L2")
 	}
-	// A later call must be served from the fresh L1 entry, not the stale one.
+	close(backend.release)
+	if err := <-purgeDone; err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	if elem, ok := c.items[key]; ok {
+		if got := string(elem.Value.(*memEntry).payload); got != `{"generation":"new"}` {
+			c.mu.Unlock()
+			t.Fatalf("stale L1 value survived purge: %q", got)
+		}
+	}
+	c.mu.Unlock()
+	if payload, _, _, ok, _ := backend.CacheGet(ctx, key); ok && string(payload) != `{"generation":"new"}` {
+		t.Fatalf("stale L2 value survived purge: %q", payload)
+	}
+	// A later call must return fresh data (cached L1 or a fresh load), never the
+	// stale snapshot that predated the purge.
 	payload, err := c.FetchJSON(ctx, key, time.Minute, func(context.Context) ([]byte, error) {
-		t.Error("post-purge fetch reached the loader; fresh result was not cached")
-		return []byte(`{"generation":"newer"}`), nil
+		loads.Add(1)
+		return []byte(`{"generation":"new"}`), nil
 	})
 	if err != nil || string(payload) != `{"generation":"new"}` {
-		t.Fatalf("fetch after purge = %q, %v; stale L1/L2 value survived", payload, err)
+		t.Fatalf("fetch after purge = %q, %v; stale value survived", payload, err)
 	}
-	if got := loads.Load(); got != 2 {
-		t.Fatalf("loads = %d, want 2 (one canceled, one fresh)", got)
+	if got := loads.Load(); got < 2 {
+		t.Fatalf("loads = %d, want at least 2 (canceled and fresh)", got)
 	}
 }
 

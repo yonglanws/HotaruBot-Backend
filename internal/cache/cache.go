@@ -175,9 +175,14 @@ func (c *Cache) FetchJSONWithNegative(ctx context.Context, key string, ttl, nega
 		c.flightMu.Unlock()
 		return nil, ErrCacheClosed
 	}
-	if err, ok := c.negativeResult(key); ok {
-		c.flightMu.Unlock()
-		return nil, err
+	// A purge registered after the negative entry was stored clears memory
+	// after releasing flightMu. Treat an active purge for this key as a miss so
+	// a concurrent caller cannot replay pre-purge negative state.
+	if c.purgeGateLocked(key) == nil {
+		if err, ok := c.negativeResult(key); ok {
+			c.flightMu.Unlock()
+			return nil, err
+		}
 	}
 	epoch := c.purgeEpoch
 	c.flightMu.Unlock()
@@ -575,14 +580,15 @@ func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
 	// prefix in one flightMu critical section. Publishing flights are removed
 	// from the map (so no one joins them), marked invalidated (so waiters retry
 	// instead of returning pre-purge data), and waited on before the final
-	// clear; new loads for the prefix wait on the gate so they cannot read the
-	// L2 entry while it is still pending deletion.
+	// clear; new loads for the prefix see the gate, bypass both cache levels
+	// and load fresh data while the L2 deletion is pending.
 	c.flightMu.Lock()
 	if c.closed {
 		c.flightMu.Unlock()
 		return 0, ErrCacheClosed
 	}
 	c.purgeWG.Add(1)
+	defer c.purgeWG.Done()
 	c.purgeEpoch++
 	c.purges = append(c.purges, gate)
 	var publishing []chan struct{}
@@ -598,14 +604,20 @@ func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
 		f.cancel()
 	}
 	c.flightMu.Unlock()
+
+	// Keep the purge gate active but release the global flight lock during
+	// memory clears, publishing drains and backend I/O. Unrelated keys and
+	// Cache.Close must not block for the duration of a slow L2 delete. New
+	// loads for this prefix see purgeActive and bypass both cache levels; old
+	// publishing flights are drained before the final memory clear so their
+	// stale writes and L1 fills cannot survive the purge.
 	c.purgeMemoryPrefix(prefix)
 	for _, done := range publishing {
 		<-done
 	}
-	c.flightMu.Lock()
 	c.purgeMemoryPrefix(prefix)
 	deleted, err := c.store.CacheDeletePrefix(ctx, prefix)
-	c.purgeMemoryPrefix(prefix)
+	c.flightMu.Lock()
 	for i, active := range c.purges {
 		if active == gate {
 			c.purges = append(c.purges[:i], c.purges[i+1:]...)
@@ -614,7 +626,6 @@ func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
 	}
 	close(gate.done)
 	c.flightMu.Unlock()
-	c.purgeWG.Done()
 	return deleted, err
 }
 

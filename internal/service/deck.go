@@ -25,6 +25,119 @@ const maxWorkerResponse = 8 << 20
 const maxCatalogResponse = 4 << 20
 const deckCatalogTTL = time.Hour
 
+const (
+	maxDeckGoalDepth        = 32
+	maxDeckGoalNodes        = 20_000
+	maxDeckGoalArrayItems   = 5_000
+	maxDeckGoalObjectFields = 1_000
+	maxDeckGoalStringBytes  = 64 << 10
+	maxDeckGoalNumberBytes  = 128
+)
+
+var errDeckGoalNotObject = errors.New("deck goal is not a JSON object")
+
+// validateDeckGoalJSON walks the goal token stream with fixed depth/node/field
+// limits so a 1 MiB body cannot materialize an unbounded generic JSON tree
+// before the object-shape check. It accepts any valid JSON object (including
+// empty) and rejects trailing data.
+func validateDeckGoalJSON(raw []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	nodes := 0
+	first := true
+	var walk func(depth int) error
+	walk = func(depth int) error {
+		nodes++
+		if nodes > maxDeckGoalNodes {
+			return errors.New("too many JSON nodes")
+		}
+		if depth > maxDeckGoalDepth {
+			return errors.New("JSON nesting is too deep")
+		}
+		token, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		if first {
+			first = false
+			delim, ok := token.(json.Delim)
+			if !ok || delim != '{' {
+				return errDeckGoalNotObject
+			}
+		}
+		delim, ok := token.(json.Delim)
+		if !ok {
+			switch value := token.(type) {
+			case string:
+				if len(value) > maxDeckGoalStringBytes {
+					return errors.New("JSON string is too long")
+				}
+			case json.Number:
+				if len(value.String()) > maxDeckGoalNumberBytes {
+					return errors.New("JSON number is too long")
+				}
+			case nil, bool:
+			default:
+				return errors.New("invalid JSON token")
+			}
+			return nil
+		}
+		switch delim {
+		case '{':
+			fields := 0
+			for decoder.More() {
+				keyToken, err := decoder.Token()
+				if err != nil {
+					return err
+				}
+				key, ok := keyToken.(string)
+				if !ok {
+					return errors.New("invalid JSON object key")
+				}
+				fields++
+				if fields > maxDeckGoalObjectFields {
+					return errors.New("JSON object has too many fields")
+				}
+				if len(key) > maxDeckGoalStringBytes {
+					return errors.New("JSON object key is too long")
+				}
+				if err := walk(depth + 1); err != nil {
+					return err
+				}
+			}
+			end, err := decoder.Token()
+			if err != nil || end != json.Delim('}') {
+				return errors.New("invalid JSON object")
+			}
+		case '[':
+			items := 0
+			for decoder.More() {
+				items++
+				if items > maxDeckGoalArrayItems {
+					return errors.New("JSON array has too many items")
+				}
+				if err := walk(depth + 1); err != nil {
+					return err
+				}
+			}
+			end, err := decoder.Token()
+			if err != nil || end != json.Delim(']') {
+				return errors.New("invalid JSON array")
+			}
+		default:
+			return errors.New("invalid JSON delimiter")
+		}
+		return nil
+	}
+	if err := walk(0); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("trailing JSON data")
+	}
+	return nil
+}
+
 func (s *Service) CreateDeckJob(ctx context.Context, bindingID, eventID, songID int64, difficulty string, goal json.RawMessage) (model.DeckJob, error) {
 	if bindingID <= 0 {
 		return model.DeckJob{}, ErrProofRequired
@@ -42,12 +155,12 @@ func (s *Service) CreateDeckJob(ctx context.Context, bindingID, eventID, songID 
 	if len(goal) == 0 {
 		goal = json.RawMessage("{}")
 	}
-	var probe any
-	if err := json.Unmarshal(goal, &probe); err != nil {
-		return model.DeckJob{}, &ValidationError{Field: "goal", Message: "must be valid JSON"}
-	}
-	if _, ok := probe.(map[string]any); !ok {
-		return model.DeckJob{}, &ValidationError{Field: "goal", Message: "must be a JSON object"}
+	if err := validateDeckGoalJSON(goal); err != nil {
+		message := "must be valid JSON"
+		if errors.Is(err, errDeckGoalNotObject) {
+			message = "must be a JSON object"
+		}
+		return model.DeckJob{}, &ValidationError{Field: "goal", Message: message}
 	}
 	state, err := s.authorizeDeckSave(ctx, bindingID)
 	if err != nil {
