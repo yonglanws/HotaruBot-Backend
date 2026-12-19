@@ -91,6 +91,15 @@ function drainRequest(req) {
   req.resume();
 }
 
+function requestHasBody(req) {
+  const transferEncoding = req.headers["transfer-encoding"];
+  if (typeof transferEncoding === "string" && transferEncoding.trim() !== "") return true;
+  const declared = req.headers["content-length"];
+  if (typeof declared !== "string" || declared.trim() === "") return false;
+  const value = Number(declared);
+  return Number.isFinite(value) && value > 0;
+}
+
 function authorized(req) {
   if (config.allowUnauthenticated) return true;
   if (!config.workerToken) return false;
@@ -194,9 +203,15 @@ const pool = new Pool({
   initTimeoutMs: config.initTimeoutMs,
 });
 
+const META_RETRY_DEFAULT_MS = 30_000;
+const HEAP_ACCOUNTING_THRESHOLD_BYTES = 4 << 20;
+function accountedBodyBytes(size) {
+  return size > HEAP_ACCOUNTING_THRESHOLD_BYTES ? size * 2 : size;
+}
+
 const meta = {};
 const metaPromises = {};
-const metaFailed = new Set();
+const metaFailed = new Map();
 function startMusicMeta(line) {
   let promise;
   promise = loadMusicMeta(line, config).then(
@@ -207,9 +222,9 @@ function startMusicMeta(line) {
     },
     (error) => {
       // Clear the rejected one-shot promise so /v1/catalog/:line can retry
-      // loading metadata instead of degrading permanently.
+      // after a cooldown instead of degrading permanently or hammering upstream.
       if (metaPromises[line] === promise) delete metaPromises[line];
-      metaFailed.add(line);
+      metaFailed.set(line, Date.now() + (config.metaRetryCooldownMs ?? META_RETRY_DEFAULT_MS));
       throw error;
     }
   );
@@ -280,6 +295,21 @@ const server = http.createServer(async (req, res) => {
       writeError(res, status, "unavailable", "worker is shutting down", requestId);
       return;
     }
+    if (!(path === "/v1/recommend" && req.method === "POST") && requestHasBody(req)) {
+      status = 413;
+      drainRequest(req);
+      writeError(
+        res,
+        status,
+        "invalid_request",
+        "request body is not accepted for this route",
+        requestId,
+        null,
+        { connection: "close" }
+      );
+      res.once("finish", () => req.destroy());
+      return;
+    }
     if (path === "/healthz" && req.method === "GET") {
       const state = pool.status();
       status = state.ready > 0 ? 200 : 503;
@@ -321,9 +351,10 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       let pendingMeta = metaPromises[line];
-      if (!pendingMeta && metaFailed.has(line) && !meta[line]) {
+      const retryAt = metaFailed.get(line);
+      if (!pendingMeta && retryAt !== undefined && Date.now() >= retryAt && !meta[line]) {
         // Metadata failed earlier and the failed promise was cleared; retry
-        // lazily on demand. Concurrent catalog requests share this attempt.
+        // after the per-line cooldown. Concurrent catalog requests share it.
         pendingMeta = startMusicMeta(line);
       }
       if (pendingMeta) await pendingMeta.catch(() => {});
@@ -456,6 +487,10 @@ const server = http.createServer(async (req, res) => {
           body = null;
         }
         const timeLimitMs = safeTimeLimit(payload);
+        const accountedLength = accountedBodyBytes(bodyLength);
+        if (accountedLength !== reservation.sizeBytes) {
+          reservation.resize(accountedLength);
+        }
         const controller = new AbortController();
         const socket = req.socket;
         // IncomingMessage can close after a normal upload. Watch the response, or
@@ -470,7 +505,7 @@ const server = http.createServer(async (req, res) => {
             payload,
             timeLimitMs,
             controller.signal,
-            bodyLength,
+            accountedLength,
             reservation
           );
           // pool.submit keeps its own reference to payload while queued; the
@@ -520,11 +555,12 @@ const server = http.createServer(async (req, res) => {
       writeError(res, status, "internal_error", "internal error", requestId);
     }
   } finally {
-    log(status >= 500 ? "warn" : "info", "http", {
+    const loggedStatus = res.headersSent ? res.statusCode : status;
+    log(loggedStatus >= 500 ? "warn" : "info", "http", {
       requestId,
       method: req.method,
       path,
-      status,
+      status: loggedStatus,
       ms: Date.now() - started,
     });
   }
@@ -570,7 +606,7 @@ try {
   const outcome = await pool.startupOutcome();
   if (outcome.ok) {
     log("info", "worker pool recovered during startup retries", pool.status());
-  } else {
+  } else if (!shuttingDown) {
     log("error", "worker pool could not start after retries", {
       error: outcome.error.message,
     });

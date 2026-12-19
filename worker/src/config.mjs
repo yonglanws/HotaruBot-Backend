@@ -97,6 +97,7 @@ export const config = {
     max: 600_000,
   }),
   initTimeoutMs: intEnv("WORKER_INIT_TIMEOUT_MS", 120_000, { min: 1, max: 600_000 }),
+  metaRetryCooldownMs: intEnv("WORKER_META_RETRY_MS", 30_000, { min: 0, max: 600_000 }),
   requestTimeoutMs,
   logLevel: (process.env.LOG_LEVEL || "info").toLowerCase(),
 };

@@ -609,6 +609,7 @@ test("failed music metadata load retries on a later catalog request", { timeout:
     datasets: ["intl"],
     musicData: { intl: metaBase, jp: metaBase },
     dataDir,
+    metaRetryCooldownMs: 0,
   });
   const requestCatalog = () =>
     new Promise((resolve, reject) => {
@@ -662,6 +663,66 @@ test("failed music metadata load retries on a later catalog request", { timeout:
   const second = await requestCatalog();
   assert.equal(second.status, 200);
   assert.equal(second.body.musics[0].title, "Retry Song");
+});
+
+test("failed metadata retries honor the cooldown before fetching again", { timeout: 5_000 }, async (t) => {
+  const requests = [];
+  const metaServer = http.createServer((req, res) => {
+    requests.push(req.url);
+    res.writeHead(404);
+    res.end("missing");
+  });
+  await new Promise((resolve) => metaServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => metaServer.close(resolve)));
+  const base = `http://127.0.0.1:${metaServer.address().port}/meta`;
+  const { send } = await startServer(t, {
+    datasets: ["intl"],
+    musicData: { intl: base, jp: base },
+    metaRetryCooldownMs: 30_000,
+  });
+  await waitFor(() => requests.length >= 2, "initial metadata failure");
+  const before = requests.length;
+  const first = await send("/v1/catalog/intl").response;
+  const second = await send("/v1/catalog/intl").response;
+  assert.equal(first.status, 503);
+  assert.equal(second.status, 503);
+  await delay(50);
+  assert.equal(requests.length, before);
+});
+
+test("non-recommend routes reject request bodies and stay serving", { timeout: 5_000 }, async (t) => {
+  const { server, send } = await startServer(t);
+  const response = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: server.address().port,
+        path: "/healthz",
+        method: "GET",
+        headers: { "transfer-encoding": "chunked" },
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+          });
+        });
+      }
+    );
+    req.on("error", reject);
+    req.write(Buffer.alloc(1024, "x"));
+    req.end();
+  });
+  assert.equal(response.status, 413);
+  assert.equal(response.headers.connection, "close");
+  assert.equal(response.body.error.code, "invalid_request");
+  const after = await send("/v1/status").response;
+  assert.equal(after.status, 200);
 });
 
 test("chunked upload exceeding byte budget returns 429, releases bytes, and keeps serving", { timeout: 5_000 }, async (t) => {

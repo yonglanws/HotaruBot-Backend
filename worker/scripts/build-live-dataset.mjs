@@ -80,6 +80,7 @@ function decodedPathname(url, label) {
     try {
       next = decodeURIComponent(value);
     } catch {
+      if (round > 0) return value;
       throw nonRetryable(`${label}: invalid percent-encoding in URL path`);
     }
     if (next === value) return next;

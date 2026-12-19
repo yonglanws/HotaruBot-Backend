@@ -76,12 +76,15 @@ function resolveAgainst(baseUrl, reference, label) {
 function decodedPathname(url, label) {
   let value = url.pathname;
   // Decode repeatedly (bounded) so double-encoded separators such as
-  // %252e%252e / %255c cannot slip past confinement checks.
+  // %252e%252e / %255c cannot slip past confinement checks. After the first
+  // successful decode a literal '%' can make a later decode fail; that is a
+  // stable decoded path, not an invalid URL.
   for (let round = 0; round < 5; round++) {
     let next;
     try {
       next = decodeURIComponent(value);
     } catch {
+      if (round > 0) return value;
       throw new RuntimeError("format", `${label}: invalid percent-encoding in URL path`);
     }
     if (next === value) return next;

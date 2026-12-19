@@ -151,6 +151,9 @@ export class Pool {
   // retrying slots in the background. Resolve once either a slot is serving
   // again or every slot has exhausted its restart budget.
   startupOutcome() {
+    if (this.closing) {
+      return Promise.resolve({ ok: false, error: new PoolError("unavailable", "worker pool is closed") });
+    }
     if (this.slots.some((slot) => this.isServing(slot))) return Promise.resolve({ ok: true });
     if (this.startupExhausted()) return Promise.resolve({ ok: false, error: this.startupError() });
     return new Promise((resolve) => this.startupWaiters.push(resolve));

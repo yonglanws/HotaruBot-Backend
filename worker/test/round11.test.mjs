@@ -57,6 +57,9 @@ test("pool.close resolves startupOutcome waiters when a failed pool is retrying"
   assert.equal(result.ok, false);
   assert.equal(result.error.code, "unavailable");
   assert.match(result.error.message, /closed/);
+  const afterClose = await pool.startupOutcome();
+  assert.equal(afterClose.ok, false);
+  assert.match(afterClose.error.message, /closed/);
 });
 
 function unsortedDataset() {
@@ -199,6 +202,28 @@ test("runtime rejects double-encoded dot traversal outside the dataset root", as
         logLevel: "error",
       }),
     (error) => error instanceof RuntimeError && error.code === "format"
+  );
+});
+
+test("runtime accepts a literal percent path that stays inside the dataset root", async (t) => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end("not found");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}/data%25root`;
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-percent-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await assert.rejects(
+    () =>
+      loadDataset("intl", {
+        dataDir: dir,
+        musicData: { intl: `${base}/`, jp: `${base}/` },
+        downloadTimeoutMs: 2_000,
+        logLevel: "error",
+      }),
+    (error) => error instanceof RuntimeError && !/percent-encoding/.test(error.message)
   );
 });
 

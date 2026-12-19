@@ -98,6 +98,63 @@ setTimeout(() => process.emit("SIGTERM"), 600);`
   );
 });
 
+test("SIGTERM during startup retry exits cleanly without a second shutdown", { timeout: 12_000 }, async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-startup-sigterm-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const preloadPath = path.join(dir, "preload.mjs");
+  await fs.writeFile(
+    preloadPath,
+    `import { EventEmitter } from "node:events";
+import workerThreads from "node:worker_threads";
+import { syncBuiltinESMExports } from "node:module";
+class FakeWorker extends EventEmitter {
+  constructor() {
+    super();
+    queueMicrotask(() => this.emit("message", { type: "fatal", message: "synthetic startup fatal" }));
+  }
+  postMessage() {}
+  terminate() { return Promise.resolve(); }
+}
+workerThreads.Worker = FakeWorker;
+syncBuiltinESMExports();
+setTimeout(() => process.emit("SIGTERM"), 400);
+`
+  );
+  const port = await freePort();
+  const child = spawn(
+    process.execPath,
+    ["--import", pathToFileURL(preloadPath).href, serverPath],
+    {
+      cwd: workerDir,
+      env: {
+        ...process.env,
+        LISTEN_ADDR: `127.0.0.1:${port}`,
+        WORKER_TOKEN: "test-token",
+        WORKER_CONCURRENCY: "1",
+        WORKER_DATASETS: "intl",
+        MUSIC_DATA_INTL: "file:///nonexistent/music-data",
+        MUSIC_DATA_JP: "file:///nonexistent/music-data",
+        DATA_DIR: path.join(dir, "data"),
+        LOG_LEVEL: "info",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    }
+  );
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString("utf8");
+  });
+  const exited = new Promise((resolve) => {
+    child.on("exit", (code, signal) => resolve({ code, signal, stderr }));
+  });
+  const guard = setTimeout(() => child.kill(), 8_000);
+  guard.unref?.();
+  const result = await exited;
+  clearTimeout(guard);
+  assert.equal(result.code, 0, `expected clean exit, stderr=${result.stderr}`);
+  assert.doesNotMatch(result.stderr, /second signal/);
+});
+
 test("startup failure exhausts retries and exits non-zero instead of staying unhealthy", { timeout: 12_000 }, async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-startup-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
