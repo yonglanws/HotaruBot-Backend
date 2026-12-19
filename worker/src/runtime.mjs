@@ -74,11 +74,20 @@ function resolveAgainst(baseUrl, reference, label) {
 }
 
 function decodedPathname(url, label) {
-  try {
-    return decodeURIComponent(url.pathname);
-  } catch {
-    throw new RuntimeError("format", `${label}: invalid percent-encoding in URL path`);
+  let value = url.pathname;
+  // Decode repeatedly (bounded) so double-encoded separators such as
+  // %252e%252e / %255c cannot slip past confinement checks.
+  for (let round = 0; round < 5; round++) {
+    let next;
+    try {
+      next = decodeURIComponent(value);
+    } catch {
+      throw new RuntimeError("format", `${label}: invalid percent-encoding in URL path`);
+    }
+    if (next === value) return next;
+    value = next;
   }
+  throw new RuntimeError("format", `${label}: excessively nested percent-encoding in URL path`);
 }
 
 function assertHttpPathWithin(baseDirUrl, candidate, label) {

@@ -231,11 +231,13 @@ function parseRosterPreset(goalInput) {
 }
 
 function maxExpForLevel(levels, limitLevel) {
-  if (!Array.isArray(levels) || levels.length === 0) return null;
-  let best = levels[0].exp;
+  if (!Array.isArray(levels)) return null;
+  let best = null;
   for (const entry of levels) {
-    if (limitLevel !== null && entry.level > limitLevel) break;
-    best = Math.max(best, entry.exp);
+    if (!entry || typeof entry !== "object") continue;
+    if (limitLevel !== null && entry.level > limitLevel) continue;
+    if (typeof entry.exp !== "number" || !Number.isFinite(entry.exp)) continue;
+    best = best === null ? entry.exp : Math.max(best, entry.exp);
   }
   return best;
 }
@@ -672,13 +674,17 @@ export function buildEngineRequest(request, dataset, catalog, nowMs = Date.now()
   }
 
   let eventId = null;
-  const rawEventId = request.eventId ?? goalInput.eventId;
-  if (rawEventId !== undefined && rawEventId !== null && rawEventId !== 0 && rawEventId !== "0") {
+  const pickId = (primary, fallback) => {
+    const isAbsent = (v) => v === undefined || v === null || v === 0 || v === "0";
+    return !isAbsent(primary) ? primary : !isAbsent(fallback) ? fallback : null;
+  };
+  const rawEventId = pickId(request.eventId, goalInput.eventId);
+  if (rawEventId !== null) {
     eventId = integer(rawEventId, "eventId", { min: 1 });
   }
   let songId = null;
-  const rawSongId = request.songId ?? goalInput.songId;
-  if (rawSongId !== undefined && rawSongId !== null && rawSongId !== 0 && rawSongId !== "0") {
+  const rawSongId = pickId(request.songId, goalInput.songId);
+  if (rawSongId !== null) {
     songId = integer(rawSongId, "songId", { min: 1 });
   }
   const musicIds = integerList(goalInput.musicIds, "goal.musicIds", { maxItems: MAX_MUSIC_IDS });

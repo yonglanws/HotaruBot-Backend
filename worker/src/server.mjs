@@ -196,12 +196,27 @@ const pool = new Pool({
 
 const meta = {};
 const metaPromises = {};
-for (const line of config.datasets) {
-  metaPromises[line] = loadMusicMeta(line, config).then((value) => {
-    meta[line] = value;
-    return value;
-  });
+const metaFailed = new Set();
+function startMusicMeta(line) {
+  let promise;
+  promise = loadMusicMeta(line, config).then(
+    (value) => {
+      meta[line] = value;
+      metaFailed.delete(line);
+      return value;
+    },
+    (error) => {
+      // Clear the rejected one-shot promise so /v1/catalog/:line can retry
+      // loading metadata instead of degrading permanently.
+      if (metaPromises[line] === promise) delete metaPromises[line];
+      metaFailed.add(line);
+      throw error;
+    }
+  );
+  metaPromises[line] = promise;
+  return promise;
 }
+for (const line of config.datasets) startMusicMeta(line);
 const metaPromise = Promise.allSettled(Object.values(metaPromises));
 
 let shuttingDown = false;
@@ -305,7 +320,12 @@ const server = http.createServer(async (req, res) => {
         writeError(res, status, "dataset_unavailable", `dataset ${line} is not configured`, requestId);
         return;
       }
-      const pendingMeta = metaPromises[line];
+      let pendingMeta = metaPromises[line];
+      if (!pendingMeta && metaFailed.has(line) && !meta[line]) {
+        // Metadata failed earlier and the failed promise was cleared; retry
+        // lazily on demand. Concurrent catalog requests share this attempt.
+        pendingMeta = startMusicMeta(line);
+      }
       if (pendingMeta) await pendingMeta.catch(() => {});
       const catalog = enrichedCatalog(line);
       if (!catalog) {

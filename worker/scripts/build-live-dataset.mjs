@@ -27,6 +27,7 @@ for (let i = 0; i < args.length; i++) {
   } else if (args[i] === "--lines") {
     if (!args[i + 1]) throw new Error("--lines requires a comma-separated list");
     lines = args[++i].split(",").map((line) => line.trim().toLowerCase()).filter(Boolean);
+    if (lines.length === 0) throw new Error("--lines requires at least one dataset line");
   } else {
     throw new Error(`Unknown option: ${args[i]}`);
   }
@@ -73,11 +74,18 @@ const HEX64 = /^[0-9a-f]{64}$/i;
 const MAX_REDIRECTS = 4;
 
 function decodedPathname(url, label) {
-  try {
-    return decodeURIComponent(url.pathname);
-  } catch {
-    throw nonRetryable(`${label}: invalid percent-encoding in URL path`);
+  let value = url.pathname;
+  for (let round = 0; round < 5; round++) {
+    let next;
+    try {
+      next = decodeURIComponent(value);
+    } catch {
+      throw nonRetryable(`${label}: invalid percent-encoding in URL path`);
+    }
+    if (next === value) return next;
+    value = next;
   }
+  throw nonRetryable(`${label}: excessively nested percent-encoding in URL path`);
 }
 
 function pathWithinRoot(root, candidate, label) {

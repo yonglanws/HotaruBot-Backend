@@ -593,6 +593,77 @@ test("catalog endpoint reports unavailable datasets and enriches loaded catalogs
   assert.equal(loaded.body.musics[0].title, null);
 });
 
+test("failed music metadata load retries on a later catalog request", { timeout: 5_000 }, async (t) => {
+  const fs = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const metaDir = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-meta-retry-"));
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "ournotes-meta-cache-"));
+  t.after(async () => {
+    await fs.rm(metaDir, { recursive: true, force: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  const metaBase = `${pathToFileURL(metaDir).href}/`;
+  const { server, token, thread } = await startServer(t, {
+    datasets: ["intl"],
+    musicData: { intl: metaBase, jp: metaBase },
+    dataDir,
+  });
+  const requestCatalog = () =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: server.address().port,
+          path: "/v1/catalog/intl",
+          method: "GET",
+          headers: { authorization: `Bearer ${token}` },
+          agent: false,
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (chunk) => chunks.push(chunk));
+          res.on("end", () => {
+            resolve({
+              status: res.statusCode,
+              body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+            });
+          });
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  thread.emit("message", {
+    type: "ready",
+    datasets: {
+      intl: {
+        sha256: "a".repeat(64),
+        catalog: {
+          events: [],
+          musics: [{ id: 100001, difficulties: ["expert"], scoreIds: {} }],
+          challengeMusics: [],
+          arenaMusics: [],
+          memberCards: [],
+          supportCards: [],
+        },
+      },
+    },
+  });
+  const first = await requestCatalog();
+  assert.equal(first.status, 200);
+  assert.equal(first.body.musics[0].title, null);
+
+  await fs.writeFile(
+    path.join(metaDir, "music-data.json"),
+    JSON.stringify({ format: "moenotes.music-data/1", songs: [{ id: 100001, title: "Retry Song" }] })
+  );
+  const second = await requestCatalog();
+  assert.equal(second.status, 200);
+  assert.equal(second.body.musics[0].title, "Retry Song");
+});
+
 test("chunked upload exceeding byte budget returns 429, releases bytes, and keeps serving", { timeout: 5_000 }, async (t) => {
   const { server, token, config, status, send, thread } = await startServer(t, {
     maxQueueBytes: 64,

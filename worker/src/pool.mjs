@@ -650,6 +650,11 @@ export class Pool {
       this.reservations.clear();
       this.reservedBytes = 0;
       this.closing = Promise.resolve().then(async () => {
+        // Unblock startupOutcome() callers when shutdown happens while a
+        // failed pool is still waiting for a background restart.
+        for (const resolve of this.startupWaiters.splice(0)) {
+          resolve({ ok: false, error: new PoolError("unavailable", "worker pool is closed") });
+        }
         const terminating = [];
         for (const slot of this.slots) {
           const job = slot.job;
