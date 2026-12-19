@@ -280,4 +280,13 @@ test("build-live-dataset rejects nested-encoded paths and empty --lines", async 
     }),
     (error) => /at least one dataset line/.test(error.stderr)
   );
+  await assert.rejects(
+    execFileAsync(process.execPath, [script, "--out", out, "--lines", "intl"], {
+      cwd: workerRoot,
+      env: { ...env, OURNOTES_DATASET_STORAGE_BASE: `${base}/stor%25age` },
+      timeout: 10_000,
+      maxBuffer: 1 << 20,
+    }),
+    (error) => !/invalid percent-encoding/.test(error.stderr)
+  );
 });
