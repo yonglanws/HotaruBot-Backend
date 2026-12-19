@@ -59,7 +59,7 @@ services:
       # Local debugging only; leave 0 in production. Compose still publishes the
       # port on host loopback only, but disable the token only on isolated hosts.
       ALLOW_UNAUTHENTICATED: ${ALLOW_UNAUTHENTICATED:-0}
-      WORKER_CONCURRENCY: ${HANEOKA_WORKER_CONCURRENCY:-2}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-${HANEOKA_WORKER_CONCURRENCY:-2}}
       # WORKER_DATASETS is the worker-native name; HANEOKA_WORKER_DATASETS is
       # kept as a legacy override (worker falls back to it when unset).
       WORKER_DATASETS: ${WORKER_DATASETS:-}
@@ -72,6 +72,7 @@ services:
       WORKER_JOB_GRACE_MS: ${WORKER_JOB_GRACE_MS:-}
       WORKER_INIT_TIMEOUT_MS: ${WORKER_INIT_TIMEOUT_MS:-}
       WORKER_DOWNLOAD_TIMEOUT_MS: ${WORKER_DOWNLOAD_TIMEOUT_MS:-}
+      WORKER_META_RETRY_MS: ${WORKER_META_RETRY_MS:-}
       # Optional override; empty uses https://bdon.moe/ournotes-deck-engine/runtime.json
       OURNOTES_DECK_RUNTIME_URL: ${OURNOTES_DECK_RUNTIME_URL:-}
       # Optional local dataset directories (worker/scripts/build-live-dataset.mjs)
