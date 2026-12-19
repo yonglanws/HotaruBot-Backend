@@ -123,6 +123,11 @@ type haneokaSearchEnvelope struct {
 	Row          json.RawMessage `json:"row"`
 }
 
+// maxArenaWindowRows bounds how many upstream rows one public Arena window
+// response may carry before normalization; a valid neighbouring window has at
+// most 99 ranks, so a much larger array is malformed amplification.
+const maxArenaWindowRows = 1024
+
 type haneokaWindowEnvelope struct {
 	Region       string       `json:"region"`
 	SeasonID     flexInt64    `json:"seasonId"`
@@ -233,6 +238,9 @@ func (s *Service) ArenaPlayer(ctx context.Context, region string, seasonID, band
 		}
 		var board haneokaWindowEnvelope
 		if err := json.Unmarshal(windowRaw, &board); err != nil {
+			return nil, arenaLookupBadResponse()
+		}
+		if len(board.Rows) > maxArenaWindowRows {
 			return nil, arenaLookupBadResponse()
 		}
 		if board.Region != r || int64(board.SeasonID) != seasonID || int64(board.BandID) != bandID {

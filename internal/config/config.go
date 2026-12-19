@@ -241,17 +241,29 @@ func Load() (Config, error) {
 	if cfg.UpstreamMaxConcurrency > maxUpstreamMaxConcurrency {
 		return cfg, fmt.Errorf("UPSTREAM_MAX_CONCURRENCY must be at most %d (got %d)", maxUpstreamMaxConcurrency, cfg.UpstreamMaxConcurrency)
 	}
+	if cfg.UpstreamMaxConcurrency < 0 {
+		return cfg, fmt.Errorf("UPSTREAM_MAX_CONCURRENCY must not be negative (got %d)", cfg.UpstreamMaxConcurrency)
+	}
 	if cfg.UpstreamMaxConcurrency < 1 {
 		cfg.UpstreamMaxConcurrency = 1
 	}
 	if cfg.DeckMaxConcurrent > maxDeckMaxConcurrent {
 		return cfg, fmt.Errorf("DECK_MAX_CONCURRENT must be at most %d (got %d)", maxDeckMaxConcurrent, cfg.DeckMaxConcurrent)
 	}
+	if cfg.DeckMaxConcurrent < 0 {
+		return cfg, fmt.Errorf("DECK_MAX_CONCURRENT must not be negative (got %d)", cfg.DeckMaxConcurrent)
+	}
 	if cfg.DeckQueueSize > maxDeckQueueSize {
 		return cfg, fmt.Errorf("DECK_QUEUE_SIZE must be at most %d (got %d)", maxDeckQueueSize, cfg.DeckQueueSize)
 	}
+	if cfg.DeckQueueSize < 0 {
+		return cfg, fmt.Errorf("DECK_QUEUE_SIZE must not be negative (got %d)", cfg.DeckQueueSize)
+	}
 	if cfg.DeckMaxPendingPerUser > maxDeckMaxPendingPerUser {
 		return cfg, fmt.Errorf("DECK_MAX_PENDING_PER_USER must be at most %d (got %d)", maxDeckMaxPendingPerUser, cfg.DeckMaxPendingPerUser)
+	}
+	if cfg.DeckMaxPendingPerUser < 0 {
+		return cfg, fmt.Errorf("DECK_MAX_PENDING_PER_USER must not be negative (got %d)", cfg.DeckMaxPendingPerUser)
 	}
 	if cfg.DeckJobKeep < 0 {
 		return cfg, fmt.Errorf("DECK_JOB_KEEP must not be negative (got %d)", cfg.DeckJobKeep)
@@ -261,6 +273,9 @@ func Load() (Config, error) {
 	}
 	if cfg.MaxBindingsPerRegion > maxBindingsPerRegion {
 		return cfg, fmt.Errorf("MAX_BINDINGS_PER_REGION must be at most %d (got %d)", maxBindingsPerRegion, cfg.MaxBindingsPerRegion)
+	}
+	if cfg.MaxBindingsPerRegion < 0 {
+		return cfg, fmt.Errorf("MAX_BINDINGS_PER_REGION must not be negative (got %d)", cfg.MaxBindingsPerRegion)
 	}
 	// Rate limits are resolved strictly: a typo must fail startup instead of
 	// silently leaving the limiter disabled.
@@ -322,8 +337,16 @@ func Load() (Config, error) {
 	default:
 		return cfg, fmt.Errorf("OWNER_VERIFIER_MODE must be disabled, starmoe, http or mock")
 	}
-	if cfg.OwnerVerifierMode == "http" && cfg.OwnerVerifierBase == "" {
-		return cfg, fmt.Errorf("OWNER_VERIFIER_BASE is required for OWNER_VERIFIER_MODE=http")
+	if cfg.OwnerVerifierMode == "http" {
+		if cfg.OwnerVerifierBase == "" {
+			return cfg, fmt.Errorf("OWNER_VERIFIER_BASE is required for OWNER_VERIFIER_MODE=http")
+		}
+		if strings.TrimSpace(cfg.OpenPlatformClientID) == "" {
+			return cfg, fmt.Errorf("OPEN_PLATFORM_CLIENT_ID is required for OWNER_VERIFIER_MODE=http (used as verifier appId)")
+		}
+		if strings.TrimSpace(cfg.OwnerVerifierToken) == "" && strings.TrimSpace(cfg.OpenPlatformAppKey) == "" {
+			return cfg, fmt.Errorf("OWNER_VERIFIER_TOKEN (or OPEN_PLATFORM_APP_KEY) is required for OWNER_VERIFIER_MODE=http")
+		}
 	}
 	if cfg.MaxBindingsPerRegion < 1 {
 		cfg.MaxBindingsPerRegion = 5

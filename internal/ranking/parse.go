@@ -1,19 +1,27 @@
 package ranking
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
 )
 
+// maxRankingRows bounds how many upstream ranking entries are decoded and
+// processed in one poll; the sampler asks only for configured tiers, so a
+// multi-megabyte array with many unrelated ranks is malformed amplification.
+const maxRankingRows = 10_000
+
 // rankingEnvelope is the only part of the upstream response the sampler reads.
 // profile (player names/IDs) is deliberately ignored.
 type rankingEnvelope struct {
-	Ranking []struct {
-		Rank  json.Number `json:"rank"`
-		Point json.Number `json:"point"`
-	} `json:"ranking"`
+	Ranking json.RawMessage `json:"ranking"`
+}
+
+type rankingItem struct {
+	Rank  json.Number `json:"rank"`
+	Point json.Number `json:"point"`
 }
 
 // parseRanking extracts rank -> score. A decimal point is rounded and recorded
@@ -24,9 +32,29 @@ func parseRanking(raw []byte) (map[int]int64, map[int]string, error) {
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil, nil, fmt.Errorf("decode ranking response: %w", err)
 	}
-	scores := make(map[int]int64, len(envelope.Ranking))
+	scores := make(map[int]int64)
 	anomalies := make(map[int]string)
-	for _, item := range envelope.Ranking {
+	rankingRaw := bytes.TrimSpace(envelope.Ranking)
+	if len(rankingRaw) == 0 || bytes.Equal(rankingRaw, []byte("null")) {
+		return scores, anomalies, nil
+	}
+	if rankingRaw[0] != '[' {
+		return nil, nil, fmt.Errorf("decode ranking response: ranking must be an array")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(rankingRaw))
+	if _, err := decoder.Token(); err != nil {
+		return nil, nil, fmt.Errorf("decode ranking response: %w", err)
+	}
+	rows := 0
+	for decoder.More() {
+		rows++
+		if rows > maxRankingRows {
+			return nil, nil, fmt.Errorf("decode ranking response: more than %d rows", maxRankingRows)
+		}
+		var item rankingItem
+		if err := decoder.Decode(&item); err != nil {
+			return nil, nil, fmt.Errorf("decode ranking response: %w", err)
+		}
 		rankValue, err := item.Rank.Int64()
 		if err != nil || rankValue <= 0 {
 			continue
@@ -55,6 +83,9 @@ func parseRanking(raw []byte) (map[int]int64, map[int]string, error) {
 		}
 		scores[rank] = int64(rounded)
 		anomalies[rank] = "rounded_point"
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, nil, fmt.Errorf("decode ranking response: %w", err)
 	}
 	return scores, anomalies, nil
 }

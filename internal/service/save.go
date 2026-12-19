@@ -355,6 +355,10 @@ func (s *Service) SaveProgression(ctx context.Context, bindingID int64, refresh,
 	// Group scope is allowed here only for the sender's own profile card, card
 	// box, reward-mining and character pages reading an existing snapshot;
 	// import and inventory remain private-only.
+	scope, _ := requestScope(ctx)
+	if !scope.Private() && (refresh || autoImport) {
+		return model.SaveProgression{}, ErrProofRequired
+	}
 	state, err := s.authorizeDeckSave(ctx, bindingID)
 	if err != nil {
 		return model.SaveProgression{}, err

@@ -384,19 +384,25 @@ func (s *Service) DeckCatalog(ctx context.Context, region string) (json.RawMessa
 	body, err := s.cache.FetchJSON(ctx, cache.Key("deck-catalog", line), deckCatalogTTL, func(ctx context.Context) ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/catalog/"+line, nil)
 		if err != nil {
-			return nil, err
+			return nil, &upstream.Error{Status: http.StatusBadGateway, Code: "invalid_worker_url", Message: "deck worker URL is invalid", Upstream: "deck"}
 		}
 		if s.cfg.HaneokaWorkerToken != "" {
 			req.Header.Set("Authorization", "Bearer "+s.cfg.HaneokaWorkerToken)
 		}
 		resp, err := s.worker.Do(req)
 		if err != nil {
-			return nil, &upstream.Error{Code: "worker_unreachable", Message: "deck worker: " + err.Error(), Upstream: "deck"}
+			if isTimeoutError(err, ctx) {
+				return nil, &upstream.Error{Status: http.StatusGatewayTimeout, Code: "worker_timeout", Message: "deck worker timed out", Upstream: "deck"}
+			}
+			return nil, &upstream.Error{Status: http.StatusBadGateway, Code: "worker_unreachable", Message: "deck worker is unreachable", Upstream: "deck"}
 		}
 		defer resp.Body.Close()
 		data, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogResponse+1))
 		if err != nil {
-			return nil, &upstream.Error{Code: "worker_read", Message: "read deck catalog: " + err.Error(), Upstream: "deck"}
+			if isTimeoutError(err, ctx) {
+				return nil, &upstream.Error{Status: http.StatusGatewayTimeout, Code: "worker_timeout", Message: "deck worker timed out", Upstream: "deck"}
+			}
+			return nil, &upstream.Error{Status: http.StatusBadGateway, Code: "worker_read", Message: "cannot read deck catalogue", Upstream: "deck"}
 		}
 		if len(data) > maxCatalogResponse {
 			return nil, &upstream.Error{Status: http.StatusBadGateway, Code: "invalid_response", Message: "deck catalog exceeds 4 MiB", Upstream: "deck"}
@@ -413,6 +419,14 @@ func (s *Service) DeckCatalog(ctx context.Context, region string) (json.RawMessa
 		return nil, err
 	}
 	return json.RawMessage(body), nil
+}
+
+func isTimeoutError(err error, ctx context.Context) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
 }
 
 func workerHTTPError(status int, body []byte) error {

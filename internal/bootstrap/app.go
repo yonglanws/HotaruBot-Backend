@@ -19,6 +19,49 @@ import (
 	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
+// inflightTracker counts active HTTP handlers so forced shutdown can wait for
+// them to unwind before the deferred store close runs.
+type inflightTracker struct {
+	mu    sync.Mutex
+	count int
+	idle  chan struct{}
+}
+
+func (t *inflightTracker) enter() {
+	t.mu.Lock()
+	if t.count == 0 {
+		t.idle = make(chan struct{})
+	}
+	t.count++
+	t.mu.Unlock()
+}
+
+func (t *inflightTracker) leave() {
+	t.mu.Lock()
+	t.count--
+	if t.count == 0 && t.idle != nil {
+		close(t.idle)
+		t.idle = nil
+	}
+	t.mu.Unlock()
+}
+
+func (t *inflightTracker) wait(ctx context.Context) bool {
+	t.mu.Lock()
+	if t.count == 0 {
+		t.mu.Unlock()
+		return true
+	}
+	idle := t.idle
+	t.mu.Unlock()
+	select {
+	case <-idle:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // App owns the initialized dependencies and HTTP server lifecycle.
 type App struct {
 	cfg           config.Config
@@ -27,6 +70,7 @@ type App struct {
 	service       *service.Service
 	router        *upstream.Router
 	httpServer    *http.Server
+	inflight      *inflightTracker
 	maintenanceWG sync.WaitGroup
 }
 
@@ -71,9 +115,16 @@ func New(cfg config.Config, version string) (*App, error) {
 	}
 
 	handler := httpapi.New(cfg, svc)
+	inflight := &inflightTracker{}
+	baseHandler := handler.Handler()
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inflight.enter()
+		defer inflight.leave()
+		baseHandler.ServeHTTP(w, r)
+	})
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           handler.Handler(),
+		Handler:           wrapped,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       20 * time.Second,
 		WriteTimeout:      120 * time.Second,
@@ -88,6 +139,7 @@ func New(cfg config.Config, version string) (*App, error) {
 		service:    svc,
 		router:     router,
 		httpServer: httpServer,
+		inflight:   inflight,
 	}, nil
 }
 
@@ -128,11 +180,28 @@ func (a *App) Run(ctx context.Context) error {
 	<-runCtx.Done()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer shutdownCancel()
+	var shutdownErr error
 	if err := a.httpServer.Shutdown(shutdownCtx); err != nil {
-		slog.Warn("graceful shutdown failed", "error", err)
+		shutdownErr = err
+		slog.Warn("graceful shutdown failed; forcing connections closed", "error", err)
+		if closeErr := a.httpServer.Close(); closeErr != nil && !errors.Is(closeErr, http.ErrServerClosed) {
+			slog.Warn("forced HTTP server close failed", "error", closeErr)
+		}
+		// Server.Close cancels active request contexts; give handlers a short
+		// drain window so the deferred store/service close cannot race them.
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if a.inflight != nil && !a.inflight.wait(drainCtx) {
+			shutdownErr = fmt.Errorf("%w: in-flight handlers did not finish", shutdownErr)
+			slog.Warn("in-flight handlers still active after forced shutdown")
+		}
+		drainCancel()
 	}
+	serveErr := <-errCh
 	slog.Info("ournotes-cloud stopped")
-	return <-errCh
+	if shutdownErr != nil {
+		return fmt.Errorf("graceful shutdown: %w", shutdownErr)
+	}
+	return serveErr
 }
 
 func (a *App) maintenanceLoop(ctx context.Context) {
