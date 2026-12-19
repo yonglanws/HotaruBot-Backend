@@ -40,17 +40,28 @@ type endpoint struct {
 }
 
 type inflightTracker struct {
-	mu    sync.Mutex
-	count int
-	idle  chan struct{}
+	mu      sync.Mutex
+	count   int
+	idle    chan struct{}
+	closing bool
 }
 
-func (t *inflightTracker) enter() {
+func (t *inflightTracker) enter() bool {
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closing {
+		return false
+	}
 	if t.count == 0 {
 		t.idle = make(chan struct{})
 	}
 	t.count++
+	return true
+}
+
+func (t *inflightTracker) close() {
+	t.mu.Lock()
+	t.closing = true
 	t.mu.Unlock()
 }
 
@@ -66,7 +77,10 @@ func (t *inflightTracker) leave() {
 
 func (t *inflightTracker) wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.enter()
+		if !t.enter() {
+			http.Error(w, "service shutting down", http.StatusServiceUnavailable)
+			return
+		}
 		defer t.leave()
 		next.ServeHTTP(w, r)
 	})
@@ -169,6 +183,7 @@ func run(ctx context.Context, cfg ranking.Config, logger *slog.Logger) error {
 	case serveErr = <-serveErrors:
 	}
 	cancel()
+	inflight.close()
 	requestCancel()
 
 	shutdownCtx, done := context.WithTimeout(context.Background(), 10*time.Second)

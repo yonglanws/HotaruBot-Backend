@@ -22,17 +22,28 @@ import (
 // inflightTracker counts active HTTP handlers so forced shutdown can wait for
 // them to unwind before the deferred store close runs.
 type inflightTracker struct {
-	mu    sync.Mutex
-	count int
-	idle  chan struct{}
+	mu      sync.Mutex
+	count   int
+	idle    chan struct{}
+	closing bool
 }
 
-func (t *inflightTracker) enter() {
+func (t *inflightTracker) enter() bool {
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closing {
+		return false
+	}
 	if t.count == 0 {
 		t.idle = make(chan struct{})
 	}
 	t.count++
+	return true
+}
+
+func (t *inflightTracker) close() {
+	t.mu.Lock()
+	t.closing = true
 	t.mu.Unlock()
 }
 
@@ -123,7 +134,10 @@ func New(cfg config.Config, version string) (*App, error) {
 	inflight := &inflightTracker{}
 	baseHandler := handler.Handler()
 	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		inflight.enter()
+		if !inflight.enter() {
+			http.Error(w, "service shutting down", http.StatusServiceUnavailable)
+			return
+		}
 		defer inflight.leave()
 		baseHandler.ServeHTTP(w, r)
 	})
@@ -189,6 +203,11 @@ func (a *App) Run(ctx context.Context) error {
 	if err := a.httpServer.Shutdown(shutdownCtx); err != nil {
 		shutdownErr = err
 		slog.Warn("graceful shutdown failed; forcing connections closed", "error", err)
+		// Stop admitting new handlers before closing active connections so the
+		// inflight count cannot rise again once wait observes zero.
+		if a.inflight != nil {
+			a.inflight.close()
+		}
 		if closeErr := a.httpServer.Close(); closeErr != nil && !errors.Is(closeErr, http.ErrServerClosed) {
 			slog.Warn("forced HTTP server close failed", "error", closeErr)
 		}
