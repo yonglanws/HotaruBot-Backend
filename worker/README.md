@@ -131,7 +131,7 @@ node --test "test/*.test.mjs"
 
 ## 3. 引擎与数据集下载校验
 
-首次启动会下载并逐文件校验 `sha256` 与字节数，校验不通过将拒绝启动；校验通过后缓存在 `DATA_DIR`，重启不重复下载：
+首次启动会下载并逐文件校验 `sha256` 与字节数，校验不通过将拒绝启动；校验通过后缓存在 `DATA_DIR`，重启不重复下载（同一进程内多 Worker 线程并发加载时通过 `DATA_DIR/runtime-coalesce` 短暂互斥合并相同 URL 的下载，避免每个线程重复请求引擎/清单）：
 
 - 引擎：`OURNOTES_DECK_RUNTIME_URL`（默认 `https://bdon.moe/ournotes-deck-engine/runtime.json`）
   → `ournotes_recommend_wasm.js` + `ournotes_recommend_wasm_bg.wasm`（均校验 bytes 与 sha256）
