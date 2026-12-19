@@ -14,6 +14,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { MAX_DOWNLOAD_BYTES } from "../src/runtime.mjs";
+import { ByteAccumulator } from "../src/bytes.mjs";
 import { replaceDirectorySync } from "../src/atomic.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -181,7 +182,7 @@ async function download(url, { expectBytes, expectSha256, roots = [SITE_ROOT, ST
           await response.body?.cancel?.().catch(() => {});
           throw nonRetryable(`${url}: body exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
         }
-        const chunks = [];
+        const accumulator = new ByteAccumulator(MAX_DOWNLOAD_BYTES);
         let total = 0;
         if (response.body) {
           for await (const chunk of response.body) {
@@ -190,10 +191,10 @@ async function download(url, { expectBytes, expectSha256, roots = [SITE_ROOT, ST
               await response.body.cancel?.().catch(() => {});
               throw nonRetryable(`${url}: body exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
             }
-            chunks.push(Buffer.from(chunk));
+            accumulator.append(chunk);
           }
         }
-        const bytes = response.body ? Buffer.concat(chunks, total) : Buffer.from(await response.arrayBuffer());
+        const bytes = response.body ? accumulator.toBuffer() : Buffer.from(await response.arrayBuffer());
         if (expectBytes !== undefined && bytes.length !== expectBytes) {
           throw nonRetryable(`${url}: expected ${expectBytes} bytes, got ${bytes.length}`);
         }

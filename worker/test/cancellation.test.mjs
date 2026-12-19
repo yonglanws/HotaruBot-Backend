@@ -1124,6 +1124,48 @@ test("post-ready fatal failures reject assigned work and retry the slot", { time
   assert.equal(await pending, "recovered");
 });
 
+test("dense JSON below 4 MiB is charged by structural heap estimate before parsing", { timeout: 10_000 }, async (t) => {
+  const { server, token, config, thread } = await startServer(t, {
+    maxQueueBytes: 20 << 20,
+  });
+  t.after(() => {
+    config.maxQueueBytes = 128 << 20;
+  });
+  const count = 1_000_000;
+  const payload = Buffer.from("[" + "0,".repeat(count - 1) + "0]");
+  const result = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: server.address().port,
+        path: "/v1/recommend?dense-json",
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "content-length": String(payload.length),
+        },
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode,
+            body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+          });
+        });
+      }
+    );
+    req.on("error", reject);
+    req.end(payload);
+  });
+  assert.equal(result.status, 429);
+  assert.equal(result.body.error.code, "busy");
+  assert.equal(thread.posted.length, 0, "dense JSON must be rejected before parsing");
+});
+
 test("postMessage failures reject the job instead of crashing the pool", async (t) => {
   const { pool, thread } = makePool(t);
   await pool.readyPromise;

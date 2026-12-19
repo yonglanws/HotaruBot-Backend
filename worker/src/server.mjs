@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import { config } from "./config.mjs";
+import { ByteAccumulator } from "./bytes.mjs";
 import { Pool, PoolError } from "./pool.mjs";
 import { loadMusicMeta } from "./runtime.mjs";
 
@@ -114,7 +115,7 @@ function authorized(req) {
 function readBody(req, limit, onChunk, timeoutMs = config.requestTimeoutMs) {
   if (req.readableEnded) return Promise.resolve(Buffer.alloc(0));
   return new Promise((resolve, reject) => {
-    const chunks = [];
+    const accumulator = new ByteAccumulator(limit);
     let size = 0;
     let settled = false;
     let timer = null;
@@ -137,7 +138,7 @@ function readBody(req, limit, onChunk, timeoutMs = config.requestTimeoutMs) {
         req.on("error", () => {});
         reject(error);
       } else {
-        resolve(Buffer.concat(chunks, size));
+        resolve(accumulator.toBuffer());
       }
     };
     const discardRest = () => {
@@ -147,8 +148,8 @@ function readBody(req, limit, onChunk, timeoutMs = config.requestTimeoutMs) {
     };
     const onData = (chunk) => {
       if (settled) return;
-      size += chunk.length;
-      if (size > limit) {
+      const nextSize = size + chunk.length;
+      if (nextSize > limit) {
         const error = new Error("request body too large");
         error.code = "too_large";
         finish(error);
@@ -157,14 +158,21 @@ function readBody(req, limit, onChunk, timeoutMs = config.requestTimeoutMs) {
       }
       if (onChunk) {
         try {
-          onChunk(size);
+          onChunk(nextSize);
         } catch (error) {
           finish(error);
           discardRest();
           return;
         }
       }
-      chunks.push(chunk);
+      try {
+        accumulator.append(chunk);
+      } catch (error) {
+        finish(error);
+        discardRest();
+        return;
+      }
+      size = nextSize;
     };
     const onEnd = () => finish();
     const onError = (error) => finish(error);
@@ -205,8 +213,44 @@ const pool = new Pool({
 
 const META_RETRY_DEFAULT_MS = 30_000;
 const HEAP_ACCOUNTING_THRESHOLD_BYTES = 4 << 20;
+const POST_PARSE_HEAP_THRESHOLD_BYTES = 256 << 10;
+const JSON_STRUCTURAL_HEAP_BYTES = 32;
+const MAX_JSON_STRUCTURAL_TOKENS = 4_000_000;
+
 function accountedBodyBytes(size) {
   return size > HEAP_ACCOUNTING_THRESHOLD_BYTES ? size * 2 : size;
+}
+
+// Cheap structural token count (outside strings) gives a conservative parsed
+// heap estimate for dense JSON such as [0,0,...] before JSON.parse runs. Raw
+// bytes alone undercharge V8 arrays/objects by an order of magnitude.
+function jsonHeapEstimate(body) {
+  if (body.length <= POST_PARSE_HEAP_THRESHOLD_BYTES) return 0;
+  let structural = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < body.length; i++) {
+    const byte = body[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (byte === 0x5c) escaped = true;
+      else if (byte === 0x22) inString = false;
+      continue;
+    }
+    if (byte === 0x22) {
+      inString = true;
+      continue;
+    }
+    if (byte === 0x7b || byte === 0x5b || byte === 0x2c) {
+      structural++;
+      if (structural > MAX_JSON_STRUCTURAL_TOKENS) {
+        const error = new Error("request body JSON is too complex");
+        error.code = "too_large";
+        throw error;
+      }
+    }
+  }
+  return structural * JSON_STRUCTURAL_HEAP_BYTES;
 }
 
 const meta = {};
@@ -475,7 +519,28 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         const bodyLength = body.length;
-        const accountedLength = accountedBodyBytes(bodyLength);
+        let jsonHeapBytes = 0;
+        try {
+          jsonHeapBytes = jsonHeapEstimate(body);
+        } catch (error) {
+          status = 413;
+          writeError(
+            res,
+            status,
+            "invalid_request",
+            "cannot read JSON body: request body is too complex",
+            requestId,
+            null,
+            { connection: "close" }
+          );
+          res.once("finish", () => req.destroy());
+          return;
+        }
+        const accountedLength = Math.max(
+          accountedBodyBytes(bodyLength),
+          bodyLength > POST_PARSE_HEAP_THRESHOLD_BYTES ? bodyLength * 2 : bodyLength,
+          jsonHeapBytes
+        );
         if (accountedLength !== reservation.sizeBytes) {
           try {
             reservation.resize(accountedLength);

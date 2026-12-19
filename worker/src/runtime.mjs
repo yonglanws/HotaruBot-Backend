@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { ByteAccumulator } from "./bytes.mjs";
 
 export const MAX_DOWNLOAD_BYTES = 64 << 20;
 const MAX_DOWNLOAD = MAX_DOWNLOAD_BYTES;
@@ -226,7 +227,7 @@ async function readResponseBytes(response, url) {
     return bytes;
   }
   const reader = response.body.getReader();
-  const chunks = [];
+  const accumulator = new ByteAccumulator(MAX_DOWNLOAD);
   let total = 0;
   try {
     while (true) {
@@ -242,7 +243,7 @@ async function readResponseBytes(response, url) {
         }
         throw new RuntimeError("integrity", `${url}: body exceeds 64 MiB`);
       }
-      chunks.push(Buffer.from(value));
+      accumulator.append(value);
     }
   } finally {
     try {
@@ -251,7 +252,7 @@ async function readResponseBytes(response, url) {
       // ignore
     }
   }
-  return Buffer.concat(chunks, total);
+  return accumulator.toBuffer();
 }
 
 function isRedirectStatus(status) {
@@ -354,7 +355,9 @@ async function pruneCoalesceDirectory(directory, now = Date.now()) {
     if (!stat) continue;
     if (name.endsWith(".lock")) {
       if (stat.isDirectory() && now - stat.mtimeMs > COALESCE_LOCK_STALE_MS) {
-        await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+        // Verify ownership token before deleting; never remove a lock that a
+        // live owner replaced while this scan was in flight.
+        await reclaimStaleCoalesceLock(full).catch(() => {});
       }
       continue;
     }
@@ -371,13 +374,86 @@ async function pruneCoalesceDirectory(directory, now = Date.now()) {
   }
 }
 
-async function reclaimStaleCoalesceLock(lockPath) {
+const COALESCE_OWNER_FILE = "owner";
+
+async function readCoalesceLock(lockPath) {
   const stat = await fs.stat(lockPath).catch(() => null);
-  if (!stat || Date.now() - stat.mtimeMs <= COALESCE_LOCK_STALE_MS) return false;
+  if (!stat || !stat.isDirectory()) return null;
+  let token = null;
+  try {
+    const raw = (await fs.readFile(path.join(lockPath, COALESCE_OWNER_FILE), "utf8")).trim();
+    if (/^[0-9a-f]{32}$/.test(raw)) token = raw;
+  } catch {
+    // The owner may not have written its token yet (or crashed right after mkdir).
+  }
+  return { token, mtimeMs: stat.mtimeMs };
+}
+
+async function createCoalesceLock(lockPath) {
+  await fs.mkdir(lockPath);
+  const token = crypto.randomBytes(16).toString("hex");
+  try {
+    await fs.writeFile(path.join(lockPath, COALESCE_OWNER_FILE), token, { mode: 0o600 });
+  } catch (error) {
+    await fs.rm(lockPath, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+  return token;
+}
+
+async function releaseCoalesceLock(lockPath, token) {
+  // Only the current token holder may release. Verify before and after
+  // atomically moving the directory aside so an old owner whose lock was
+  // reclaimed never deletes a replacement owner's lock.
+  const current = await readCoalesceLock(lockPath);
+  if (!current || current.token !== token) return;
+  const aside = `${lockPath}.stale-release-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  try {
+    await fs.rename(lockPath, aside);
+  } catch {
+    return;
+  }
+  const claimed = await readCoalesceLock(aside);
+  if (claimed && claimed.token === token) {
+    await fs.rm(aside, { recursive: true, force: true }).catch(() => {});
+    return;
+  }
+  // We moved a foreign replacement lock; restore it and never delete it.
+  try {
+    await fs.rename(aside, lockPath);
+  } catch {
+    // A newer lock already occupies the path; leave the foreign copy alone.
+  }
+}
+
+async function reclaimStaleCoalesceLock(lockPath) {
+  const before = await readCoalesceLock(lockPath);
+  if (!before || Date.now() - before.mtimeMs <= COALESCE_LOCK_STALE_MS) return false;
+  // Re-check immediately before the rename so a lock refreshed/replaced after
+  // the first stat is not stolen.
+  const current = await readCoalesceLock(lockPath);
+  if (
+    !current ||
+    current.token !== before.token ||
+    Date.now() - current.mtimeMs <= COALESCE_LOCK_STALE_MS
+  ) {
+    return false;
+  }
   const stalePath = `${lockPath}.stale-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
   try {
     await fs.rename(lockPath, stalePath);
   } catch {
+    return false;
+  }
+  const claimed = await readCoalesceLock(stalePath);
+  if (!claimed || claimed.token !== before.token) {
+    // The path was replaced with a fresh lock between the check and rename.
+    // Put the foreign lock back instead of deleting it.
+    try {
+      await fs.rename(stalePath, lockPath);
+    } catch {
+      // Leave the foreign copy in place; never recursively delete it.
+    }
     return false;
   }
   await fs.rm(stalePath, { recursive: true, force: true }).catch(() => {});
@@ -483,9 +559,10 @@ async function downloadHttpCoalesced(url, config, options) {
   const cached = await readCoalescedDownload(config, url, options);
   if (cached) return cached;
   let owner = false;
+  let ownerToken = null;
   try {
     await fs.mkdir(paths.directory, { recursive: true });
-    await fs.mkdir(paths.lock);
+    ownerToken = await createCoalesceLock(paths.lock);
     owner = true;
     await fs.rm(paths.errorFile, { force: true }).catch(() => {});
   } catch (error) {
@@ -498,7 +575,7 @@ async function downloadHttpCoalesced(url, config, options) {
     while (Date.now() < deadline) {
       const shared = await readCoalescedDownload(config, url, options);
       if (shared) return shared;
-      let lockStat = await fs.stat(paths.lock).catch(() => null);
+      let lockStat = await readCoalesceLock(paths.lock);
       const failure = await readCoalescedFailure(config, url, lockStat?.mtimeMs ?? 0);
       if (failure) throw failure;
       if (lockStat && Date.now() - lockStat.mtimeMs > COALESCE_LOCK_STALE_MS) {
@@ -513,7 +590,7 @@ async function downloadHttpCoalesced(url, config, options) {
         const again = await readCoalescedDownload(config, url, options);
         if (again) return again;
         try {
-          await fs.mkdir(paths.lock);
+          ownerToken = await createCoalesceLock(paths.lock);
           owner = true;
           await fs.rm(paths.errorFile, { force: true }).catch(() => {});
           break;
@@ -527,9 +604,22 @@ async function downloadHttpCoalesced(url, config, options) {
     }
     if (!owner) return downloadDirect(url, config, options);
   }
+  let heartbeatBusy = false;
   const heartbeat = setInterval(() => {
-    const now = new Date();
-    fs.utimes(paths.lock, now, now).catch(() => {});
+    if (heartbeatBusy) return;
+    heartbeatBusy = true;
+    readCoalesceLock(paths.lock)
+      .then(async (state) => {
+        if (!state || state.token !== ownerToken) {
+          clearInterval(heartbeat);
+          return;
+        }
+        const now = new Date();
+        await fs.utimes(paths.lock, now, now).catch(() => {});
+      })
+      .finally(() => {
+        heartbeatBusy = false;
+      });
   }, COALESCE_LOCK_HEARTBEAT_MS);
   heartbeat.unref?.();
   try {
@@ -543,7 +633,7 @@ async function downloadHttpCoalesced(url, config, options) {
     throw error;
   } finally {
     clearInterval(heartbeat);
-    await fs.rm(paths.lock, { recursive: true, force: true }).catch(() => {});
+    await releaseCoalesceLock(paths.lock, ownerToken);
   }
 }
 
