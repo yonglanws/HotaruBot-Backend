@@ -53,6 +53,7 @@ type Cache struct {
 	flights  map[string]*cacheFlight
 	closed   bool
 	flightWG sync.WaitGroup
+	purgeWG  sync.WaitGroup
 	// purges blocks new loads whose keys match an in-progress purge until the
 	// prefix has been removed from both cache levels.
 	purges []*prefixPurge
@@ -141,13 +142,21 @@ func Key(parts ...string) string {
 // FetchJSON returns a cached JSON payload or calls loader once for concurrent
 // misses. Only successful, non-empty results are cached.
 func (c *Cache) FetchJSON(ctx context.Context, key string, ttl time.Duration, loader func(context.Context) ([]byte, error)) ([]byte, error) {
-	payload, _, err := c.fetch(ctx, key, ttl, "application/json", loader)
+	payload, _, err := c.fetch(ctx, key, ttl, "application/json", nil, loader)
+	return payload, err
+}
+
+// FetchJSONWithTTL is FetchJSON with a per-result TTL decision. ttlFor is
+// called once per freshly loaded payload; returning a non-positive duration
+// serves the payload without writing L1 or L2 (degraded upstream results).
+func (c *Cache) FetchJSONWithTTL(ctx context.Context, key string, ttl time.Duration, ttlFor func([]byte) time.Duration, loader func(context.Context) ([]byte, error)) ([]byte, error) {
+	payload, _, err := c.fetch(ctx, key, ttl, "application/json", ttlFor, loader)
 	return payload, err
 }
 
 // FetchBytes is FetchJSON for images and other non-JSON payloads.
 func (c *Cache) FetchBytes(ctx context.Context, key string, ttl time.Duration, contentType string, loader func(context.Context) ([]byte, error)) ([]byte, string, error) {
-	return c.fetch(ctx, key, ttl, contentType, loader)
+	return c.fetch(ctx, key, ttl, contentType, nil, loader)
 }
 
 // FetchJSONWithNegative is FetchJSON plus a short-lived memory of definitive
@@ -161,10 +170,15 @@ func (c *Cache) FetchJSONWithNegative(ctx context.Context, key string, ttl, nega
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	c.flightMu.Lock()
+	if c.closed {
+		c.flightMu.Unlock()
+		return nil, ErrCacheClosed
+	}
 	if err, ok := c.negativeResult(key); ok {
+		c.flightMu.Unlock()
 		return nil, err
 	}
-	c.flightMu.Lock()
 	epoch := c.purgeEpoch
 	c.flightMu.Unlock()
 	payload, err := c.FetchJSON(ctx, key, ttl, loader)
@@ -255,7 +269,7 @@ func (c *Cache) purgeActive(key string) bool {
 	return active
 }
 
-func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaultContentType string, loader func(context.Context) ([]byte, error)) ([]byte, string, error) {
+func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaultContentType string, ttlFor func([]byte) time.Duration, loader func(context.Context) ([]byte, error)) ([]byte, string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
@@ -294,7 +308,7 @@ func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaul
 		c.flightWG.Add(1)
 		go func() {
 			defer c.flightWG.Done()
-			c.runFlight(key, f, ttl, defaultContentType, loader)
+			c.runFlight(key, f, ttl, defaultContentType, ttlFor, loader)
 		}()
 	}
 	if !f.publishing {
@@ -312,7 +326,7 @@ func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaul
 		return nil, "", err
 	}
 	if c.flightInvalidated(f) {
-		return c.fetch(ctx, key, ttl, defaultContentType, loader)
+		return c.fetch(ctx, key, ttl, defaultContentType, ttlFor, loader)
 	}
 	select {
 	case <-f.done:
@@ -338,6 +352,7 @@ func (c *Cache) Close() {
 	}
 	c.flightMu.Unlock()
 	c.flightWG.Wait()
+	c.purgeWG.Wait()
 }
 
 func (c *Cache) flightInvalidated(f *cacheFlight) bool {
@@ -390,7 +405,7 @@ func (c *Cache) checkFlight(key string, f *cacheFlight, publish bool) error {
 	return nil
 }
 
-func (c *Cache) runFlight(key string, f *cacheFlight, ttl time.Duration, defaultContentType string, loader func(context.Context) ([]byte, error)) {
+func (c *Cache) runFlight(key string, f *cacheFlight, ttl time.Duration, defaultContentType string, ttlFor func([]byte) time.Duration, loader func(context.Context) ([]byte, error)) {
 	returned := false
 	defer func() {
 		if !returned {
@@ -404,11 +419,11 @@ func (c *Cache) runFlight(key string, f *cacheFlight, ttl time.Duration, default
 		close(f.done)
 		f.cancel()
 	}()
-	f.result, f.err = c.load(key, f, ttl, defaultContentType, loader)
+	f.result, f.err = c.load(key, f, ttl, defaultContentType, ttlFor, loader)
 	returned = true
 }
 
-func (c *Cache) load(key string, f *cacheFlight, ttl time.Duration, defaultContentType string, loader func(context.Context) ([]byte, error)) (cacheResult, error) {
+func (c *Cache) load(key string, f *cacheFlight, ttl time.Duration, defaultContentType string, ttlFor func([]byte) time.Duration, loader func(context.Context) ([]byte, error)) (cacheResult, error) {
 	if err := c.checkFlight(key, f, false); err != nil {
 		return cacheResult{}, err
 	}
@@ -440,14 +455,18 @@ func (c *Cache) load(key string, f *cacheFlight, ttl time.Duration, defaultConte
 	if err != nil {
 		return cacheResult{}, err
 	}
-	cacheable := len(payload) > 0 && ttl > 0
+	effectiveTTL := ttl
+	if ttlFor != nil {
+		effectiveTTL = ttlFor(payload)
+	}
+	cacheable := len(payload) > 0 && effectiveTTL > 0
 	if err := c.checkFlight(key, f, cacheable); err != nil {
 		return cacheResult{}, err
 	}
 	if cacheable {
 		// L2 is best-effort. Even if it fails, publish the accepted result to L1.
-		expiresAt := time.Now().Add(ttl)
-		_ = c.store.CacheSet(f.ctx, key, payload, defaultContentType, ttl)
+		expiresAt := time.Now().Add(effectiveTTL)
+		_ = c.store.CacheSet(f.ctx, key, payload, defaultContentType, effectiveTTL)
 		c.memSet(key, payload, defaultContentType, expiresAt)
 	}
 	return cacheResult{payload: payload, contentType: defaultContentType}, nil
@@ -559,6 +578,11 @@ func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
 	// clear; new loads for the prefix wait on the gate so they cannot read the
 	// L2 entry while it is still pending deletion.
 	c.flightMu.Lock()
+	if c.closed {
+		c.flightMu.Unlock()
+		return 0, ErrCacheClosed
+	}
+	c.purgeWG.Add(1)
 	c.purgeEpoch++
 	c.purges = append(c.purges, gate)
 	var publishing []chan struct{}
@@ -590,10 +614,19 @@ func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
 	}
 	close(gate.done)
 	c.flightMu.Unlock()
+	c.purgeWG.Done()
 	return deleted, err
 }
 
 func (c *Cache) PurgeExpired(ctx context.Context) (int64, error) {
+	c.flightMu.Lock()
+	if c.closed {
+		c.flightMu.Unlock()
+		return 0, ErrCacheClosed
+	}
+	c.purgeWG.Add(1)
+	c.flightMu.Unlock()
+	defer c.purgeWG.Done()
 	now := time.Now()
 	c.mu.Lock()
 	for _, elem := range c.items {

@@ -1,6 +1,7 @@
 package ranking
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"database/sql"
@@ -459,20 +460,64 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
+type rankingEventInput struct {
+	EventID        int64  `json:"eventId"`
+	Name           string `json:"name"`
+	EventType      int    `json:"eventType"`
+	StartAt        int64  `json:"startAt"`
+	EndAt          int64  `json:"endAt"`
+	DisplayEndAt   int64  `json:"displayEndAt"`
+	RankingEnabled *bool  `json:"rankingEnabled"`
+}
+
+var errTooManyRankingEvents = errors.New("too many ranking events")
+
+// decodeBoundedRawJSONArray validates an array one element at a time and stops
+// before materializing entries beyond the limit. The admin event import uses
+// this so a 1 MiB body full of minimal objects cannot allocate hundreds of
+// thousands of event structs before the 1000-entry cap rejects it.
+func decodeBoundedRawJSONArray(raw []byte, limit int) ([]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] != '[' {
+		return nil, errors.New("expected JSON array")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '[' {
+		return nil, errors.New("expected JSON array")
+	}
+	items := make([]json.RawMessage, 0, min(limit, 16))
+	for decoder.More() {
+		if len(items) >= limit {
+			return nil, errTooManyRankingEvents
+		}
+		var item json.RawMessage
+		if err := decoder.Decode(&item); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, err
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("trailing JSON data")
+	}
+	return items, nil
+}
+
 func (s *Server) handleAdminImportEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var body struct {
-		Region string `json:"region"`
-		Source string `json:"source"`
-		Events []struct {
-			EventID        int64  `json:"eventId"`
-			Name           string `json:"name"`
-			EventType      int    `json:"eventType"`
-			StartAt        int64  `json:"startAt"`
-			EndAt          int64  `json:"endAt"`
-			DisplayEndAt   int64  `json:"displayEndAt"`
-			RankingEnabled *bool  `json:"rankingEnabled"`
-		} `json:"events"`
+		Region string          `json:"region"`
+		Source string          `json:"source"`
+		Events json.RawMessage `json:"events"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
@@ -482,12 +527,17 @@ func (s *Server) handleAdminImportEvents(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "region must be tw, jp, en or kr")
 		return
 	}
-	if len(body.Events) == 0 {
-		writeJSONError(w, http.StatusBadRequest, "invalid_request", "events must not be empty")
+	rawEvents, err := decodeBoundedRawJSONArray(body.Events, 1000)
+	if errors.Is(err, errTooManyRankingEvents) {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "events must contain at most 1000 entries")
 		return
 	}
-	if len(body.Events) > 1000 {
-		writeJSONError(w, http.StatusBadRequest, "invalid_request", "events must contain at most 1000 entries")
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	if len(rawEvents) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "events must not be empty")
 		return
 	}
 	source := strings.TrimSpace(body.Source)
@@ -499,8 +549,13 @@ func (s *Server) handleAdminImportEvents(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	now := s.now().Unix()
-	events := make([]Event, 0, len(body.Events))
-	for _, item := range body.Events {
+	events := make([]Event, 0, len(rawEvents))
+	for _, rawItem := range rawEvents {
+		var item rankingEventInput
+		if err := json.Unmarshal(rawItem, &item); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+			return
+		}
 		if item.EventID <= 0 {
 			writeJSONError(w, http.StatusBadRequest, "invalid_request", "eventId must be positive")
 			return

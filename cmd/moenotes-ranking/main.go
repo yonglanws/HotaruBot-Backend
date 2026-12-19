@@ -73,18 +73,22 @@ func (t *inflightTracker) wrap(next http.Handler) http.Handler {
 }
 
 func (t *inflightTracker) wait(ctx context.Context) bool {
-	t.mu.Lock()
-	if t.count == 0 {
+	for {
+		t.mu.Lock()
+		if t.count == 0 {
+			t.mu.Unlock()
+			return true
+		}
+		idle := t.idle
 		t.mu.Unlock()
-		return true
-	}
-	idle := t.idle
-	t.mu.Unlock()
-	select {
-	case <-idle:
-		return true
-	case <-ctx.Done():
-		return false
+		select {
+		case <-idle:
+			// A new handler may have entered after the snapshot; loop and
+			// wait for the replacement idle channel instead of reporting idle
+			// while that handler is active.
+		case <-ctx.Done():
+			return false
+		}
 	}
 }
 

@@ -591,6 +591,7 @@ test("catalog endpoint reports unavailable datasets and enriches loaded catalogs
   assert.equal(loaded.body.musics[0].id, 100001);
   assert.deepEqual(loaded.body.musics[0].scoreIds, { expert: 10000103 });
   assert.equal(loaded.body.musics[0].title, null);
+  assert.equal(loaded.body.metadataReady, false);
 });
 
 test("failed music metadata load retries on a later catalog request", { timeout: 5_000 }, async (t) => {
@@ -655,6 +656,7 @@ test("failed music metadata load retries on a later catalog request", { timeout:
   const first = await requestCatalog();
   assert.equal(first.status, 200);
   assert.equal(first.body.musics[0].title, null);
+  assert.equal(first.body.metadataReady, false);
 
   await fs.writeFile(
     path.join(metaDir, "music-data.json"),
@@ -663,6 +665,7 @@ test("failed music metadata load retries on a later catalog request", { timeout:
   const second = await requestCatalog();
   assert.equal(second.status, 200);
   assert.equal(second.body.musics[0].title, "Retry Song");
+  assert.equal(second.body.metadataReady, true);
 });
 
 test("failed metadata retries honor the cooldown before fetching again", { timeout: 5_000 }, async (t) => {
@@ -829,6 +832,75 @@ test("queue admission rejects malformed JSON before parsing when the pool is ful
   assert.deepEqual(await active.response, { status: 200, body: { id: "active result" } });
   thread.finish({ id: "queued result" });
   assert.deepEqual(await queued.response, { status: 200, body: { id: "queued result" } });
+});
+
+test("heap budget rejects >4 MiB invalid JSON before parsing it", { timeout: 10_000 }, async (t) => {
+  // maxQueueBytes lies between the raw 4.5 MiB body and its 2x heap estimate.
+  const { server, token, config, thread } = await startServer(t, {
+    maxQueueBytes: 6 << 20,
+  });
+  t.after(() => {
+    config.maxQueueBytes = 128 << 20;
+  });
+  const result = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: server.address().port,
+        path: "/v1/recommend?heap-budget",
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "transfer-encoding": "chunked",
+        },
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+          });
+        });
+      }
+    );
+    req.on("error", (error) => {
+      // The server may close the connection after the 429 while the client is
+      // still writing; the response promise still resolves if received.
+      if (!req.destroyed) reject(error);
+    });
+    req.end(Buffer.alloc(4.5 * 1024 * 1024, "x"));
+  });
+  assert.equal(result.status, 429);
+  assert.equal(result.headers.connection, "close");
+  assert.equal(result.body.error.code, "busy");
+  assert.equal(thread.posted.length, 0, "oversized invalid JSON must not reach a worker");
+  await waitFor(async () => (await sendStatus()).bufferedBytes === 0, "heap reservation released");
+
+  async function sendStatus() {
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: server.address().port,
+          path: "/v1/status",
+          method: "GET",
+          headers: { authorization: `Bearer ${token}` },
+          agent: false,
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (chunk) => chunks.push(chunk));
+          res.on("end", () => resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))));
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  }
 });
 
 test("pool startup settled count ignores post-ready crashes and transient respawn stays available", { timeout: 5_000 }, async (t) => {

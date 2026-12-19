@@ -360,9 +360,28 @@ func (s *Service) runDeckJob(task deckTask) {
 	}
 }
 
+// deckCatalogCacheTTL skips caching a worker catalog whose music metadata has
+// not loaded yet (metadataReady=false), so the next request after the worker's
+// retry cooldown can observe the enriched catalog instead of holding a degraded
+// response for an hour. Older workers omit the flag; keep caching those as
+// before.
+func deckCatalogCacheTTL(payload []byte) time.Duration {
+	var status struct {
+		MetadataReady *bool `json:"metadataReady"`
+	}
+	if err := json.Unmarshal(payload, &status); err != nil {
+		return deckCatalogTTL
+	}
+	if status.MetadataReady != nil && !*status.MetadataReady {
+		return 0
+	}
+	return deckCatalogTTL
+}
+
 // DeckCatalog returns the worker's dataset catalogue (events, songs, member
-// cards) for a region. It is cached because the worker only refreshes it when
-// its dataset is republished.
+// cards) for a region. Ready catalogs are cached because the worker only
+// refreshes them when its dataset is republished; degraded catalogs are served
+// but not cached so metadata retries become visible.
 func (s *Service) DeckCatalog(ctx context.Context, region string) (json.RawMessage, error) {
 	region, ok := model.NormalizeRegion(region)
 	if !ok {
@@ -381,7 +400,7 @@ func (s *Service) DeckCatalog(ctx context.Context, region string) (json.RawMessa
 			Upstream: "deck",
 		}
 	}
-	body, err := s.cache.FetchJSON(ctx, cache.Key("deck-catalog", line), deckCatalogTTL, func(ctx context.Context) ([]byte, error) {
+	body, err := s.cache.FetchJSONWithTTL(ctx, cache.Key("deck-catalog", line), deckCatalogTTL, deckCatalogCacheTTL, func(ctx context.Context) ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/catalog/"+line, nil)
 		if err != nil {
 			return nil, &upstream.Error{Status: http.StatusBadGateway, Code: "invalid_worker_url", Message: "deck worker URL is invalid", Upstream: "deck"}

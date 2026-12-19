@@ -14,14 +14,28 @@ function intEnv(name, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER } = {})
   return value;
 }
 
+function parseListenPort(raw) {
+  const value = String(raw ?? "").trim();
+  if (!/^\d+$/.test(value)) {
+    throw new Error("LISTEN_ADDR must contain a valid port");
+  }
+  const port = Number(value);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    throw new Error("LISTEN_ADDR must contain a valid port");
+  }
+  return port;
+}
+
 function addrEnv(name, fallback) {
-  const raw = (process.env[name] ?? fallback).trim();
-  if (!raw) return { host: "127.0.0.1", port: 8082 };
-  if (raw.startsWith(":")) return { host: "0.0.0.0", port: Number(raw.slice(1)) };
+  const raw = (process.env[name]?.trim() || String(fallback ?? "").trim()).trim();
+  if (!raw) {
+    return { host: "127.0.0.1", port: parseListenPort("8082") };
+  }
+  if (raw.startsWith(":")) return { host: "0.0.0.0", port: parseListenPort(raw.slice(1)) };
   const index = raw.lastIndexOf(":");
-  if (index < 0) return { host: "127.0.0.1", port: Number(raw) };
+  if (index < 0) return { host: "127.0.0.1", port: parseListenPort(raw) };
   const host = raw.slice(0, index).replace(/^\[|\]$/g, "") || "127.0.0.1";
-  return { host, port: Number(raw.slice(index + 1)) };
+  return { host, port: parseListenPort(raw.slice(index + 1)) };
 }
 
 const listen = addrEnv("LISTEN_ADDR", ":8082");

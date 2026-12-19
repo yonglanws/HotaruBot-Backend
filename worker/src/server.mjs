@@ -257,6 +257,7 @@ function enrichedCatalog(line) {
   const songs = new Map((meta[line]?.songs ?? []).map((song) => [song.id, song]));
   return {
     ...catalog,
+    metadataReady: Boolean(meta[line]),
     characters: meta[line]?.characters ?? [],
     bands: meta[line]?.bands ?? [],
     musics: catalog.musics.map((music) => {
@@ -394,7 +395,7 @@ const server = http.createServer(async (req, res) => {
       let reservation = null;
       try {
         const declaredSize = hasDeclaredLength
-          ? Math.min(Math.trunc(declaredLength), config.maxBodyBytes)
+          ? accountedBodyBytes(Math.min(Math.trunc(declaredLength), config.maxBodyBytes))
           : 0;
         try {
           reservation = pool.reserve(declaredSize);
@@ -418,7 +419,8 @@ const server = http.createServer(async (req, res) => {
         let body;
         try {
           body = await readBody(req, config.maxBodyBytes, (size) => {
-            if (size > reservation.sizeBytes) reservation.resize(size);
+            const accounted = accountedBodyBytes(size);
+            if (accounted > reservation.sizeBytes) reservation.resize(accounted);
           });
         } catch (error) {
           if (res.destroyed || req.destroyed) {
@@ -472,8 +474,28 @@ const server = http.createServer(async (req, res) => {
           );
           return;
         }
-        if (body.length !== reservation.sizeBytes) reservation.resize(body.length);
         const bodyLength = body.length;
+        const accountedLength = accountedBodyBytes(bodyLength);
+        if (accountedLength !== reservation.sizeBytes) {
+          try {
+            reservation.resize(accountedLength);
+          } catch (error) {
+            if (error instanceof PoolError) {
+              status = AUTH_ERRORS[error.code] ?? 500;
+              writeError(
+                res,
+                status,
+                error.code,
+                error.message,
+                requestId,
+                error.field ?? null,
+                { connection: "close" }
+              );
+              return;
+            }
+            throw error;
+          }
+        }
         let payload;
         try {
           payload = JSON.parse(body.toString("utf8"));
@@ -487,10 +509,6 @@ const server = http.createServer(async (req, res) => {
           body = null;
         }
         const timeLimitMs = safeTimeLimit(payload);
-        const accountedLength = accountedBodyBytes(bodyLength);
-        if (accountedLength !== reservation.sizeBytes) {
-          reservation.resize(accountedLength);
-        }
         const controller = new AbortController();
         const socket = req.socket;
         // IncomingMessage can close after a normal upload. Watch the response, or

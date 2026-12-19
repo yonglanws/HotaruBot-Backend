@@ -73,6 +73,8 @@ const HEX64 = /^[0-9a-f]{64}$/i;
 // here is always loadable by worker startup.
 const MAX_REDIRECTS = 4;
 
+const PERCENT_ESCAPE_RE = /%[0-9a-f]{2}/i;
+
 function decodedPathname(url, label) {
   let value = url.pathname;
   for (let round = 0; round < 5; round++) {
@@ -80,8 +82,16 @@ function decodedPathname(url, label) {
     try {
       next = decodeURIComponent(value);
     } catch {
-      if (round > 0) return value;
+      if (round > 0) {
+        if (PERCENT_ESCAPE_RE.test(value) || value.includes("\0")) {
+          throw nonRetryable(`${label}: ambiguous percent-encoding in URL path`);
+        }
+        return value;
+      }
       throw nonRetryable(`${label}: invalid percent-encoding in URL path`);
+    }
+    if (next.includes("\0")) {
+      throw nonRetryable(`${label}: NUL byte in URL path`);
     }
     if (next === value) return next;
     value = next;

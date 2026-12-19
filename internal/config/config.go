@@ -225,8 +225,7 @@ func Load() (Config, error) {
 		}
 	}
 	if cfg.ArenaLookupBase != "" {
-		u, err := url.Parse(cfg.ArenaLookupBase)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		if err := validateHTTPBaseURL("ARENA_LOOKUP_BASE", cfg.ArenaLookupBase); err != nil {
 			return cfg, fmt.Errorf("ARENA_LOOKUP_BASE must be an http(s) base URL or empty")
 		}
 	}
@@ -307,18 +306,40 @@ func Load() (Config, error) {
 	if cfg.UpstreamMode != "gateway" && cfg.OpenPlatformAppKey == "" {
 		return cfg, fmt.Errorf("OPEN_PLATFORM_APP_KEY is required for UPSTREAM_MODE=%s", cfg.UpstreamMode)
 	}
-	if cfg.UpstreamMode != "openplatform" {
+	// Validate every non-empty base URL regardless of the selected mode: a
+	// malformed inactive value is still a configuration typo, while modes that
+	// consume a base require it to be non-empty.
+	if cfg.MoenotesAPIBase != "" {
 		if err := validateHTTPBaseURL("MOENOTES_API_BASE", cfg.MoenotesAPIBase); err != nil {
 			return cfg, err
 		}
+	} else if cfg.UpstreamMode != "openplatform" {
+		return cfg, fmt.Errorf("MOENOTES_API_BASE must not be empty for UPSTREAM_MODE=%s", cfg.UpstreamMode)
 	}
-	if cfg.UpstreamMode != "gateway" {
+	if cfg.OpenPlatformBase != "" {
 		if err := validateHTTPBaseURL("OPEN_PLATFORM_BASE", cfg.OpenPlatformBase); err != nil {
 			return cfg, err
 		}
+	} else if cfg.UpstreamMode != "gateway" {
+		return cfg, fmt.Errorf("OPEN_PLATFORM_BASE must not be empty for UPSTREAM_MODE=%s", cfg.UpstreamMode)
 	}
-	if cfg.RankingBase != "" && cfg.RankingAPIKey == "" {
-		return cfg, fmt.Errorf("RANKING_API_KEY is required when RANKING_BASE is set")
+	if cfg.RankingBase != "" {
+		if err := validateHTTPBaseURL("RANKING_BASE", cfg.RankingBase); err != nil {
+			return cfg, err
+		}
+		if cfg.RankingAPIKey == "" {
+			return cfg, fmt.Errorf("RANKING_API_KEY is required when RANKING_BASE is set")
+		}
+	}
+	if cfg.OwnerVerifierBase != "" {
+		if err := validateHTTPBaseURL("OWNER_VERIFIER_BASE", cfg.OwnerVerifierBase); err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.HaneokaWorkerURL != "" {
+		if err := validateHTTPBaseURL("HANEOKA_WORKER_URL", cfg.HaneokaWorkerURL); err != nil {
+			return cfg, err
+		}
 	}
 	if v, ok := os.LookupEnv("OWNER_VERIFIER_AUTH_PREFIX"); ok {
 		cfg.OwnerVerifierAuthPrefix = v
@@ -386,8 +407,16 @@ func validateHTTPBaseURL(name, raw string) error {
 		return fmt.Errorf("%s must not be empty for the configured UPSTREAM_MODE", name)
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
-		return fmt.Errorf("%s must be a valid http(s) URL with a host and without credentials", name)
+	if err != nil ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Hostname() == "" ||
+		parsed.User != nil ||
+		parsed.Opaque != "" ||
+		parsed.RawQuery != "" ||
+		parsed.ForceQuery ||
+		parsed.Fragment != "" ||
+		strings.ContainsAny(raw, "?#") {
+		return fmt.Errorf("%s must be a valid http(s) base URL with a host and without credentials, query or fragment", name)
 	}
 	return nil
 }

@@ -34,8 +34,8 @@ func (e *BindingLinkRateLimitError) Error() string {
 }
 
 type keyedLock struct {
-	mu   sync.Mutex
-	refs int
+	refs  int
+	token chan struct{}
 }
 
 type keyedLocker struct {
@@ -43,31 +43,57 @@ type keyedLocker struct {
 	locks map[string]*keyedLock
 }
 
-// lock serializes work for one key and removes idle map entries.
+// lock serializes work for one key and removes idle map entries. It is the
+// non-cancellable convenience form for short critical sections.
 func (k *keyedLocker) lock(key string) func() {
+	unlock, _ := k.lockContext(context.Background(), key)
+	return unlock
+}
+
+// lockContext serializes work for one key while allowing a waiter to stop
+// waiting when its request context is canceled. A canceled waiter never holds
+// the key, so it must not run the protected mutation.
+func (k *keyedLocker) lockContext(ctx context.Context, key string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	k.mu.Lock()
 	if k.locks == nil {
 		k.locks = make(map[string]*keyedLock)
 	}
 	entry := k.locks[key]
 	if entry == nil {
-		entry = &keyedLock{}
+		entry = &keyedLock{token: make(chan struct{}, 1)}
+		entry.token <- struct{}{}
 		k.locks[key] = entry
 	}
 	entry.refs++
 	k.mu.Unlock()
-	entry.mu.Lock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			entry.mu.Unlock()
-			k.mu.Lock()
-			entry.refs--
-			if entry.refs == 0 {
-				delete(k.locks, key)
-			}
-			k.mu.Unlock()
-		})
+	select {
+	case <-entry.token:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				entry.token <- struct{}{}
+				k.mu.Lock()
+				entry.refs--
+				if entry.refs == 0 {
+					delete(k.locks, key)
+				}
+				k.mu.Unlock()
+			})
+		}, nil
+	case <-ctx.Done():
+		k.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(k.locks, key)
+		}
+		k.mu.Unlock()
+		return nil, ctx.Err()
 	}
 }
 
@@ -112,7 +138,10 @@ func (s *Service) StartBindingLink(ctx context.Context) (model.BindingInvitation
 	// Serialize starts per sender so concurrent retries cannot replace a
 	// just-created pending ticket. Rejecting must leave the current ticket and
 	// completion receipt untouched.
-	unlock := s.bindingLinkLocks.lock(scope.Platform + "\x00" + scope.Sender)
+	unlock, err := s.bindingLinkLocks.lockContext(ctx, scope.Platform+"\x00"+scope.Sender)
+	if err != nil {
+		return empty, err
+	}
 	defer unlock()
 	cooldown := s.cfg.BindingLinkCooldown
 	if cooldown <= 0 {

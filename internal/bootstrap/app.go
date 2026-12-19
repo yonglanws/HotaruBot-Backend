@@ -47,18 +47,21 @@ func (t *inflightTracker) leave() {
 }
 
 func (t *inflightTracker) wait(ctx context.Context) bool {
-	t.mu.Lock()
-	if t.count == 0 {
+	for {
+		t.mu.Lock()
+		if t.count == 0 {
+			t.mu.Unlock()
+			return true
+		}
+		idle := t.idle
 		t.mu.Unlock()
-		return true
-	}
-	idle := t.idle
-	t.mu.Unlock()
-	select {
-	case <-idle:
-		return true
-	case <-ctx.Done():
-		return false
+		select {
+		case <-idle:
+			// A new handler may have entered after the idle snapshot; loop
+			// and wait for the new zero-count idle channel.
+		case <-ctx.Done():
+			return false
+		}
 	}
 }
 

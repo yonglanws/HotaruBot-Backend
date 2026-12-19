@@ -33,7 +33,7 @@ ournotes-cloud ──POST /v1/recommend──▶ ournotes-deck worker (Node.js +
 
 ### `GET /v1/catalog/{intl|jp}`
 
-返回已加载数据集的完整目录：`events`、`musics`（含标题/假名/罗马字/jacket）、`challengeMusics`、`memberCards`、`supportCards`、`characters`、`bands`。
+返回已加载数据集的完整目录：`events`、`musics`（含标题/假名/罗马字/jacket）、`challengeMusics`、`memberCards`、`supportCards`、`characters`、`bands`，以及 `metadataReady`（音乐元数据已加载为 `true`；降级目录为 `false`，云端不会缓存 `false` 的目录）。
 
 ### `POST /v1/recommend`
 
@@ -131,7 +131,7 @@ node --test "test/*.test.mjs"
 
 ## 3. 引擎与数据集下载校验
 
-首次启动会下载并逐文件校验 `sha256` 与字节数，校验不通过将拒绝启动；校验通过后缓存在 `DATA_DIR`，重启不重复下载（同一进程内多 Worker 线程并发加载时通过 `DATA_DIR/runtime-coalesce` 短暂互斥合并相同 URL 的下载，避免每个线程重复请求引擎/清单）：
+首次启动会下载并逐文件校验 `sha256` 与字节数，校验不通过将拒绝启动。校验通过的引擎 JS/WASM、带哈希的 deck 数据集与音乐元数据文件会缓存在 `DATA_DIR`，重启时如清单仍可获取且哈希匹配则复用磁盘文件；同一进程内并发下载通过 `DATA_DIR/runtime-coalesce` 短暂互斥合并相同 URL 的请求。注意每次进程启动仍会重新获取运行时清单、`build.json`、replay manifest 与 `music-data.json` 清单（同一进程 10 秒内合并缓存，过期锁/临时文件会回收），上游清单不可用时启动会失败，并不会离线从磁盘推测清单：
 
 - 引擎：`OURNOTES_DECK_RUNTIME_URL`（默认 `https://bdon.moe/ournotes-deck-engine/runtime.json`）
   → `ournotes_recommend_wasm.js` + `ournotes_recommend_wasm_bg.wasm`（均校验 bytes 与 sha256）
@@ -143,7 +143,7 @@ node --test "test/*.test.mjs"
   `502 engine_error`。
 
 本地 `file://` 清单与文件同样经过大小和 SHA-256 校验；引擎/数据集/replay manifest 缺少完整性字段会直接报 `format` 错误。旧版 `music-data` 的 `build.json` 若同时省略 `bytes` 与 `sha256` 时仍按遗留方式直接下载 `music-data.json`（不写缓存、不做哈希校验）；提供任一字段时两者必须成对。单个下载/数据文件上限为 64 MiB，`scripts/build-live-dataset.mjs` 与运行时共用同一上限，构建器输出先写临时目录并原子替换，避免生成运行时拒绝加载的数据集。
-请求体与响应边界：`WORKER_MAX_*` 数值环境变量只接受十进制安全整数（拒绝十六进制/指数/空白/越界）；非 `/v1/recommend` 路由携带请求体时返回 `413 invalid_request` 并关闭连接；所有 JSON 响应（含错误、状态和目录）共享 8 MiB 上限，超过时返回 `502 response_too_large`（`/v1/recommend` 结果超限返回 `502 engine_error`）；超过 4 MiB 的请求体在解析后按 2 倍估算堆内存计入排队字节预算；音乐元数据启动加载失败后按 `WORKER_META_RETRY_MS` 冷却，冷却期内目录接口返回降级目录；适配器拒绝超过 10,000 项的 `_memberCards`/`_supportCards`/`_characters`，卡牌元数据最多输出 1,000 个成员/支援卡条目，错误消息中的用户输入会截断。
+请求体与响应边界：`WORKER_MAX_*` 数值环境变量只接受十进制安全整数（拒绝十六进制/指数/空白/越界）；非 `/v1/recommend` 路由携带请求体时返回 `413 invalid_request` 并关闭连接；所有 JSON 响应（含错误、状态和目录）共享 8 MiB 上限，超过时返回 `502 response_too_large`（`/v1/recommend` 结果超限返回 `502 engine_error`）；超过 4 MiB 的请求体在读取/解析前即按 2 倍估算堆内存预占并计入排队字节预算（预算不足时在 JSON 解析前返回 `429 busy` 并关闭连接）；音乐元数据启动加载失败后按 `WORKER_META_RETRY_MS` 冷却，冷却期内目录接口返回 `metadataReady:false` 的降级目录（云端不缓存该降级响应，冷却后重试）；适配器拒绝超过 10,000 项的 `_memberCards`/`_supportCards`/`_characters`，卡牌元数据最多输出 1,000 个成员/支援卡条目，错误消息中的用户输入会截断。
 校验通过的求解器 JS 字节直接以 `data:` URL 执行，磁盘缓存不参与加载，避免校验后替换缓存文件；同源重定向后的清单按最终响应 URL 解析相对引用。
 若 `https://bdon.moe/ournotes-deck-engine/runtime.json` 尚未发布，可用 `node scripts/build-ournotes-engine.mjs` 构建本地包并设置 `OURNOTES_DECK_RUNTIME_URL`（或把 `worker/engine/` 发布到自有 HTTPS 静态托管）。
 
@@ -160,8 +160,8 @@ node --test "test/*.test.mjs"
 | `WORKER_DATASETS` | `intl,jp` | 加载的数据集；只跑国际/繁中服可设为 `intl` 节省内存。Compose 中通过 `deploy/.env` 设置（兼容旧变量名 `HANEOKA_WORKER_DATASETS`，`WORKER_DATASETS` 优先） |
 | `WORKER_CONCURRENCY` | `2` | Worker 线程数（1–8）；每线程持有独立 WASM + 数据集，约占 `200–300 MB` 内存。Compose 优先读取 `WORKER_CONCURRENCY`，其次兼容 `HANEOKA_WORKER_CONCURRENCY`。启动阶段初始化失败后按固定 1 秒间隔最多重试 3 次（首次失败 + 3 次重启共 4 次）；全部重试耗尽后进程以非零退出码退出，供 Compose 等重启策略重新拉起；任一 Worker 就绪即就绪 |
 | `WORKER_MAX_QUEUE` | `32` | 排队上限（1–100000） |
-| `WORKER_MAX_QUEUE_BYTES` | `134217728` | 排队、执行中与上传/解析中请求体的总字节预算（1–1 GiB，默认 128 MiB）；超过 4 MiB 的请求体在解析后按 2 倍估算堆内存计入预算 |
-| `WORKER_META_RETRY_MS` | `30000` | 启动时音乐元数据加载失败后的重试冷却（毫秒，0–600000）；冷却期内 `/v1/catalog/:line` 直接返回当前降级目录，不重复触发上游下载 |
+| `WORKER_MAX_QUEUE_BYTES` | `134217728` | 排队、执行中与上传/解析中请求体的总字节预算（1–1 GiB，默认 128 MiB）；超过 4 MiB 的请求体从读取首块起到解析前按 2 倍估算堆内存预占 |
+| `WORKER_META_RETRY_MS` | `30000` | 启动时音乐元数据加载失败后的重试冷却（毫秒，0–600000）；冷却期内 `/v1/catalog/:line` 返回 `metadataReady:false` 的降级目录，不重复触发上游下载；cloud 不会缓存降级目录 |
 | `WORKER_JOB_GRACE_MS` | `15000` | 超过搜索预算后的硬终止宽限期（毫秒，0–120000） |
 | `WORKER_MAX_BODY_BYTES` | `41943040` | 请求体大小上限（1–64 MiB；默认 40 MiB，高于云端 32 MiB 存档上限，给信封与请求字段留余量） |
 | `WORKER_DOWNLOAD_TIMEOUT_MS` | `30000` | 启动下载引擎/数据集的超时（毫秒，1–600000） |

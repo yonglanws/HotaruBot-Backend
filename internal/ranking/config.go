@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -118,6 +119,12 @@ func LoadConfig() (Config, error) {
 	case "gateway", "openplatform", "hybrid":
 	default:
 		return Config{}, fmt.Errorf("RANKING_UPSTREAM_MODE must be gateway, openplatform or hybrid")
+	}
+	if err := validateRankingBaseURL("RANKING_GATEWAY_BASE", cfg.GatewayBase); err != nil {
+		return Config{}, err
+	}
+	if err := validateRankingBaseURL("RANKING_OPEN_PLATFORM_BASE", cfg.OpenPlatformBase); err != nil {
+		return Config{}, err
 	}
 
 	var err error
@@ -259,6 +266,28 @@ func (c Config) LogLevelValue() slog.Level {
 	default:
 		return slog.LevelInfo
 	}
+}
+
+func validateRankingBaseURL(name, raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fmt.Errorf("%s must not be empty", name)
+	}
+	// envString defaults empty values, so a malformed value always comes from
+	// an explicit environment setting and should fail startup.
+	parsed, err := url.Parse(raw)
+	if err != nil ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Hostname() == "" ||
+		parsed.User != nil ||
+		parsed.Opaque != "" ||
+		parsed.RawQuery != "" ||
+		parsed.ForceQuery ||
+		parsed.Fragment != "" ||
+		strings.ContainsAny(raw, "?#") {
+		return fmt.Errorf("%s must be a valid http(s) base URL with a host and without credentials, query or fragment", name)
+	}
+	return nil
 }
 
 func envString(key, fallback string) string {

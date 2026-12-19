@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"sort"
@@ -132,15 +133,76 @@ const maxArenaWindowRows = 1024
 // only a handful of member/support slots, so huge arrays are malformed input.
 const maxArenaCardsPerRow = 16
 
+var errArenaArrayLimit = errors.New("arena upstream array exceeds limit")
+
+// decodeBoundedJSONArray parses a JSON array element-by-element and stops as
+// soon as the limit is exceeded, before allocating entries for the rest of a
+// hostile payload. null and a missing field decode to an empty slice, matching
+// the previous slice unmarshal behavior.
+func decodeBoundedJSONArray(raw []byte, limit int) ([]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] != '[' {
+		return nil, errors.New("expected JSON array")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '[' {
+		return nil, errors.New("expected JSON array")
+	}
+	items := make([]json.RawMessage, 0, min(limit, 16))
+	for decoder.More() {
+		if len(items) >= limit {
+			return nil, errArenaArrayLimit
+		}
+		var item json.RawMessage
+		if err := decoder.Decode(&item); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, err
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("trailing JSON data")
+	}
+	return items, nil
+}
+
 type haneokaWindowEnvelope struct {
-	Region       string       `json:"region"`
-	SeasonID     flexInt64    `json:"seasonId"`
-	BandID       flexInt64    `json:"bandId"`
-	Start        flexInt64    `json:"start"`
-	End          flexInt64    `json:"end"`
-	MaxRank      flexInt64    `json:"maxRank"`
-	ObservedAtMs flexInt64    `json:"observedAtMs"`
-	Rows         []haneokaRow `json:"rows"`
+	Region       string         `json:"region"`
+	SeasonID     flexInt64      `json:"seasonId"`
+	BandID       flexInt64      `json:"bandId"`
+	Start        flexInt64      `json:"start"`
+	End          flexInt64      `json:"end"`
+	MaxRank      flexInt64      `json:"maxRank"`
+	ObservedAtMs flexInt64      `json:"observedAtMs"`
+	Rows         haneokaRowList `json:"rows"`
+}
+
+type haneokaRowList []haneokaRow
+
+func (r *haneokaRowList) UnmarshalJSON(raw []byte) error {
+	items, err := decodeBoundedJSONArray(raw, maxArenaWindowRows)
+	if err != nil {
+		return err
+	}
+	rows := make(haneokaRowList, 0, len(items))
+	for _, item := range items {
+		var row haneokaRow
+		if err := json.Unmarshal(item, &row); err != nil {
+			return err
+		}
+		rows = append(rows, row)
+	}
+	*r = rows
+	return nil
 }
 
 type haneokaRow struct {
@@ -159,7 +221,26 @@ type haneokaRow struct {
 	DeckName                 string          `json:"deckName"`
 	TotalPower               *flexInt64      `json:"totalPower"`
 	ProfileCard              json.RawMessage `json:"profileCard"`
-	Cards                    []haneokaCard   `json:"cards"`
+	Cards                    haneokaCardList `json:"cards"`
+}
+
+type haneokaCardList []haneokaCard
+
+func (c *haneokaCardList) UnmarshalJSON(raw []byte) error {
+	items, err := decodeBoundedJSONArray(raw, maxArenaCardsPerRow)
+	if err != nil {
+		return err
+	}
+	cards := make(haneokaCardList, 0, len(items))
+	for _, item := range items {
+		var card haneokaCard
+		if err := json.Unmarshal(item, &card); err != nil {
+			return err
+		}
+		cards = append(cards, card)
+	}
+	*c = cards
+	return nil
 }
 
 type haneokaCard struct {

@@ -73,19 +73,29 @@ function resolveAgainst(baseUrl, reference, label) {
   }
 }
 
+const PERCENT_ESCAPE_RE = /%[0-9a-fA-F]{2}/;
+
 function decodedPathname(url, label) {
   let value = url.pathname;
   // Decode repeatedly (bounded) so double-encoded separators such as
-  // %252e%252e / %255c cannot slip past confinement checks. After the first
-  // successful decode a literal '%' can make a later decode fail; that is a
-  // stable decoded path, not an invalid URL.
+  // %252e%252e / %255c cannot slip past confinement checks. A literal '%' is
+  // stable only when no valid %HH escape remains after a decode failure;
+  // otherwise a permissive proxy could decode the remainder later.
   for (let round = 0; round < 5; round++) {
     let next;
     try {
       next = decodeURIComponent(value);
     } catch {
-      if (round > 0) return value;
+      if (round > 0) {
+        if (PERCENT_ESCAPE_RE.test(value) || value.includes("\0")) {
+          throw new RuntimeError("format", `${label}: ambiguous percent-encoding in URL path`);
+        }
+        return value;
+      }
       throw new RuntimeError("format", `${label}: invalid percent-encoding in URL path`);
+    }
+    if (next.includes("\0")) {
+      throw new RuntimeError("format", `${label}: NUL byte in URL path`);
     }
     if (next === value) return next;
     value = next;
@@ -319,7 +329,9 @@ async function fetchWithRedirects(url, config, options = {}, deadline = Date.now
 }
 
 const COALESCE_TTL_MS = 10_000;
-const COALESCE_MAX_WAIT_MS = 30_000;
+const COALESCE_LOCK_STALE_MS = 30_000;
+const COALESCE_LOCK_HEARTBEAT_MS = 5_000;
+const COALESCE_WAIT_GRACE_MS = 5_000;
 
 function coalescePaths(config, url) {
   const directory = path.join(config.dataDir, "runtime-coalesce");
@@ -328,8 +340,92 @@ function coalescePaths(config, url) {
     directory,
     file: path.join(directory, `${key}.json`),
     bytesFile: path.join(directory, `${key}.bin`),
+    errorFile: path.join(directory, `${key}.error.json`),
     lock: path.join(directory, `${key}.lock`),
   };
+}
+
+async function pruneCoalesceDirectory(directory, now = Date.now()) {
+  const names = await fs.readdir(directory).catch(() => []);
+  const oldCutoff = now - COALESCE_TTL_MS * 6;
+  for (const name of names) {
+    const full = path.join(directory, name);
+    const stat = await fs.stat(full).catch(() => null);
+    if (!stat) continue;
+    if (name.endsWith(".lock")) {
+      if (stat.isDirectory() && now - stat.mtimeMs > COALESCE_LOCK_STALE_MS) {
+        await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+      }
+      continue;
+    }
+    const isTemp = name.includes(".tmp-") || name.includes(".stale-");
+    if (isTemp) {
+      if (stat.mtimeMs < oldCutoff) {
+        await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+      }
+      continue;
+    }
+    if ((name.endsWith(".json") || name.endsWith(".bin")) && stat.isFile() && stat.mtimeMs < oldCutoff) {
+      await fs.rm(full, { force: true }).catch(() => {});
+    }
+  }
+}
+
+async function reclaimStaleCoalesceLock(lockPath) {
+  const stat = await fs.stat(lockPath).catch(() => null);
+  if (!stat || Date.now() - stat.mtimeMs <= COALESCE_LOCK_STALE_MS) return false;
+  const stalePath = `${lockPath}.stale-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  try {
+    await fs.rename(lockPath, stalePath);
+  } catch {
+    return false;
+  }
+  await fs.rm(stalePath, { recursive: true, force: true }).catch(() => {});
+  return true;
+}
+
+async function readCoalescedFailure(config, url, lockMtimeMs = 0) {
+  const paths = coalescePaths(config, url);
+  try {
+    const stat = await fs.stat(paths.errorFile);
+    if (Date.now() - stat.mtimeMs > COALESCE_TTL_MS) return null;
+    if (lockMtimeMs && stat.mtimeMs < lockMtimeMs) return null;
+    const raw = JSON.parse(await fs.readFile(paths.errorFile, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const error = new RuntimeError(
+      typeof raw.code === "string" && raw.code ? raw.code : "network",
+      typeof raw.message === "string" && raw.message ? raw.message : `${url}: download failed`
+    );
+    if (raw.retryable === true) error.retryable = true;
+    else if (raw.retryable === false) error.retryable = false;
+    if (raw.notFound === true) error.notFound = true;
+    return error;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCoalescedFailure(config, url, error) {
+  const paths = coalescePaths(config, url);
+  const suffix = `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  const temp = `${paths.errorFile}.tmp-${suffix}`;
+  try {
+    await fs.mkdir(paths.directory, { recursive: true });
+    await fs.writeFile(
+      temp,
+      JSON.stringify({
+        code: error instanceof RuntimeError ? error.code : "network",
+        message: typeof error?.message === "string" ? error.message : "download failed",
+        retryable: error?.retryable === true,
+        notFound: error?.notFound === true,
+      })
+    );
+    await fs.rename(temp, paths.errorFile);
+  } catch {
+    // Failure coalescing is best-effort; waiters still observe the missing lock.
+  } finally {
+    await fs.rm(temp, { force: true }).catch(() => {});
+  }
 }
 
 async function readCoalescedDownload(config, url, options) {
@@ -372,16 +468,7 @@ async function writeCoalescedDownload(config, url, result) {
     );
     await fs.rename(tempMeta, paths.file);
     // Keep the short-lived coalescing cache bounded across restarts.
-    const names = await fs.readdir(paths.directory).catch(() => []);
-    const cutoff = Date.now() - COALESCE_TTL_MS * 6;
-    for (const name of names) {
-      if (!name.endsWith(".json") && !name.endsWith(".bin")) continue;
-      const full = path.join(paths.directory, name);
-      const stat = await fs.stat(full).catch(() => null);
-      if (stat?.isFile() && stat.mtimeMs < cutoff) {
-        await fs.rm(full, { force: true }).catch(() => {});
-      }
-    }
+    await pruneCoalesceDirectory(paths.directory);
   } catch {
     // Coalescing is a best-effort optimization; verified downloads still work.
   } finally {
@@ -391,32 +478,44 @@ async function writeCoalescedDownload(config, url, result) {
 }
 
 async function downloadHttpCoalesced(url, config, options) {
+  const paths = coalescePaths(config, url);
+  await pruneCoalesceDirectory(paths.directory);
   const cached = await readCoalescedDownload(config, url, options);
   if (cached) return cached;
-  const paths = coalescePaths(config, url);
   let owner = false;
   try {
     await fs.mkdir(paths.directory, { recursive: true });
     await fs.mkdir(paths.lock);
     owner = true;
+    await fs.rm(paths.errorFile, { force: true }).catch(() => {});
   } catch (error) {
     if (error?.code !== "EEXIST") {
       return downloadDirect(url, config, options);
     }
   }
   if (!owner) {
-    const deadline = Date.now() + Math.min(COALESCE_MAX_WAIT_MS, downloadBudgetMs(config));
+    const deadline = Date.now() + downloadBudgetMs(config) + COALESCE_WAIT_GRACE_MS;
     while (Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
       const shared = await readCoalescedDownload(config, url, options);
       if (shared) return shared;
-      const lockStat = await fs.stat(paths.lock).catch(() => null);
+      let lockStat = await fs.stat(paths.lock).catch(() => null);
+      const failure = await readCoalescedFailure(config, url, lockStat?.mtimeMs ?? 0);
+      if (failure) throw failure;
+      if (lockStat && Date.now() - lockStat.mtimeMs > COALESCE_LOCK_STALE_MS) {
+        if (await reclaimStaleCoalesceLock(paths.lock)) {
+          lockStat = null;
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          continue;
+        }
+      }
       if (!lockStat) {
         const again = await readCoalescedDownload(config, url, options);
         if (again) return again;
         try {
           await fs.mkdir(paths.lock);
           owner = true;
+          await fs.rm(paths.errorFile, { force: true }).catch(() => {});
           break;
         } catch (error) {
           if (error?.code !== "EEXIST") {
@@ -424,14 +523,26 @@ async function downloadHttpCoalesced(url, config, options) {
           }
         }
       }
+      await new Promise((resolve) => setTimeout(resolve, 25));
     }
     if (!owner) return downloadDirect(url, config, options);
   }
+  const heartbeat = setInterval(() => {
+    const now = new Date();
+    fs.utimes(paths.lock, now, now).catch(() => {});
+  }, COALESCE_LOCK_HEARTBEAT_MS);
+  heartbeat.unref?.();
   try {
     const result = await downloadDirect(url, config, options);
     await writeCoalescedDownload(config, url, result);
+    await fs.rm(paths.errorFile, { force: true }).catch(() => {});
     return result;
+  } catch (error) {
+    clearInterval(heartbeat);
+    await writeCoalescedFailure(config, url, error);
+    throw error;
   } finally {
+    clearInterval(heartbeat);
     await fs.rm(paths.lock, { recursive: true, force: true }).catch(() => {});
   }
 }
@@ -467,7 +578,11 @@ async function downloadDirect(url, config, options = {}) {
 async function downloadWithUrl(url, config, options = {}) {
   // Local bundles built by scripts/build-ournotes-engine.mjs use file:// URLs.
   // They still pass through the same size/SHA-256 verification as downloads.
-  const parsed = parseUrl(url, url);
+  let parsed = parseUrl(url, url);
+  if (options.validateUrl) {
+    const validated = options.validateUrl(parsed.href);
+    if (typeof validated === "string" && validated) parsed = parseUrl(validated, url);
+  }
   if (parsed.protocol === "file:") {
     const filePath = filePathOf(parsed, url);
     if (options.validateLocalPath) await options.validateLocalPath(filePath);
@@ -712,8 +827,27 @@ export async function loadRuntime(config) {
   };
 }
 
+function datasetRootUrl(rootUrl, label) {
+  const raw = String(rootUrl ?? "");
+  if (raw.includes("?") || raw.includes("#")) {
+    throw new RuntimeError("format", `${label}: dataset root must not contain query or fragment`);
+  }
+  const parsed = parseUrl(raw, label);
+  if (parsed.username || parsed.password) {
+    throw new RuntimeError("format", `${label}: URL must not contain credentials`);
+  }
+  if (!["http:", "https:", "file:"].includes(parsed.protocol)) {
+    throw new RuntimeError("format", `${label}: unsupported dataset root scheme`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new RuntimeError("format", `${label}: dataset root must not contain query or fragment`);
+  }
+  if (!parsed.pathname.endsWith("/")) parsed.pathname = `${parsed.pathname}/`;
+  return parsed.href;
+}
+
 function datasetOptions(rootUrl, label) {
-  const parsedRoot = parseUrl(rootUrl, label);
+  const parsedRoot = parseUrl(datasetRootUrl(rootUrl, label), label);
   const options = {
     validateUrl: (href) => resolveDatasetUrl(parsedRoot.href, href, label).href,
   };
@@ -782,7 +916,7 @@ async function resolveReplay(entry, baseUrl, config, rootUrl) {
 export async function loadMusicMeta(line, config) {
   const base = config.musicData[line];
   if (!base) throw new RuntimeError("format", `unknown dataset line ${line}`);
-  const rootUrl = base.endsWith("/") ? base : `${base}/`;
+  const rootUrl = datasetRootUrl(base, `${line}: music data`);
   const buildUrl = resolveAgainst(rootUrl, "build.json", `${line}: build.json`);
   const options = datasetOptions(rootUrl, `${line}: metadata`);
   let build = null;
@@ -892,7 +1026,7 @@ export async function loadMusicMeta(line, config) {
 export async function loadDataset(line, config) {
   const base = config.musicData[line];
   if (!base) throw new RuntimeError("format", `unknown dataset line ${line}`);
-  const rootUrl = base.endsWith("/") ? base : `${base}/`;
+  const rootUrl = datasetRootUrl(base, `${line}: dataset`);
   const buildUrl = resolveAgainst(rootUrl, "build.json", `${line}: build.json`);
   const options = datasetOptions(rootUrl, `${line}: dataset`);
   let build = null;

@@ -184,8 +184,13 @@ func (s *Service) DeleteBindingWithPromotion(ctx context.Context, id int64) (mod
 		}
 		// Serialize with StartBindingLink for the same sender: a pairing start
 		// waiting on upstream must not insert a pending ticket after the unbind
-		// transaction has already cleared binding_links.
-		unlock := s.bindingLinkLocks.lock(scope.Platform + "\x00" + scope.Sender)
+		// transaction has already cleared binding_links. Waiting is cancellable
+		// so a canceled request or shutdown does not hang behind that upstream
+		// call.
+		unlock, err := s.bindingLinkLocks.lockContext(ctx, scope.Platform+"\x00"+scope.Sender)
+		if err != nil {
+			return model.DeleteBindingResult{}, err
+		}
 		defer unlock()
 		promotedID, err := s.store.DeleteBindingWithPromotion(ctx, id, &scope)
 		if errors.Is(err, store.ErrNotFound) {
@@ -199,10 +204,15 @@ func (s *Service) DeleteBindingWithPromotion(ctx context.Context, id int64) (mod
 	if id <= 0 {
 		return model.DeleteBindingResult{}, &ValidationError{Field: "bindingId", Message: "must be positive"}
 	}
-	if binding, err := s.store.GetBinding(ctx, id); err == nil {
-		unlock := s.bindingLinkLocks.lock(binding.Platform + "\x00" + binding.PlatformUserID)
-		defer unlock()
+	binding, err := s.store.GetBinding(ctx, id)
+	if err != nil {
+		return model.DeleteBindingResult{}, err
 	}
+	unlock, err := s.bindingLinkLocks.lockContext(ctx, binding.Platform+"\x00"+binding.PlatformUserID)
+	if err != nil {
+		return model.DeleteBindingResult{}, err
+	}
+	defer unlock()
 	promotedID, err := s.store.DeleteBindingWithPromotion(ctx, id, nil)
 	if err != nil {
 		return model.DeleteBindingResult{}, err

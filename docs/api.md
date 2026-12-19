@@ -323,7 +323,7 @@ X-BDON-Audience: private      # 导入/库存仅 private；save-access、progres
 
 ### `GET /v1/deck/catalog/{region}`
 
-代理 `ournotes-deck-worker` 的 `/v1/catalog/{intl|jp}`（缓存 1 小时），返回 `events`、`musics`、`challengeMusics`、`memberCards`、`supportCards`、`characters`、`bands`。未配置 `HANEOKA_WORKER_URL`（兼容变量名，指向 ournotes-deck worker）时返回 `503 not_configured`。
+代理 `ournotes-deck-worker` 的 `/v1/catalog/{intl|jp}`，返回 `events`、`musics`、`challengeMusics`、`memberCards`、`supportCards`、`characters`、`bands` 与 `metadataReady`。`metadataReady:true` 的完整目录缓存 1 小时；`metadataReady:false` 的降级目录按原样返回但不写 L1/L2（旧 worker 未携带该字段时沿用缓存），使 worker 在 `WORKER_META_RETRY_MS` 冷却后重试元数据的结果能被后续请求立即看到。未配置 `HANEOKA_WORKER_URL`（兼容变量名，指向 ournotes-deck worker）时返回 `503 not_configured`。
 
 ### `POST /v1/deck/jobs`
 
