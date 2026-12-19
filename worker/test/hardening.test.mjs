@@ -324,3 +324,15 @@ test("concurrent dataset loads share one cached deck download", async (t) => {
   assert.equal(a.datasetId, b.datasetId);
   assert.equal(requests.filter((url) => url === "/music-data/replay/x/deck-data.json").length, 1);
 });
+
+test("concurrent engine and dataset loads coalesce every upstream asset request", async (t) => {
+  const { config, requests } = await runtimeFixture(t);
+  await Promise.all([loadRuntime(config), loadRuntime(config)]);
+  assert.equal(requests.filter((url) => url === "/runtime.json").length, 1);
+  assert.equal(requests.filter((url) => url === "/ournotes_recommend_wasm.js").length, 1);
+  assert.equal(requests.filter((url) => url === "/ournotes_recommend_wasm_bg.wasm").length, 1);
+  await Promise.all([loadDataset("intl", config), loadDataset("intl", config)]);
+  assert.equal(requests.filter((url) => url === "/music-data/build.json").length, 1);
+  assert.equal(requests.filter((url) => url === "/music-data/replay/x/manifest.json").length, 1);
+  assert.equal(requests.filter((url) => url === "/music-data/replay/x/deck-data.json").length, 1);
+});

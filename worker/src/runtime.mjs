@@ -318,6 +318,152 @@ async function fetchWithRedirects(url, config, options = {}, deadline = Date.now
   }
 }
 
+const COALESCE_TTL_MS = 10_000;
+const COALESCE_MAX_WAIT_MS = 30_000;
+
+function coalescePaths(config, url) {
+  const directory = path.join(config.dataDir, "runtime-coalesce");
+  const key = sha256(Buffer.from(url, "utf8"));
+  return {
+    directory,
+    file: path.join(directory, `${key}.json`),
+    bytesFile: path.join(directory, `${key}.bin`),
+    lock: path.join(directory, `${key}.lock`),
+  };
+}
+
+async function readCoalescedDownload(config, url, options) {
+  const paths = coalescePaths(config, url);
+  try {
+    const metaStat = await fs.stat(paths.file);
+    if (Date.now() - metaStat.mtimeMs > COALESCE_TTL_MS) return null;
+    const meta = JSON.parse(await fs.readFile(paths.file, "utf8"));
+    if (!meta || typeof meta.finalUrl !== "string" || typeof meta.length !== "number") {
+      return null;
+    }
+    if (options.validateUrl) {
+      try {
+        options.validateUrl(meta.finalUrl);
+      } catch {
+        return null;
+      }
+    }
+    const bytes = await fs.readFile(paths.bytesFile);
+    if (bytes.length !== meta.length) return null;
+    const verified = verifyBytes(url, bytes, options);
+    return { bytes: verified, url: meta.finalUrl };
+  } catch {
+    return null;
+  }
+}
+
+async function writeCoalescedDownload(config, url, result) {
+  const paths = coalescePaths(config, url);
+  const suffix = `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  const tempBytes = `${paths.bytesFile}.tmp-${suffix}`;
+  const tempMeta = `${paths.file}.tmp-${suffix}`;
+  try {
+    await fs.mkdir(paths.directory, { recursive: true });
+    await fs.writeFile(tempBytes, result.bytes);
+    await fs.rename(tempBytes, paths.bytesFile);
+    await fs.writeFile(
+      tempMeta,
+      JSON.stringify({ finalUrl: result.url, length: result.bytes.length })
+    );
+    await fs.rename(tempMeta, paths.file);
+    // Keep the short-lived coalescing cache bounded across restarts.
+    const names = await fs.readdir(paths.directory).catch(() => []);
+    const cutoff = Date.now() - COALESCE_TTL_MS * 6;
+    for (const name of names) {
+      if (!name.endsWith(".json") && !name.endsWith(".bin")) continue;
+      const full = path.join(paths.directory, name);
+      const stat = await fs.stat(full).catch(() => null);
+      if (stat?.isFile() && stat.mtimeMs < cutoff) {
+        await fs.rm(full, { force: true }).catch(() => {});
+      }
+    }
+  } catch {
+    // Coalescing is a best-effort optimization; verified downloads still work.
+  } finally {
+    await fs.rm(tempBytes, { force: true }).catch(() => {});
+    await fs.rm(tempMeta, { force: true }).catch(() => {});
+  }
+}
+
+async function downloadHttpCoalesced(url, config, options) {
+  const cached = await readCoalescedDownload(config, url, options);
+  if (cached) return cached;
+  const paths = coalescePaths(config, url);
+  let owner = false;
+  try {
+    await fs.mkdir(paths.directory, { recursive: true });
+    await fs.mkdir(paths.lock);
+    owner = true;
+  } catch (error) {
+    if (error?.code !== "EEXIST") {
+      return downloadDirect(url, config, options);
+    }
+  }
+  if (!owner) {
+    const deadline = Date.now() + Math.min(COALESCE_MAX_WAIT_MS, downloadBudgetMs(config));
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const shared = await readCoalescedDownload(config, url, options);
+      if (shared) return shared;
+      const lockStat = await fs.stat(paths.lock).catch(() => null);
+      if (!lockStat) {
+        const again = await readCoalescedDownload(config, url, options);
+        if (again) return again;
+        try {
+          await fs.mkdir(paths.lock);
+          owner = true;
+          break;
+        } catch (error) {
+          if (error?.code !== "EEXIST") {
+            return downloadDirect(url, config, options);
+          }
+        }
+      }
+    }
+    if (!owner) return downloadDirect(url, config, options);
+  }
+  try {
+    const result = await downloadDirect(url, config, options);
+    await writeCoalescedDownload(config, url, result);
+    return result;
+  } finally {
+    await fs.rm(paths.lock, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function downloadDirect(url, config, options = {}) {
+  const deadline = Date.now() + downloadBudgetMs(config);
+  let lastError;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const result = await fetchWithRedirects(url, config, options, deadline);
+      return { bytes: verifyBytes(url, result.bytes, options), url: result.url };
+    } catch (error) {
+      lastError = error;
+      if (
+        error instanceof RuntimeError &&
+        (error.code === "integrity" || error.code === "format" || error.retryable === false)
+      ) {
+        throw error;
+      }
+      if (attempt < 3) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(500 * attempt, remaining)));
+        if (Date.now() >= deadline) throw downloadTimeoutError(url);
+      }
+    }
+  }
+  throw lastError instanceof RuntimeError
+    ? lastError
+    : new RuntimeError("network", `${url}: ${lastError?.message || "download failed"}`);
+}
+
 async function downloadWithUrl(url, config, options = {}) {
   // Local bundles built by scripts/build-ournotes-engine.mjs use file:// URLs.
   // They still pass through the same size/SHA-256 verification as downloads.
@@ -352,31 +498,7 @@ async function downloadWithUrl(url, config, options = {}) {
     }
     return { bytes: verifyBytes(url, bytes, options), url: parsed.href };
   }
-  const deadline = Date.now() + downloadBudgetMs(config);
-  let lastError;
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      const result = await fetchWithRedirects(url, config, options, deadline);
-      return { bytes: verifyBytes(url, result.bytes, options), url: result.url };
-    } catch (error) {
-      lastError = error;
-      if (
-        error instanceof RuntimeError &&
-        (error.code === "integrity" || error.code === "format" || error.retryable === false)
-      ) {
-        throw error;
-      }
-      if (attempt < 3) {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
-        await new Promise((resolve) => setTimeout(resolve, Math.min(500 * attempt, remaining)));
-        if (Date.now() >= deadline) throw downloadTimeoutError(url);
-      }
-    }
-  }
-  throw lastError instanceof RuntimeError
-    ? lastError
-    : new RuntimeError("network", `${url}: ${lastError?.message || "download failed"}`);
+  return downloadHttpCoalesced(parsed.href, config, options);
 }
 
 async function download(url, config, options = {}) {
