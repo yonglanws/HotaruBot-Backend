@@ -39,6 +39,55 @@ type endpoint struct {
 	listener net.Listener
 }
 
+type inflightTracker struct {
+	mu    sync.Mutex
+	count int
+	idle  chan struct{}
+}
+
+func (t *inflightTracker) enter() {
+	t.mu.Lock()
+	if t.count == 0 {
+		t.idle = make(chan struct{})
+	}
+	t.count++
+	t.mu.Unlock()
+}
+
+func (t *inflightTracker) leave() {
+	t.mu.Lock()
+	t.count--
+	if t.count == 0 && t.idle != nil {
+		close(t.idle)
+		t.idle = nil
+	}
+	t.mu.Unlock()
+}
+
+func (t *inflightTracker) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.enter()
+		defer t.leave()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (t *inflightTracker) wait(ctx context.Context) bool {
+	t.mu.Lock()
+	if t.count == 0 {
+		t.mu.Unlock()
+		return true
+	}
+	idle := t.idle
+	t.mu.Unlock()
+	select {
+	case <-idle:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func run(ctx context.Context, cfg ranking.Config, logger *slog.Logger) error {
 	// Bind both sockets before starting any goroutines. An explicitly enabled
 	// but unavailable metrics address is a startup error, not a silent disable.
@@ -71,20 +120,25 @@ func run(ctx context.Context, cfg ranking.Config, logger *slog.Logger) error {
 		logger.Warn("ranking: sampler disabled", "reason", detail)
 	}
 
+	requestCtx, requestCancel := context.WithCancel(context.Background())
+	defer requestCancel()
+	inflight := &inflightTracker{}
 	endpoints := []endpoint{{"api", &http.Server{
-		Handler:           ranking.NewServer(store, cfg, logger).Handler(),
+		Handler:           inflight.wrap(ranking.NewServer(store, cfg, logger).Handler()),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       20 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    64 << 10,
+		BaseContext:       func(net.Listener) context.Context { return requestCtx },
 	}, apiListener}}
 	if metricsListener != nil {
 		endpoints = append(endpoints, endpoint{"metrics", &http.Server{
-			Handler:           ranking.NewMetricsHandler(store, sampler),
+			Handler:           inflight.wrap(ranking.NewMetricsHandler(store, sampler)),
 			ReadHeaderTimeout: 5 * time.Second,
 			WriteTimeout:      5 * time.Second,
 			IdleTimeout:       30 * time.Second,
+			BaseContext:       func(net.Listener) context.Context { return requestCtx },
 		}, metricsListener})
 	}
 
@@ -111,6 +165,7 @@ func run(ctx context.Context, cfg ranking.Config, logger *slog.Logger) error {
 	case serveErr = <-serveErrors:
 	}
 	cancel()
+	requestCancel()
 
 	shutdownCtx, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
@@ -123,5 +178,10 @@ func run(ctx context.Context, cfg ranking.Config, logger *slog.Logger) error {
 		})
 	}
 	workers.Wait()
+	drainCtx, drainDone := context.WithTimeout(context.Background(), 15*time.Second)
+	defer drainDone()
+	if !inflight.wait(drainCtx) {
+		logger.Warn("ranking: in-flight handlers did not finish before shutdown")
+	}
 	return serveErr
 }

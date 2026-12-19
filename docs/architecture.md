@@ -44,6 +44,7 @@
 - **404 负缓存**：公开 `profile` 明确返回 404 时在内存独立 map 缓存 20 秒（最多 1024 条，不落盘），防止不存在的 ID 反复冲击上游。
 - **缓存键归一化**：批量查询 `accountIds` 与榜线 `ranks` 在生成缓存键前均会排序去重，确保不同参数顺序共用同一缓存条目。
 - **独立取消**：共享回源请求不绑定首个调用方的取消信号；单个等待者超时退出不会中断其他等待者，只有所有等待者都离开时才取消未启动发布的回源（单次回源总上限 4 分钟）。
+- **优雅关闭**：`Cache.Close` 拒绝新回源、取消所有在途共享回源并等待其退出；`Service.Close` 先停组卡队列并等待任务/共享操作退出，再关闭 `Cache`，最后调用方才关闭 SQLite。`moenotes-ranking` 关闭时取消所有请求上下文并在关闭数据库前等待在途 HTTP 处理器（最多 15 秒，超时只记录告警）。
 
 ### 3.2 实时榜线与榜线历史
 
@@ -69,10 +70,10 @@ moenotes-ranking 采样器 ──(默认 gateway，支持 openplatform/hybrid，
 
 1. **公开书签（`bindings`）**：仅记录 `platform + sender + region ↔ profileId`。数值 QQ 发送者统一归并到 `platform='qq'`；schema v6 会把旧适配器哈希命名空间下的同 QQ 绑定/偏好合并去重到 `qq`，并在 `bindings.proof_platform` 保留旧 StarMoe 证明的 subject 平台，使已导入存档无需重新配对即可继续使用；重新配对成功后 `proof_platform` 切换到当前平台。同区同 `profileId` 幂等刷新公开元数据，保留绑定 ID、`generation` 与已有存档快照；同区不同 `profileId` 新建槽位（受 `MAX_BINDINGS_PER_REGION` 限制），不替换旧槽位。`slot_order` 在插入/解绑事务内重排为连续的 `1..N`，与用户槽位 `u1..uN` 保持一致；解绑主号时由剩余最小槽位递补，级联删除本地存档快照与旧组卡任务可见性，同时清理该发送者的配对票据/回执，但不撤销 Open Platform 授权。换绑需先删除旧绑定再新建，新绑定不复用旧快照并需重新导入存档。
 2. **私聊配对与独立属主核验（`SaveOwnerVerifier`）**：`OWNER_VERIFIER_MODE=starmoe` 时，私聊 `POST /v1/binding-links` 在上一个票据仍为 `pending` 时按 `(platform, sender)` 施加最小发起间隔（`BINDING_LINK_COOLDOWN`，默认 30 秒；已完成的配对不阻塞下一次发起），间隔内返回 `429 binding_link_rate_limited` + `Retry-After` 且不请求上游、不替换现有票据/回执；成功后由云端的 `HMAC-SHA256(OPEN_PLATFORM_APP_KEY, clientID + "\0" + platform + "\0" + sender)` 生成聊天身份伪名 `subject`，向 StarMoe 申请 300 秒一次性票据与六位确认码，并返回 `/account?invite=<clientID>#bind=<ticket>`；云端只保存票据摘要、完成回执和发起时间戳。用户在 MoeNotes 登录自己的通行证，选择已上传的存档并输入确认码后，StarMoe 把 `app+subject` 与所选存档当前生命周期原子绑定。托管端每次查询状态时向 StarMoe 拉取结果，逐个核对公开资料、实时 `verify-owner` 证明与存档内 `_profileId`，再自动绑定并尝试加密导入；导入直接复用本次请求刚取得的 grant，不再重复调用 `verify-owner`；最多 5 个存档，各区服受 `MAX_BINDINGS_PER_REGION` 限制。确认码和票据不落日志，也不传递原始 QQ 发送者 ID。账号页手动 `saves:read` 授权不产生 `save_link_proofs`，不能建立聊天身份绑定。
-   默认 `OWNER_VERIFIER_MODE=disabled` 时所有私有接口 fail-closed 返回 `503 owner_verifier_unavailable`；只开放公开功能。轮换 `OPEN_PLATFORM_APP_KEY` 会改变 `subject`，用户需要重新配对；授权撤销、持有人变更或删除重传使旧证明立即失效。`verify-owner` 返回 429 时映射为 `429 owner_verifier_rate_limited` + `Retry-After`，不伪装成核验服务不可用。绑定/存档/组卡路径的依赖错误只向客户端返回固定安全文案，原始上游错误文本不进入响应。
+   默认 `OWNER_VERIFIER_MODE=disabled` 时所有私有接口 fail-closed 返回 `503 owner_verifier_unavailable`；只开放公开功能。轮换 `OPEN_PLATFORM_APP_KEY` 会改变 `subject`，用户需要重新配对；授权撤销、持有人变更或删除重传使旧证明立即失效。`verify-owner` 返回 429 时映射为 `429 owner_verifier_rate_limited` + `Retry-After`，不伪装成核验服务不可用。`http` 模式只接受不超过 1 MiB 的 200 响应，超出按核验服务不可用处理。绑定/存档/组卡路径的依赖错误只向客户端返回固定安全文案，原始上游错误文本不进入响应。
 3. **密文生命周期与版本化自动同步**：
    - 在事务外从 Open Platform 拉取 gzip 存档（上限 8 MiB）并在内存解压解析 `_player`（JSON 上限 32 MiB），校验存档内 `_profileId` 与核验账号一致，并校验解压后 JSON 的 SHA-256 与 `verify-owner` 返回的 `saveVersion` 一致（若核验来源提供版本）。
-   - 使用 AES-256-GCM（`nonce || ciphertext+tag`）加密 `_player` 后按 `generation` 与预期 `snapshotVersion` 条件写入 `save_imports`，同时记录来源版本 `source_version` / `source_uploaded_at`；派生的 `summary_json` 也使用同一密钥加密存储（`enc:v1:` 前缀），启动时会迁移历史明文摘要行。
+   - 使用 AES-256-GCM（`nonce || ciphertext+tag`）加密 `_player` 后按 `generation` 与预期 `snapshotVersion` 条件写入 `save_imports`，同时记录来源版本 `source_version` / `source_uploaded_at`；派生的 `summary_json` 也使用同一密钥加密存储（`enc:v1:` 前缀），启动时在单事务内按批（每批 128 行）迁移历史明文摘要行。
    - `verify-owner` 每次私有访问都会返回当前存档版本；与快照的来源版本不一致时标记 stale。`save-access` 只报告 `stale`，`inventory` / `progression(autoImport=1)` / 组卡创建会自动通过 singleflight 重新下载、校验、加密并 CAS 更新快照；读取路径拒绝 stale 快照，旧版本上创建的组卡任务也会失效。版本未变化时不重复下载（与 Haruki Toolbox 的 `upload_time` 条件刷新思路一致）。
    - **原始明文永不落盘、不写日志、不进共享缓存**；进度查询或组卡计算仅在内存中临时解密，且响应全部携带 `Cache-Control: no-store`。
    - **资源边界**：存档 gzip 与 Open Platform 下载上限 8 MiB，解压 JSON 上限 32 MiB；解码前先扫描原始字节校验字符串长度（1 MiB）与未闭合字符串，再做 token 流结构校验（深度 48、节点 100 万、数组 10 万项、对象 4096 字段、字符串 1 MiB、数字 128 字节），根节点必须是 JSON 对象（`null`/数组拒绝）。加密前重新序列化 `_player` 时关闭 HTML 转义并校验序列化结果仍不超过 32 MiB（组卡请求上限 33 MiB），避免转义膨胀导致落盘密文之后无法读取；下载/解密/解码/加密封存共用 8 槽全局信号量，导入 singleflight 上限 90 秒。
@@ -91,7 +92,7 @@ moenotes-ranking 采样器 ──(默认 gateway，支持 openplatform/hybrid，
        → 写回精简结果前再次比对快照与证明版本，失效则丢弃
 ```
 
-- **启动与清理**：`ournotes-cloud` 启动时将遗留的 `queued`/`running` 任务收尾为 `failed`；后台维护循环每 10 分钟清理过期缓存与过期配对票据/回执，每小时清理超过 `DECK_JOB_TTL` 的终态任务并按每绑定最多保留 `DECK_JOB_KEEP` 条封顶；解绑时同一事务删除该绑定的 `deck_jobs`，全部绑定解绑后清理 `user_preferences`。
+- **启动与清理**：`ournotes-cloud` 启动时将遗留的 `queued`/`running` 任务收尾为 `failed`，若该更新失败则启动报错退出而不是带着未知状态运行；后台维护循环每 10 分钟清理过期缓存与过期配对票据/回执，每小时清理超过 `DECK_JOB_TTL` 的终态任务并按每绑定最多保留 `DECK_JOB_KEEP` 条封顶；解绑时同一事务删除该绑定的 `deck_jobs`，全部绑定解绑后清理 `user_preferences`。
 - **作用域**：组卡请求可由私聊或群聊（`X-BDON-Audience: group`）发起；群聊结果由插件发到群内。导入与库存仍仅限私聊；`save-access`、`progression`（供发送者本人资料卡、卡箱、歌曲奖励与角色页展示，插件群聊只读现有快照）与组卡支持私聊或群聊，群聊仍按发送者本人校验属主与快照。
 - **引擎与署名**：worker 从 `OURNOTES_DECK_RUNTIME_URL`（默认 `https://bdon.moe/ournotes-deck-engine/runtime.json`）下载并校验 StarMoe-org/ournotes-deck WASM（固定 commit 见 `worker/src/engine-pin.mjs`），返回中固定附带 `attribution: "Deck search by ournotes-deck — https://github.com/StarMoe-org/ournotes-deck"` 与 `engine` 元数据，透传至前端结果图与文本展示。
 

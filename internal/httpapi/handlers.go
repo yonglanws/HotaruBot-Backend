@@ -480,7 +480,7 @@ func (s *Server) handleSetPrimaryBinding(w http.ResponseWriter, r *http.Request)
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		var body struct{}
-		if err := decodeJSON(w, r, &body); err != nil && !errors.Is(err, io.EOF) {
+		if err := decodeJSON(w, r, &body); err != nil && !(errors.Is(err, errEmptyJSONBody) && r.ContentLength < 0) {
 			writeJSONError(w, http.StatusBadRequest, "invalid_body", err.Error())
 			return
 		}
@@ -677,14 +677,19 @@ func (s *Server) handleAdminPurge(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
 }
 
+var errEmptyJSONBody = errors.New("empty JSON body")
+
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	if r.Body == nil {
-		return fmt.Errorf("invalid JSON body: %w", io.EOF)
+		return fmt.Errorf("invalid JSON body: %w", errEmptyJSONBody)
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		return fmt.Errorf("invalid JSON body: %w", err)
+	}
+	if len(raw) == 0 {
+		return fmt.Errorf("invalid JSON body: %w", errEmptyJSONBody)
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {

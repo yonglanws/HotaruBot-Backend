@@ -331,8 +331,8 @@ func (v *httpSaveOwnerVerifier) doVerify(ctx context.Context, subject model.Save
 		}
 		return model.SaveOwnerGrant{}, false, &OwnerVerifierRateLimitError{RetryAfter: retryAfter}
 	case http.StatusOK:
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, verifierMaxResponseBytes))
-		if err != nil {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, verifierMaxResponseBytes+1))
+		if err != nil || len(raw) > verifierMaxResponseBytes {
 			return model.SaveOwnerGrant{}, true, ErrOwnerVerifierUnavailable
 		}
 		var payload verifyOwnerResponse

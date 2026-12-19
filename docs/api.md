@@ -144,7 +144,7 @@ JSON 请求体（上限 1 MiB）必须是 JSON 对象，顶层字段不能显式
 }
 ```
 
-`ranking` 按名次升序排列，始终包含请求的本人条目（`isSelf: true`）；窗口按 `maxRank` 截断，不补行、不重排。`observedAt` 为 Unix 秒。该端点使用公开 Haneoka game-records API（`ARENA_LOOKUP_BASE`，默认 `https://haneoka.org`；置空可关闭）按 `profileId` 定位本人行并读取附近窗口，**不调用私有 `ArenaMyRank`**、不需要游戏账号会话，也不从存档推算排名。`ARENA_LOOKUP_BASE` 为空时返回 `503 arena_lookup_disabled`；本人未上榜返回 `404 arena_player_not_found`；上游不可用返回 `503 arena_lookup_unavailable`，上游限流返回 `429 arena_lookup_rate_limited`（可附 `Retry-After`），超时返回 `504 arena_lookup_timeout`，上游响应格式异常返回 `502 arena_lookup_invalid_response`；不向调用方透传上游错误文本。
+`ranking` 按名次升序排列，始终包含请求的本人条目（`isSelf: true`）；窗口按 `maxRank` 截断，不补行、不重排。每行 `cards` 最多 16 张，超出按上游异常响应拒绝。`observedAt` 为 Unix 秒。该端点使用公开 Haneoka game-records API（`ARENA_LOOKUP_BASE`，默认 `https://haneoka.org`；置空可关闭）按 `profileId` 定位本人行并读取附近窗口，**不调用私有 `ArenaMyRank`**、不需要游戏账号会话，也不从存档推算排名。`ARENA_LOOKUP_BASE` 为空时返回 `503 arena_lookup_disabled`；本人未上榜返回 `404 arena_player_not_found`；上游不可用返回 `503 arena_lookup_unavailable`，上游限流返回 `429 arena_lookup_rate_limited`（可附 `Retry-After`），超时返回 `504 arena_lookup_timeout`，上游响应格式异常返回 `502 arena_lookup_invalid_response`；不向调用方透传上游错误文本。
 
 歌曲/公开 Arena 排行接口都要求 `CLOUD_API_KEY` Bearer 鉴权（缺失或无效返回 `401`），通过现有 upstream Router 查询 gateway/Open Platform，不依赖 `RANKING_BASE`，不提供私有 `ArenaMyRank` 会话查询。区服归一化后校验为 `tw`、`jp`、`en` 或 `kr`；参数非法返回 `400 invalid_request`。成功且非空的原始 JSON 使用 `CACHE_TTL_EVENT`（默认 `30s`）缓存；歌曲缓存键包含区服与 musicID，竞技场键包含区服、seasonID、起止名次和 bandId 是否提供及其值。上游错误不缓存，沿用通用的 `404`、`429`（可附 `Retry-After`）、`502`、`503`、`504` 错误映射；hybrid 模式的重试回退与熔断行为同其他公开查询。
 
@@ -222,9 +222,9 @@ X-BDON-Region: tw|jp|en|kr
 `X-BDON-Region` 不区分大小写，服务端在进入业务层前归一化为小写（`TW` 与 `tw` 等价）。
 
 - **`POST /v1/bindings`**：请求体 `{"platform","platformUserId","region","profileId"}`，可选 `"setPrimary": true`（布尔值，默认 `false`）在同一区服内把该绑定原子切换为主号；`region` 与范围头必须一致。会尽力查询公开 profile 补全 `playerId` / `displayName`（上游 404 拒绝创建）。同区同 `profileId` 幂等刷新公开元数据，保留 `bindingId`、`generation` 与已有存档快照；同区不同 `profileId` 新建槽位（受 `MAX_BINDINGS_PER_REGION` 限制），不替换旧槽位。`slotOrder` 恒为同区连续的 `1..N`（新增或解绑后自动重排），即用户槽位 `uN`。换绑需先 `DELETE /v1/bindings/{bindingId}` 再 `POST /v1/bindings`，新行不复用旧快照并需重新导入存档。
-- **`PATCH /v1/bindings/{bindingId}/primary`**：需要与 `POST /v1/bindings` 相同的三组范围头（`X-BDON-Platform`、`X-BDON-Sender`、`X-BDON-Region`），请求体可为空或 `{}`。只允许操作当前发送者在同一区服内的绑定：把该绑定设为该区服唯一主号（同区其他绑定清除主号标记，其他区服不受影响），返回更新后的完整绑定 JSON（含 `isPrimary: true`）。绑定不存在、属于他人或区服不匹配返回 `403 proof_required`；缺少/冲突的范围头返回 `403 proof_required`，`bindingId` 非法返回 `400 invalid_request`。范围头中的 `X-BDON-Region` 不区分大小写并会归一化为小写。`DELETE /v1/bindings/{bindingId}` 删除主号后会由剩余绑定中 `slotOrder` 最小者自动递补。
+- **`PATCH /v1/bindings/{bindingId}/primary`**：需要与 `POST /v1/bindings` 相同的三组范围头（`X-BDON-Platform`、`X-BDON-Sender`、`X-BDON-Region`），请求体可为空或 `{}`；非空请求体仅接受 JSON 对象，声明长度或分块传输的空白/截断正文返回 `400 invalid_body`。只允许操作当前发送者在同一区服内的绑定：把该绑定设为该区服唯一主号（同区其他绑定清除主号标记，其他区服不受影响），返回更新后的完整绑定 JSON（含 `isPrimary: true`）。绑定不存在、属于他人或区服不匹配返回 `403 proof_required`；缺少/冲突的范围头返回 `403 proof_required`，`bindingId` 非法返回 `400 invalid_request`。范围头中的 `X-BDON-Region` 不区分大小写并会归一化为小写。`DELETE /v1/bindings/{bindingId}` 删除主号后会由剩余绑定中 `slotOrder` 最小者自动递补。
 - **`GET /v1/bindings/{platform}/{userId}`**：`X-BDON-Region` 存在时按区服过滤，省略时返回该发送者全部区服的绑定列表。
-- **`DELETE /v1/bindings/{bindingId}`**：必须同时匹配平台、发送者与区服。成功删除对应公开绑定并级联删除本地存档快照；**不撤销 Open Platform 上的授权**，但会同时作废该发送者尚未完成的配对票据和完成回执。
+- **`DELETE /v1/bindings/{bindingId}`**：必须同时匹配平台、发送者与区服。成功删除对应公开绑定并级联删除本地存档快照；**不撤销 Open Platform 上的授权**，但会同时作废该发送者尚未完成的配对票据和完成回执；同一发送者正在进行的配对发起与解绑按发送者串行，解绑完成后不会再把待确认票据写回。
 - **`GET /v1/preferences/{platform}/{userId}`**：读取该发送者的默认区服偏好，响应 `{"defaultRegion":"jp"}`；未设置时返回空字符串 `""`（不创建记录）。路径中的 `platform` / `userId` 必须与 `X-BDON-Platform` / `X-BDON-Sender` 范围头一致，否则返回 `403 proof_required`。`metadataScope` 接受 private/group/public audience，响应带 `Cache-Control: no-store`。
 - **`PUT /v1/preferences/{platform}/{userId}`**：请求体 `{"defaultRegion":"jp"}`，允许 `tw` / `jp` / `en` / `kr` 或空字符串（清除偏好）；`defaultRegion` 会归一化为小写并返回 `{"defaultRegion":"jp"}`。路径与范围头校验同上；`GET /v1/bindings/{platform}/{userId}` 的响应也会附带 `defaultRegion`。`platform` 最长 32 字节、`userId` 最长 128 字节，非法区服或超长返回 `400 invalid_request`。
 

@@ -182,6 +182,11 @@ func (s *Service) DeleteBindingWithPromotion(ctx context.Context, id int64) (mod
 		if !scope.Valid() || scope.Region == "" || id <= 0 {
 			return model.DeleteBindingResult{}, ErrProofRequired
 		}
+		// Serialize with StartBindingLink for the same sender: a pairing start
+		// waiting on upstream must not insert a pending ticket after the unbind
+		// transaction has already cleared binding_links.
+		unlock := s.bindingLinkLocks.lock(scope.Platform + "\x00" + scope.Sender)
+		defer unlock()
 		promotedID, err := s.store.DeleteBindingWithPromotion(ctx, id, &scope)
 		if errors.Is(err, store.ErrNotFound) {
 			return model.DeleteBindingResult{}, ErrProofRequired
@@ -193,6 +198,10 @@ func (s *Service) DeleteBindingWithPromotion(ctx context.Context, id int64) (mod
 	}
 	if id <= 0 {
 		return model.DeleteBindingResult{}, &ValidationError{Field: "bindingId", Message: "must be positive"}
+	}
+	if binding, err := s.store.GetBinding(ctx, id); err == nil {
+		unlock := s.bindingLinkLocks.lock(binding.Platform + "\x00" + binding.PlatformUserID)
+		defer unlock()
 	}
 	promotedID, err := s.store.DeleteBindingWithPromotion(ctx, id, nil)
 	if err != nil {

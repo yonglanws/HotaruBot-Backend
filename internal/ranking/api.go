@@ -486,9 +486,17 @@ func (s *Server) handleAdminImportEvents(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "events must not be empty")
 		return
 	}
+	if len(body.Events) > 1000 {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "events must contain at most 1000 entries")
+		return
+	}
 	source := strings.TrimSpace(body.Source)
 	if source == "" {
 		source = "plugin-masterdata"
+	}
+	if len(source) > 64 || strings.ContainsAny(source, "\r\n\x00") {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", "source must be at most 64 bytes without control characters")
+		return
 	}
 	now := s.now().Unix()
 	events := make([]Event, 0, len(body.Events))
@@ -497,9 +505,19 @@ func (s *Server) handleAdminImportEvents(w http.ResponseWriter, r *http.Request)
 			writeJSONError(w, http.StatusBadRequest, "invalid_request", "eventId must be positive")
 			return
 		}
+		if len(item.Name) > 256 || strings.ContainsAny(item.Name, "\x00") {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request",
+				fmt.Sprintf("event %d name must be at most 256 bytes without NUL", item.EventID))
+			return
+		}
 		if item.StartAt <= 0 || item.EndAt <= item.StartAt {
 			writeJSONError(w, http.StatusBadRequest, "invalid_request",
 				fmt.Sprintf("event %d needs startAt > 0 and endAt > startAt", item.EventID))
+			return
+		}
+		if item.DisplayEndAt < 0 || (item.DisplayEndAt > 0 && item.DisplayEndAt < item.EndAt) {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request",
+				fmt.Sprintf("event %d displayEndAt must be 0 or not earlier than endAt", item.EventID))
 			return
 		}
 		enabled := true

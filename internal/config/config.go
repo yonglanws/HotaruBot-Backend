@@ -307,6 +307,16 @@ func Load() (Config, error) {
 	if cfg.UpstreamMode != "gateway" && cfg.OpenPlatformAppKey == "" {
 		return cfg, fmt.Errorf("OPEN_PLATFORM_APP_KEY is required for UPSTREAM_MODE=%s", cfg.UpstreamMode)
 	}
+	if cfg.UpstreamMode != "openplatform" {
+		if err := validateHTTPBaseURL("MOENOTES_API_BASE", cfg.MoenotesAPIBase); err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.UpstreamMode != "gateway" {
+		if err := validateHTTPBaseURL("OPEN_PLATFORM_BASE", cfg.OpenPlatformBase); err != nil {
+			return cfg, err
+		}
+	}
 	if cfg.RankingBase != "" && cfg.RankingAPIKey == "" {
 		return cfg, fmt.Errorf("RANKING_API_KEY is required when RANKING_BASE is set")
 	}
@@ -368,6 +378,18 @@ func (c Config) LogLevelValue() slog.Level {
 	default:
 		return slog.LevelInfo
 	}
+}
+
+func validateHTTPBaseURL(name, raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fmt.Errorf("%s must not be empty for the configured UPSTREAM_MODE", name)
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+		return fmt.Errorf("%s must be a valid http(s) URL with a host and without credentials", name)
+	}
+	return nil
 }
 
 func env(key, fallback string) string {

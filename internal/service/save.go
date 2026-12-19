@@ -203,6 +203,11 @@ func marshalSaveJSON(value any, limit int) ([]byte, error) {
 	if len(plain) > limit {
 		return nil, fmt.Errorf("%w: serialized JSON exceeds %d bytes", ErrSaveFormat, limit)
 	}
+	// Go's encoder still expands U+2028/U+2029 and invalid UTF-8 bytes, so the
+	// stored plaintext must satisfy the same reader limits it was decoded with.
+	if err := validateSaveJSON(plain); err != nil {
+		return nil, err
+	}
 	return plain, nil
 }
 

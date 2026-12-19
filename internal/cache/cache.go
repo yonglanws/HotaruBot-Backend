@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// ErrCacheClosed is returned for fetches started after shutdown.
+var ErrCacheClosed = errors.New("cache is closed")
 
 const (
 	defaultMaxMemoryEntries = 512
@@ -47,6 +51,8 @@ type Cache struct {
 
 	flightMu sync.Mutex
 	flights  map[string]*cacheFlight
+	closed   bool
+	flightWG sync.WaitGroup
 	// purges blocks new loads whose keys match an in-progress purge until the
 	// prefix has been removed from both cache levels.
 	purges []*prefixPurge
@@ -253,6 +259,12 @@ func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaul
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
+	c.flightMu.Lock()
+	closed := c.closed
+	c.flightMu.Unlock()
+	if closed {
+		return nil, "", ErrCacheClosed
+	}
 	// While a purge is pending, bypass both cache levels and load fresh data.
 	// Existing publishing flights are waited for and cleared by the purge; a
 	// new flight must not read or warm the pre-purge L2 entry in the meantime.
@@ -268,6 +280,10 @@ func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaul
 		c.flightMu.Unlock()
 		return nil, "", err
 	}
+	if c.closed {
+		c.flightMu.Unlock()
+		return nil, "", ErrCacheClosed
+	}
 	f := c.flights[key]
 	if f == nil || c.abandonInactiveLocked(key, f) {
 		// Shared data is keyed, not scoped to the initiating request. Do not
@@ -275,7 +291,11 @@ func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaul
 		loadCtx, cancel := context.WithTimeout(context.Background(), maxSharedLoadTime)
 		f = &cacheFlight{ctx: loadCtx, cancel: cancel, done: make(chan struct{}), waiters: make(map[*loadWaiter]struct{})}
 		c.flights[key] = f
-		go c.runFlight(key, f, ttl, defaultContentType, loader)
+		c.flightWG.Add(1)
+		go func() {
+			defer c.flightWG.Done()
+			c.runFlight(key, f, ttl, defaultContentType, loader)
+		}()
 	}
 	if !f.publishing {
 		f.waiters[waiter] = struct{}{}
@@ -304,6 +324,20 @@ func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaul
 	default:
 		return nil, "", f.ctx.Err()
 	}
+}
+
+// Close cancels in-flight background fills and waits for them to leave the
+// cache before callers close the persistent backend.
+func (c *Cache) Close() {
+	c.flightMu.Lock()
+	c.closed = true
+	for _, f := range c.flights {
+		if f.cancel != nil {
+			f.cancel()
+		}
+	}
+	c.flightMu.Unlock()
+	c.flightWG.Wait()
 }
 
 func (c *Cache) flightInvalidated(f *cacheFlight) bool {

@@ -109,7 +109,9 @@ func New(cfg config.Config, version string) (*App, error) {
 		svc.SetArenaLookup(upstream.NewHaneoka(cfg.ArenaLookupBase, cfg.ArenaLookupTimeout, cfg.UpstreamMaxConcurrency, cfg.UpstreamRPS))
 	}
 	if stale, err := svc.FailStaleDeckJobs(context.Background()); err != nil {
-		slog.Warn("failed to close stale deck jobs", "error", err)
+		svc.Close()
+		_ = st.Close()
+		return nil, fmt.Errorf("close stale deck jobs: %w", err)
 	} else if stale > 0 {
 		slog.Info("closed stale deck jobs from the previous process", "count", stale)
 	}

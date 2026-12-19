@@ -175,6 +175,9 @@ func (s *Service) Close() {
 	}
 	s.deckWG.Wait()
 	s.flightWG.Wait()
+	if s.cache != nil {
+		s.cache.Close()
+	}
 }
 
 type Status struct {

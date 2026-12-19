@@ -205,47 +205,56 @@ func (s *Store) EncryptPlaintextSummaries(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `
-SELECT binding_id, summary_json FROM save_imports
-WHERE summary_json <> '' AND summary_json NOT LIKE 'enc:v1:%'`)
-	if err != nil {
-		return 0, err
-	}
 	type pendingSummary struct {
 		bindingID int64
 		value     string
 	}
-	var updates []pendingSummary
-	for rows.Next() {
-		var item pendingSummary
-		if err := rows.Scan(&item.bindingID, &item.value); err != nil {
+	const summaryMigrationBatch = 128
+	var count int64
+	lastID := int64(-1)
+	for {
+		rows, err := tx.QueryContext(ctx, `
+SELECT binding_id, summary_json FROM save_imports
+WHERE binding_id > ? AND summary_json <> '' AND summary_json NOT LIKE 'enc:v1:%'
+ORDER BY binding_id ASC LIMIT ?`, lastID, summaryMigrationBatch)
+		if err != nil {
+			return 0, err
+		}
+		updates := make([]pendingSummary, 0, summaryMigrationBatch)
+		for rows.Next() {
+			var item pendingSummary
+			if err := rows.Scan(&item.bindingID, &item.value); err != nil {
+				_ = rows.Close()
+				return 0, err
+			}
+			updates = append(updates, item)
+		}
+		if err := rows.Err(); err != nil {
 			_ = rows.Close()
 			return 0, err
 		}
-		updates = append(updates, item)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return 0, err
-	}
-	if err := rows.Close(); err != nil {
-		return 0, err
-	}
-	var count int64
-	for _, item := range updates {
-		encoded, err := s.encodeSummary([]byte(item.value))
-		if err != nil {
+		if err := rows.Close(); err != nil {
 			return 0, err
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE save_imports SET summary_json=? WHERE binding_id=?`, encoded, item.bindingID)
-		if err != nil {
-			return 0, err
+		if len(updates) == 0 {
+			break
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return 0, err
+		for _, item := range updates {
+			encoded, err := s.encodeSummary([]byte(item.value))
+			if err != nil {
+				return 0, err
+			}
+			res, err := tx.ExecContext(ctx, `UPDATE save_imports SET summary_json=? WHERE binding_id=?`, encoded, item.bindingID)
+			if err != nil {
+				return 0, err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return 0, err
+			}
+			count += n
+			lastID = item.bindingID
 		}
-		count += n
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err

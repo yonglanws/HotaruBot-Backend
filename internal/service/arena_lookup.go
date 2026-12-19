@@ -128,6 +128,10 @@ type haneokaSearchEnvelope struct {
 // most 99 ranks, so a much larger array is malformed amplification.
 const maxArenaWindowRows = 1024
 
+// maxArenaCardsPerRow bounds cards decoded per player row; a playable deck has
+// only a handful of member/support slots, so huge arrays are malformed input.
+const maxArenaCardsPerRow = 16
+
 type haneokaWindowEnvelope struct {
 	Region       string       `json:"region"`
 	SeasonID     flexInt64    `json:"seasonId"`
@@ -221,6 +225,9 @@ func (s *Service) ArenaPlayer(ctx context.Context, region string, seasonID, band
 		if err := json.Unmarshal(search.Row, &selfRow); err != nil {
 			return nil, arenaLookupBadResponse()
 		}
+		if len(selfRow.Cards) > maxArenaCardsPerRow {
+			return nil, arenaLookupBadResponse()
+		}
 		if strings.TrimSpace(selfRow.ProfileID) != id {
 			return nil, arenaLookupBadResponse()
 		}
@@ -242,6 +249,11 @@ func (s *Service) ArenaPlayer(ctx context.Context, region string, seasonID, band
 		}
 		if len(board.Rows) > maxArenaWindowRows {
 			return nil, arenaLookupBadResponse()
+		}
+		for _, row := range board.Rows {
+			if len(row.Cards) > maxArenaCardsPerRow {
+				return nil, arenaLookupBadResponse()
+			}
 		}
 		if board.Region != r || int64(board.SeasonID) != seasonID || int64(board.BandID) != bandID {
 			return nil, arenaLookupBadResponse()
