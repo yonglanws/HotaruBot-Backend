@@ -75,7 +75,7 @@ moenotes-ranking 采样器 ──(默认 gateway，支持 openplatform/hybrid，
    - 使用 AES-256-GCM（`nonce || ciphertext+tag`）加密 `_player` 后按 `generation` 与预期 `snapshotVersion` 条件写入 `save_imports`，同时记录来源版本 `source_version` / `source_uploaded_at`；派生的 `summary_json` 也使用同一密钥加密存储（`enc:v1:` 前缀），启动时会迁移历史明文摘要行。
    - `verify-owner` 每次私有访问都会返回当前存档版本；与快照的来源版本不一致时标记 stale。`save-access` 只报告 `stale`，`inventory` / `progression(autoImport=1)` / 组卡创建会自动通过 singleflight 重新下载、校验、加密并 CAS 更新快照；读取路径拒绝 stale 快照，旧版本上创建的组卡任务也会失效。版本未变化时不重复下载（与 Haruki Toolbox 的 `upload_time` 条件刷新思路一致）。
    - **原始明文永不落盘、不写日志、不进共享缓存**；进度查询或组卡计算仅在内存中临时解密，且响应全部携带 `Cache-Control: no-store`。
-   - **资源边界**：存档 gzip 与 Open Platform 下载上限 8 MiB，解压 JSON 上限 32 MiB，并在解码前做 token 流结构校验（深度 48、节点 100 万、数组 10 万项、对象 4096 字段、字符串 1 MiB、数字 128 字节）；下载/解密/解码/加密封存共用 8 槽全局信号量，导入 singleflight 上限 90 秒。
+   - **资源边界**：存档 gzip 与 Open Platform 下载上限 8 MiB，解压 JSON 上限 32 MiB；解码前先扫描原始字节校验字符串长度（1 MiB）与未闭合字符串，再做 token 流结构校验（深度 48、节点 100 万、数组 10 万项、对象 4096 字段、字符串 1 MiB、数字 128 字节），根节点必须是 JSON 对象（`null`/数组拒绝）。加密前重新序列化 `_player` 时关闭 HTML 转义并校验序列化结果仍不超过 32 MiB（组卡请求上限 33 MiB），避免转义膨胀导致落盘密文之后无法读取；下载/解密/解码/加密封存共用 8 槽全局信号量，导入 singleflight 上限 90 秒。
 
 ### 3.4 异步组卡队列与 `ournotes-deck-worker`
 
@@ -87,7 +87,7 @@ moenotes-ranking 采样器 ──(默认 gateway，支持 openplatform/hybrid，
   → 推入有界通道 deckQueue（容量 DECK_QUEUE_SIZE，满则标记 failed 并返回 429 deck_queue_full）
   → 后台 DECK_MAX_CONCURRENT 个 goroutine 领取任务
        → 重校验版本 → 读取并解密 _player → 再次校验后 POST {HANEOKA_WORKER_URL}/v1/recommend（变量名兼容保留）
-       → worker 使用 worker_threads 调用 ournotes-deck WASM（单任务上限 10 分钟，单次 HTTP 调用 180 秒）
+       → worker 使用 worker_threads 调用 ournotes-deck WASM（cloud 单任务总预算 10 分钟；worker 搜索 timeLimitMs 上限 120 秒，另有默认 15 秒硬终止宽限；cloud 单次 HTTP 调用超时 180 秒）
        → 写回精简结果前再次比对快照与证明版本，失效则丢弃
 ```
 

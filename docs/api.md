@@ -307,7 +307,7 @@ X-BDON-Audience: private      # 导入/库存仅 private；save-access、progres
 
 ### `POST /v1/saves/import`
 
-请求体 `{"bindingId": 1}`。核验通过后从 Open Platform 下载 gzip 存档、核对 `_player._profileId` 与 `verify-owner` 的 `downloadAccountId` 一致、核对解压后 JSON 的 SHA-256 与 `saveVersion` 一致（若核验来源返回版本）、AES-256-GCM 加密入库并推进 `snapshotVersion`，返回 `InventorySummary`（含 `counts`、`memberCardIds`、`topLevelKeys` 等），绝不返回 `_player` 原文。`save_imports.source_version` 记录本次导入对应的来源版本；版本未变时不会自动重复下载。存档 gzip 与 Open Platform 下载上限 8 MiB、解压 JSON 上限 32 MiB；解码前校验嵌套深度/节点数/集合项数/字符串与数字长度，超限或结构异常返回 `502 invalid_save`。同一进程内下载、解密与解析共享 8 槽并发上限，导入 singleflight 操作上限 90 秒；并发等待或上游超时按 `save_timeout` / `request_timeout` 返回。
+请求体 `{"bindingId": 1}`。核验通过后从 Open Platform 下载 gzip 存档、核对 `_player._profileId` 与 `verify-owner` 的 `downloadAccountId` 一致、核对解压后 JSON 的 SHA-256 与 `saveVersion` 一致（若核验来源返回版本）、AES-256-GCM 加密入库并推进 `snapshotVersion`，返回 `InventorySummary`（含 `counts`、`memberCardIds`、`topLevelKeys` 等），绝不返回 `_player` 原文。`save_imports.source_version` 记录本次导入对应的来源版本；版本未变时不会自动重复下载。存档 gzip 与 Open Platform 下载上限 8 MiB、解压 JSON 上限 32 MiB；解码前先扫描原始字符串长度并校验嵌套深度/节点数/集合项数/字符串与数字长度，根节点必须为 JSON 对象（`null`/数组拒绝），超限或结构异常返回 `502 invalid_save`；加密前重新序列化 `_player` 不启用 HTML 转义并再次检查 32 MiB 序列化上限。同一进程内下载、解密与解析共享 8 槽并发上限，导入 singleflight 操作上限 90 秒；并发等待或上游超时按 `save_timeout` / `request_timeout` 返回。
 
 ### `GET /v1/inventory/{bindingId}`
 

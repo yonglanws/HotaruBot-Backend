@@ -64,7 +64,7 @@ cd deploy
 | | `OPEN_PLATFORM_INVITE` | 存档授权账号页，默认 `https://bdon.moe/account`（必须 HTTPS、不含查询串或片段；旧值 `https://bdon.moe/open-platform` 自动归一化）。如改为自定义域名/路径，必须同时把插件配置的 `invite_base` 设为同一地址，否则插件会拒绝云端返回的配对链接 |
 | 属主核验 | `OWNER_VERIFIER_MODE` | `disabled`（未设置时 fail-closed 默认）/ `starmoe`（私聊一次性配对 + 存档归属核验；`.env.example` 已启用）/ `http` / `mock`（仅测试；还需显式 `OWNER_VERIFIER_MOCK_VERIFIED=1`，否则核验失败） |
 | | `OWNER_VERIFIER_BASE` / `OWNER_VERIFIER_PATH` | 仅 `http` 模式使用；外部核验器地址与路径 |
-| | `OWNER_VERIFIER_TOKEN` / `OWNER_VERIFIER_TIMEOUT` | `http` 模式鉴权与超时；`starmoe` 复用 `OPEN_PLATFORM_APP_KEY` 与 `UPSTREAM_TIMEOUT` |
+| | `OWNER_VERIFIER_TOKEN` / `OWNER_VERIFIER_TIMEOUT` | `http` 模式鉴权与超时；`starmoe` 复用 `OPEN_PLATFORM_APP_KEY` 与 `UPSTREAM_TIMEOUT`。`http` 模式把 `OPEN_PLATFORM_CLIENT_ID` 作为核验请求的 `appId` 发送，因此启动时要求已配置 `OPEN_PLATFORM_CLIENT_ID` 与 `OWNER_VERIFIER_TOKEN`（或回退的 `OPEN_PLATFORM_APP_KEY`） |
 | | `MAX_BINDINGS_PER_REGION` | 每个发送者每个区服最多绑定槽位（默认 `5`） |
 | | `BINDING_LINK_COOLDOWN` | 同一发送者在上一个票据仍为 `pending` 时两次发起私聊配对的最小间隔（默认 `30s`）；间隔内返回 `429 binding_link_rate_limited` 且不替换现有有效票据；已完成的配对可直接发起下一次 |
 | 路由与限流 | `UPSTREAM_MODE` | `hybrid`（推荐）/ `gateway` / `openplatform` |
@@ -80,7 +80,7 @@ cd deploy
 | | `DECK_MAX_PENDING_PER_USER` | 单个发送者允许同时处于 `queued`/`running` 的组卡任务上限（默认 `4`）；超出返回 `429 deck_user_limit` |
 | | `DECK_JOB_TTL` / `DECK_JOB_KEEP` | 旧组卡任务清理周期与每绑定保留条数（默认 `168h` / `20`；负数会阻止启动） |
 
-> 配置解析采用 fail-fast：所有时长变量必须是非负 duration（或纯秒数），`UPSTREAM_MAX_CONCURRENCY`、`MAX_BINDINGS_PER_REGION`、`DECK_MAX_CONCURRENT`、`DECK_QUEUE_SIZE`、`DECK_MAX_PENDING_PER_USER`、`DECK_JOB_KEEP` 必须是整数；格式错误、溢出或超出上限（分别为 `1024`、`1000`、`1024`、`100000`、`10000`、`10000`）会阻止启动，而不是静默回退默认值或尝试分配超大通道/协程池。密钥/Token 变量若仍是模板占位符（如 `change-me...`、`sm_live_xxxx...`），cloud、ranking 与 worker 均会拒绝启动；错误信息只包含变量名，不回显值。
+> 配置解析采用 fail-fast：所有时长变量必须是非负 duration（或纯秒数），`UPSTREAM_MAX_CONCURRENCY`、`MAX_BINDINGS_PER_REGION`、`DECK_MAX_CONCURRENT`、`DECK_QUEUE_SIZE`、`DECK_MAX_PENDING_PER_USER`、`DECK_JOB_KEEP` 必须是整数；格式错误、溢出、负数或超出上限（分别为 `1024`、`1000`、`1024`、`100000`、`10000`、`10000`）会阻止启动，而不是静默回退默认值或尝试分配超大通道/协程池（`DECK_QUEUE_SIZE=0` 仍表示使用默认队列容量）。密钥/Token 变量若仍是模板占位符（如 `change-me...`、`sm_live_xxxx...`），cloud、ranking 与 worker 均会拒绝启动；错误信息只包含变量名，不回显值。
 
 调整挂载目录权限并启动：
 
@@ -133,7 +133,7 @@ docker compose up -d --force-recreate cloud   # 让 cloud 读取 RANKING_* 变�
 # 以下命令从仓库根目录执行（若上一步仍在 deploy/ 内，先 cd ..）
 # 首次运行先复制模板并替换其中的占位符密钥（RANKING_API_KEY / RANKING_ADMIN_KEY / RANKING_GATEWAY_KEY 等）
 cp deploy/ranking.env.example deploy/ranking.env
-mkdir -p data
+mkdir -p data bin
 go build -trimpath -ldflags="-s -w" -o bin/moenotes-ranking ./cmd/moenotes-ranking
 # Windows 下输出 bin/moenotes-ranking.exe
 set -a; . deploy/ranking.env; set +a
