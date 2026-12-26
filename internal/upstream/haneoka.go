@@ -21,12 +21,25 @@ import (
 type Haneoka struct {
 	base    string
 	client  *http.Client
+	timeout time.Duration
 	maxBody int64
 	sem     chan struct{}
 	limiter *rate.Limiter
 }
 
-const haneokaMaxBody = 8 << 20
+const (
+	haneokaMaxBody = 8 << 20
+
+	// A single bounded retry smooths over flaky public upstream responses.
+	// The delay is short so one transient failure does not dominate latency.
+	haneokaRetryDelay = 250 * time.Millisecond
+	// A retry never runs with less than this much remaining budget.
+	haneokaRetryMinBudget = 2 * time.Second
+	// Long configured timeouts are split: the first attempt is capped so the
+	// retry still has a meaningful share of the original budget.
+	haneokaFirstAttemptCap  = 6 * time.Second
+	haneokaSplitTimeoutFrom = haneokaFirstAttemptCap + haneokaRetryDelay + haneokaRetryMinBudget
+)
 
 // NewHaneoka builds the public arena lookup client with the same bounded
 // concurrency and optional client-side token bucket as the game upstreams.
@@ -44,13 +57,15 @@ func NewHaneoka(base string, timeout time.Duration, concurrency int, requestsPer
 	return &Haneoka{
 		base: strings.TrimRight(strings.TrimSpace(base), "/"),
 		client: &http.Client{
-			Timeout: timeout,
+			// Per-attempt deadlines are applied with context timeouts in get
+			// so the one retry can share the configured timeout budget.
 			// Public lookup responses must not redirect the cloud to another
 			// target (including loopback or internal addresses).
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		},
+		timeout: timeout,
 		maxBody: haneokaMaxBody,
 		sem:     make(chan struct{}, concurrency),
 		limiter: limiter,
@@ -109,7 +124,58 @@ func (h *Haneoka) get(ctx context.Context, path string, query url.Values) ([]byt
 	if len(query) > 0 {
 		endpoint += "?" + query.Encode()
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+
+	started := time.Now()
+	deadline := started.Add(h.timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	attemptTimeout := h.timeout
+	if h.timeout >= haneokaSplitTimeoutFrom {
+		attemptTimeout = haneokaFirstAttemptCap
+	}
+	if remaining := time.Until(deadline); remaining < attemptTimeout {
+		attemptTimeout = remaining
+	}
+	payload, err := h.attempt(ctx, endpoint, attemptTimeout)
+	if err == nil {
+		return payload, nil
+	}
+	if !haneokaRetryable(ctx, err, deadline) {
+		return nil, err
+	}
+	if !sleepHaneokaRetry(ctx, haneokaRetryDelay) {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		return nil, err
+	}
+	retryTimeout := time.Until(deadline)
+	if retryTimeout < haneokaRetryMinBudget {
+		return nil, err
+	}
+	retryCtx, cancel := context.WithTimeout(ctx, retryTimeout)
+	defer cancel()
+	// Respect the configured client-side rate limit on the retry request too,
+	// and keep the original error classification if waiting fails.
+	if h.limiter != nil {
+		if waitErr := h.limiter.Wait(retryCtx); waitErr != nil {
+			return nil, err
+		}
+	}
+	payload, retryErr := h.attempt(retryCtx, endpoint, time.Until(deadline))
+	if retryErr != nil {
+		return nil, retryErr
+	}
+	return payload, nil
+}
+
+// attempt performs one HTTP GET bounded by timeout in addition to the parent
+// context deadline.
+func (h *Haneoka) attempt(ctx context.Context, endpoint string, timeout time.Duration) ([]byte, error) {
+	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, arenaLookupUnavailable()
 	}
@@ -117,12 +183,12 @@ func (h *Haneoka) get(ctx context.Context, path string, query url.Values) ([]byt
 	request.Header.Set("User-Agent", "HotaruBot-OurNotes/1.0")
 	response, err := h.client.Do(request)
 	if err != nil {
-		return nil, haneokaTransportError(ctx, err)
+		return nil, haneokaTransportError(attemptCtx, err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	payload, readErr := io.ReadAll(io.LimitReader(response.Body, h.maxBody+1))
 	if readErr != nil {
-		return nil, haneokaTransportError(ctx, readErr)
+		return nil, haneokaTransportError(attemptCtx, readErr)
 	}
 	if int64(len(payload)) > h.maxBody {
 		return nil, &Error{Status: http.StatusBadGateway, Code: "arena_lookup_response_too_large", Message: "arena lookup response is too large", Upstream: "haneoka"}
@@ -131,6 +197,43 @@ func (h *Haneoka) get(ctx context.Context, path string, query url.Values) ([]byt
 		return payload, nil
 	}
 	return nil, haneokaHTTPError(response, payload)
+}
+
+// haneokaRetryable reports whether err is a transient failure worth one more
+// attempt before deadline. Definitive failures (404, 429, invalid_request,
+// oversized bodies, cancellation) and budget exhaustion never retry.
+func haneokaRetryable(ctx context.Context, err error, deadline time.Time) bool {
+	if ctx.Err() != nil || !time.Now().Before(deadline) {
+		return false
+	}
+	var upstreamErr *Error
+	if !errors.As(err, &upstreamErr) {
+		return false
+	}
+	switch upstreamErr.Code {
+	case "arena_lookup_unavailable", "arena_lookup_timeout":
+		// Both transient classes may only retry when the retry delay plus a
+		// meaningful minimum execution budget still fit before the deadline;
+		// otherwise sleeping pushes the total call past h.timeout and risks
+		// turning a 503 unavailable into a 504 timeout on a tiny retry.
+		if time.Until(deadline) < haneokaRetryDelay+haneokaRetryMinBudget {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func sleepHaneokaRetry(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func arenaLookupUnavailable() *Error {
