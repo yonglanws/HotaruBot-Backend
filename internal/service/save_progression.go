@@ -723,11 +723,18 @@ func extractArenaProgress(player map[string]any) (map[string]int64, map[string]i
 			points[bk] = val
 		}
 	}
-	arenaKeys := 0
-	for key, value := range player {
-		if !strings.Contains(strings.ToLower(key), "arena") {
-			continue
+	// Iterate map keys in sorted order so the 256-band and input-row caps never
+	// select a different subset of bands across identical requests.
+	keys := make([]string, 0, len(player))
+	for key := range player {
+		if strings.Contains(strings.ToLower(key), "arena") {
+			keys = append(keys, key)
 		}
+	}
+	sort.Strings(keys)
+	arenaKeys := 0
+	for _, key := range keys {
+		value := player[key]
 		if arenaKeys >= maxProgressionArenaBands {
 			break
 		}
@@ -744,8 +751,13 @@ func extractArenaProgress(player map[string]any) (map[string]int64, map[string]i
 			}
 		case map[string]any:
 			take(v, "")
-			for bandKey, item := range v {
-				if row, ok := item.(map[string]any); ok {
+			inner := make([]string, 0, len(v))
+			for bandKey := range v {
+				inner = append(inner, bandKey)
+			}
+			sort.Strings(inner)
+			for _, bandKey := range inner {
+				if row, ok := v[bandKey].(map[string]any); ok {
 					take(row, bandKey)
 				}
 			}

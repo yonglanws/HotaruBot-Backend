@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"hotarubot-backend/ournotes-cloud/internal/cache"
 	"hotarubot-backend/ournotes-cloud/internal/model"
@@ -153,6 +155,17 @@ func (s *Service) SyncRankingEvents(ctx context.Context, body json.RawMessage) (
 	payload, err := s.ranking.PostAdmin(ctx, "/v1/admin/events/import", body)
 	if err != nil {
 		return nil, rankingProxyError(err)
+	}
+	// A successful calendar import may have changed event windows or added new
+	// events. Drop cached event-list responses so subsequent reads see fresh
+	// data instead of waiting up to RankingCacheTTLEvents. Failed syncs keep the
+	// cache warm (outage protection). Never fail a committed sync on cache GC.
+	if s.cache != nil {
+		pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if _, perr := s.cache.PurgePrefix(pctx, cache.Key("ranking", "events")+":"); perr != nil {
+			slog.Warn("ranking events cache purge after sync failed", "error", perr)
+		}
+		cancel()
 	}
 	return json.RawMessage(payload), nil
 }
