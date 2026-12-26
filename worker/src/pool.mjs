@@ -19,14 +19,35 @@ function datasetKeyOf(info) {
   );
 }
 
+function isLocalSerializationError(error) {
+  return (
+    error instanceof RangeError ||
+    error?.name === "DataCloneError" ||
+    error?.code === "ERR_INVALID_ARG_TYPE" ||
+    error?.code === "ERR_DATA_CLONE_ERROR"
+  );
+}
+
 export class Pool {
-  constructor({ size, jobGraceMs, maxQueue, maxQueueBytes = Infinity, initTimeoutMs = 120_000 }) {
+  constructor({
+    size,
+    jobGraceMs,
+    maxQueue,
+    maxQueueBytes = Infinity,
+    initTimeoutMs = 120_000,
+    workerMaxOldGenerationSizeMb = 0,
+  }) {
     this.size = size;
     this.jobGraceMs = jobGraceMs;
     this.maxQueue = maxQueue;
     this.maxQueueBytes = maxQueueBytes;
     this.initTimeoutMs =
       Number.isFinite(initTimeoutMs) && initTimeoutMs > 0 ? Math.trunc(initTimeoutMs) : 120_000;
+    this.workerMaxOldGenerationSizeMb =
+      Number.isFinite(workerMaxOldGenerationSizeMb) && workerMaxOldGenerationSizeMb > 0
+        ? Math.trunc(workerMaxOldGenerationSizeMb)
+        : 0;
+    this.nextJobId = 1;
     this.queuedBytes = 0;
     this.activeBytes = 0;
     this.reservedBytes = 0;
@@ -90,7 +111,10 @@ export class Pool {
     slot.datasetKey = null;
     let worker;
     try {
-      worker = new Worker(new URL("./thread.mjs", import.meta.url));
+      const options = this.workerMaxOldGenerationSizeMb
+        ? { resourceLimits: { maxOldGenerationSizeMb: this.workerMaxOldGenerationSizeMb } }
+        : undefined;
+      worker = new Worker(new URL("./thread.mjs", import.meta.url), options);
     } catch (error) {
       slot.worker = null;
       this.onSlotFailure(slot, error, { rejectCode: "worker_failed" });
@@ -209,6 +233,7 @@ export class Pool {
       slot.restartTimer = null;
       if (!this.closing) this.spawn(slot);
     }, 1000);
+    slot.restartTimer.unref?.();
   }
 
   onMessage(slot, message) {
@@ -277,6 +302,8 @@ export class Pool {
     }
     if (message?.type === "result" || message?.type === "error") {
       if (!slot.job) return;
+      // Real threads echo the job id; mocks that omit id remain compatible.
+      if (message.id !== undefined && message.id !== slot.job.id) return;
       const job = slot.job;
       this.finishJob(slot);
       if (message.type === "result") job.resolve(message.result);
@@ -416,7 +443,7 @@ export class Pool {
   assertSlotsAvailable() {
     if (
       this.slots.every(
-        (slot) => slot.dead && (slot.fatalInit || !slot.restartTimer)
+        (slot) => slot.dead && (slot.fatalInit || !(slot.restartTimer || slot.stopping))
       )
     ) {
       throw new PoolError("unavailable", "no ournotes-deck worker thread is available");
@@ -501,10 +528,13 @@ export class Pool {
     this.checkByteBudget(size);
     this.assertSlotsAvailable();
     const limit =
-      Number.isFinite(timeLimitMs) && timeLimitMs > 0 ? Math.trunc(timeLimitMs) : 20_000;
+      Number.isFinite(timeLimitMs) && timeLimitMs > 0
+        ? Math.min(10_000, Math.trunc(timeLimitMs))
+        : 10_000;
     const timeoutMs = Math.max(5_000, limit + this.jobGraceMs);
     return new Promise((resolve, reject) => {
       const job = {
+        id: this.nextJobId++,
         payload,
         resolve,
         reject,
@@ -560,23 +590,35 @@ export class Pool {
           job.reject(new PoolError("timeout", "ournotes-deck search exceeded its deadline"));
           continue;
         }
-        // Once assigned, the job is governed by the normal result/deadline path.
+        // Once assigned, the job is governed by a full execution+grace budget;
+        // time already spent waiting in the queue must not shorten its slot timer.
         this.detachJob(job);
         slot.busy = true;
         slot.job = job;
         if (job.sizeBytes > 0) this.activeBytes += job.sizeBytes;
-        const remaining = Math.max(1, job.deadline - Date.now());
-        slot.timer = setTimeout(() => this.onJobTimeout(slot), remaining);
+        const hardMs = Math.max(5_000, (job.timeLimitMs || 10_000) + this.jobGraceMs);
+        slot.timer = setTimeout(() => {
+          this.onJobTimeout(slot).catch(() => {});
+        }, hardMs);
         slot.timer.unref?.();
         try {
-          slot.worker.postMessage({ type: "job", id: slot.index, payload: job.payload });
+          slot.worker.postMessage({ type: "job", id: job.id, payload: job.payload });
           // The worker now owns the structured clone; release the main-thread
           // copy so queued/active byte accounting matches retained payloads.
           job.payload = null;
         } catch (error) {
           this.finishJob(slot);
-          job.reject(new PoolError("worker_failed", error?.message || "worker postMessage failed"));
-          this.onSlotFailure(slot, error, { rejectCode: "worker_failed" });
+          if (isLocalSerializationError(error)) {
+            // Local structured-clone failed before the worker received anything;
+            // the thread itself is healthy and must not be terminated.
+            job.reject(
+              new PoolError("invalid_request", "request payload could not be serialized for worker")
+            );
+            this.pump();
+          } else {
+            job.reject(new PoolError("worker_failed", "worker postMessage failed"));
+            this.onSlotFailure(slot, error, { rejectCode: "worker_failed" });
+          }
         }
         break;
       }
@@ -623,7 +665,11 @@ export class Pool {
       activeBytes: this.activeBytes,
       reservedBytes: this.reservedBytes,
       bufferedBytes: this.bufferedBytes(),
-      fatal: this.slots.filter((slot) => slot.fatal).map((slot) => slot.fatal),
+      // Internal fatal/dataset strings can carry host paths or URLs; the
+      // operator-facing status endpoint gets bounded category labels only.
+      fatal: this.slots
+        .filter((slot) => slot.fatal)
+        .map((slot) => (slot.fatalInit ? "worker initialization failed" : "worker unavailable")),
       datasets: datasets
         ? Object.fromEntries(
             Object.entries(datasets).map(([line, entry]) => [
@@ -639,7 +685,9 @@ export class Pool {
             ])
           )
         : null,
-      datasetErrors: ready?.info?.datasetErrors ?? null,
+      datasetErrors: ready?.info?.datasetErrors
+        ? Object.fromEntries(Object.keys(ready.info.datasetErrors).map((line) => [line, "dataset unavailable"]))
+        : null,
       engine: ready?.info?.engine ?? null,
     };
   }
