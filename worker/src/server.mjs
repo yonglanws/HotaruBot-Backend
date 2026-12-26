@@ -720,6 +720,17 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    const knownAllow = path === "/healthz" || path === "/v1/status" || catalogMatch
+      ? "GET"
+      : path === "/v1/recommend"
+        ? "POST"
+        : "";
+    if (knownAllow) {
+      status = 405;
+      writeError(res, status, "method_not_allowed", "method not allowed", requestId, null, { Allow: knownAllow });
+      return;
+    }
+
     status = 404;
     writeError(res, status, "not_found", "route not found", requestId);
   } catch (error) {

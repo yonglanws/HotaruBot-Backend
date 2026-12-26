@@ -1293,3 +1293,26 @@ test("WK-13 benchmark rejects fractional --time-limit-ms in precheck", async () 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// test_r15_wk21_405_method_not_allowed
+test("WK-21 known routes with wrong method return 405 + Allow, unknown stays 404", async (t) => {
+  const srv = await startServer(t, {});
+  for (const [pathname, expectedAllow] of [["/healthz", "GET"], ["/v1/status", "GET"], ["/v1/recommend", "POST"], ["/v1/catalog/intl", "GET"]]) {
+    const res = await new Promise((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port: srv.port, path: pathname, method: "DELETE", headers: { authorization: `Bearer ${srv.token}` }, agent: false }, (resp) => {
+        const chunks = [];
+        resp.on("data", (c) => chunks.push(c));
+        resp.on("end", () => resolve({ status: resp.statusCode, headers: resp.headers, text: Buffer.concat(chunks).toString("utf8") }));
+      });
+      req.once("error", reject);
+      req.end();
+    });
+    assert.equal(res.status, 405, `${pathname} got ${res.status}: ${res.text}`);
+    assert.equal(String(res.headers.allow), expectedAllow);
+    assert.match(res.text, /method_not_allowed/);
+  }
+  const missing = await srv.send("/v1/definitely-not-a-route");
+  assert.equal(missing.status, 404);
+  const health = await srv.send("/healthz");
+  assert.notEqual(health.status, 405);
+});
