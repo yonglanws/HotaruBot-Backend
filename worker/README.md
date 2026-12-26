@@ -21,6 +21,7 @@ ournotes-cloud ──POST /v1/recommend──▶ ournotes-deck worker (Node.js +
 ## 1. HTTP 接口
 
 `/healthz` 公开；所有 `/v1/*` 接口需要 `Authorization: Bearer <WORKER_TOKEN>`（除非设置了 `ALLOW_UNAUTHENTICATED=1`）。
+已知路径使用非允许 HTTP 方法请求时返回 `405 method_not_allowed` 并附 `Allow` 头（非 `/v1/recommend` 路由携带请求体仍按请求边界返回 `413`）；未知路径返回 `404 not_found`。
 
 ### `GET /healthz`
 
@@ -29,7 +30,7 @@ ournotes-cloud ──POST /v1/recommend──▶ ournotes-deck worker (Node.js +
 ### `GET /v1/status`
 
 返回并发度、队列容量、已加载数据集元数据、内存占用、线程池状态（含 `queuedBytes` / `activeBytes` / `reservedBytes` / `bufferedBytes`）与引擎身份
-（`name` / `version` / `commit` / `source` / `wasmSha256` 等）。队列与字节预算在读取请求体前预占，并同时计入排队、执行中和正在读取/解析的请求。
+（`name` / `version` / `commit` / `source` / `wasmSha256` 等）。队列与字节预算在读取请求体前预占，并同时计入排队、执行中和正在读取/解析的请求。`runtime` 字段仅返回去除 query 与 fragment 后的运行时地址（不回显签名 query 参数）。
 
 ### `GET /v1/catalog/{intl|jp}`
 
