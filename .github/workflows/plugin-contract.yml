@@ -42,7 +42,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install plugin test dependencies
-        run: python -I -m pip install -r "$GITHUB_WORKSPACE/astrbot_plugin_bdon/requirements.txt" pytest tzdata
+        run: python -I -m pip install -r "$GITHUB_WORKSPACE/astrbot_plugin_bdon/requirements.txt" pytest==9.1.1 tzdata==2026.4
       - name: Run loopback contract and plugin pytest
         working-directory: cloud
         env:
