@@ -1237,3 +1237,24 @@ test("summarizeCatalog keeps musicType and /v1/catalog falls back when metadata 
   assert.equal(res.body.musics[0].musicType, 2, "falls back to catalog musicType when song metadata has none");
   assert.equal(res.body.musics[1].musicType, 3);
 });
+
+// test_r15_wk07_musics_array_check
+test("WK-07 rejects non-array _memory._musicGroups._musics and accepts array/null", () => {
+  const { dataset, catalog } = syntheticDatasetAndCatalog();
+  const bad = structuredClone(BASE_PLAYER);
+  bad._memory = { _musicGroups: [{ _musics: "x" }] };
+  assert.throws(
+    () => buildAccount({ player: bad, goal: { kind: "score" } }, dataset, catalog),
+    (err) => {
+      assert.equal(err.code, "invalid_request");
+      assert.equal(err.field, "player._memory._musicGroups");
+      return true;
+    },
+  );
+  for (const okMusics of [null, undefined, [{ _musicId: 1 }]]) {
+    const good = structuredClone(BASE_PLAYER);
+    good._memory = { _musicGroups: [{ _musics: okMusics }] };
+    const account = buildAccount({ player: good, goal: { kind: "score" } }, dataset, catalog);
+    assert.equal(account.format, "ournotes.account/1");
+  }
+});

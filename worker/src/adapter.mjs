@@ -423,6 +423,15 @@ export function buildAccount(request, dataset, catalog = null) {
           assertPlayerObjectArray(value, `player._memory.${key}`);
         }
       }
+      const groups = player._memory._musicGroups;
+      if (Array.isArray(groups)) {
+        for (let i = 0; i < groups.length; i++) {
+          const group = groups[i];
+          if (isPlainObject(group) && group._musics !== undefined && group._musics !== null && !Array.isArray(group._musics)) {
+            throw new AdapterError("invalid_request", `player._memory._musicGroups[${i}]._musics must be an array`, "player._memory._musicGroups");
+          }
+        }
+      }
     }
     effectivePlayer =
       rosterPreset === "ownedMax" ? upgradeOwnedCardsForPreset(player, catalog) : player;
