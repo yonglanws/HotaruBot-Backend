@@ -74,7 +74,7 @@ function integerList(value, field, { maxItems = MAX_LIST_ITEMS } = {}) {
       field
     );
   }
-  return value.map((entry, index) => integer(entry, `${field}[${index}]`, { min: 1 }));
+  return Array.from(value, (entry, index) => integer(entry, `${field}[${index}]`, { min: 1 }));
 }
 
 function normalizeDifficulty(value) {
@@ -223,9 +223,10 @@ function parseRosterPreset(goalInput) {
   const value = primitiveText(raw, "goal.rosterPreset").trim();
   if (value === "" || value === "default") return "default";
   if (value === "ownedMax") return "ownedMax";
+  if (value === "allMax") return "allMax";
   throw new AdapterError(
     "invalid_request",
-    "goal.rosterPreset must be default or ownedMax",
+    "goal.rosterPreset must be default, ownedMax or allMax",
     "goal.rosterPreset"
   );
 }
@@ -298,36 +299,148 @@ function upgradeOwnedCardsForPreset(player, catalog) {
   };
 }
 
+function buildAllMaxPlayer(catalog) {
+  if (!catalog) {
+    throw new AdapterError(
+      "dataset_unavailable",
+      "catalog is required for allMax preset",
+      "goal.rosterPreset"
+    );
+  }
+  const memberCards = (catalog.memberCards ?? [])
+    .filter((card) => Number.isInteger(card?.id))
+    .map((card) => ({
+      _masterId: card.id,
+      _exp: 0,
+      _awakeCount: 0,
+      _rank: 0,
+      _liveSkillLevel: 5,
+      _performanceSkillLevel: 5,
+    }));
+  const supportCards = (catalog.supportCards ?? [])
+    .filter((card) => Number.isInteger(card?.id))
+    .map((card) => ({
+      _masterId: card.id,
+      _exp: 0,
+      _rank: 0,
+    }));
+  const charIds = new Set();
+  for (const card of catalog.memberCards ?? []) {
+    if (Number.isInteger(card?.characterId)) charIds.add(card.characterId);
+  }
+  for (const card of catalog.supportCards ?? []) {
+    if (Array.isArray(card?.characterIds)) {
+      for (const cid of card.characterIds) {
+        if (Number.isInteger(cid)) charIds.add(cid);
+      }
+    }
+  }
+  const characters = [...charIds]
+    .sort((a, b) => a - b)
+    .map((id) => ({ _masterId: id, _exp: 0 }));
+  return upgradeOwnedCardsForPreset(
+    {
+      _memberCards: memberCards,
+      _supportCards: supportCards,
+      _characters: characters,
+      _bandItems: [],
+      _memory: { _members: [], _supports: [], _musicGroups: [] },
+    },
+    catalog
+  );
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function assertPlayerObjectArray(value, field) {
+  if (!Array.isArray(value) || value.length > MAX_PLAYER_COLLECTION_ITEMS) {
+    throw new AdapterError(
+      "invalid_request",
+      `${field} must be an array with at most ${MAX_PLAYER_COLLECTION_ITEMS} objects`,
+      field
+    );
+  }
+  for (let i = 0; i < value.length; i++) {
+    if (!isPlainObject(value[i])) {
+      throw new AdapterError("invalid_request", `${field}[${i}] must be an object`, field);
+    }
+  }
+}
+
 export function buildAccount(request, dataset, catalog = null) {
-  let player = request.player;
-  if (player && typeof player === "object" && !Array.isArray(player) && player._player) {
-    player = player._player;
-  }
-  if (!player || typeof player !== "object" || Array.isArray(player)) {
-    throw new AdapterError("invalid_request", "player must be the save's _player object", "player");
-  }
-  for (const field of ["_memberCards", "_supportCards", "_characters"]) {
-    if (!Array.isArray(player[field])) {
-      throw new AdapterError("invalid_request", `player.${field} must be an array`, "player");
-    }
-    if (player[field].length > MAX_PLAYER_COLLECTION_ITEMS) {
-      throw new AdapterError(
-        "invalid_request",
-        `player.${field} has too many items (at most ${MAX_PLAYER_COLLECTION_ITEMS})`,
-        `player.${field}`
-      );
-    }
-  }
   const rosterPreset = parseRosterPreset(request.goal);
-  const effectivePlayer =
-    rosterPreset === "ownedMax" ? upgradeOwnedCardsForPreset(player, catalog) : player;
-  const assumptions =
-    rosterPreset === "ownedMax" ? [{ kind: "rosterPreset", value: "ownedMax" }] : [];
+  let effectivePlayer;
+  let assumptions = [];
+  if (rosterPreset === "allMax") {
+    effectivePlayer = buildAllMaxPlayer(catalog);
+    assumptions = [
+      {
+        path: "_player",
+        reason: "allMax: synthesized full catalog at max level, awake, rank, and skill",
+      },
+    ];
+  } else {
+    let player = request.player;
+    if (player && typeof player === "object" && !Array.isArray(player) && player._player) {
+      player = player._player;
+    }
+    if (!player || typeof player !== "object" || Array.isArray(player)) {
+      throw new AdapterError("invalid_request", "player must be the save's _player object", "player");
+    }
+    for (const field of ["_memberCards", "_supportCards", "_characters"]) {
+      if (!Array.isArray(player[field])) {
+        throw new AdapterError("invalid_request", `player.${field} must be an array`, "player");
+      }
+      if (player[field].length > MAX_PLAYER_COLLECTION_ITEMS) {
+        throw new AdapterError(
+          "invalid_request",
+          `player.${field} has too many items (at most ${MAX_PLAYER_COLLECTION_ITEMS})`,
+          `player.${field}`
+        );
+      }
+      for (let i = 0; i < player[field].length; i++) {
+        if (!isPlainObject(player[field][i])) {
+          throw new AdapterError(
+            "invalid_request",
+            `player.${field}[${i}] must be an object`,
+            `player.${field}`
+          );
+        }
+      }
+    }
+    if (player._bandItems !== undefined && player._bandItems !== null) {
+      assertPlayerObjectArray(player._bandItems, "player._bandItems");
+    }
+    if (player._memory !== undefined && player._memory !== null) {
+      if (!isPlainObject(player._memory)) {
+        throw new AdapterError("invalid_request", "player._memory must be an object", "player._memory");
+      }
+      for (const key of ["_members", "_supports", "_musicGroups"]) {
+        const value = player._memory[key];
+        if (value !== undefined && value !== null) {
+          assertPlayerObjectArray(value, `player._memory.${key}`);
+        }
+      }
+    }
+    effectivePlayer =
+      rosterPreset === "ownedMax" ? upgradeOwnedCardsForPreset(player, catalog) : player;
+    assumptions =
+      rosterPreset === "ownedMax"
+        ? [
+            {
+              path: "_player",
+              reason: "ownedMax: upgraded owned cards to maximum allowed level, awake, rank, and skill",
+            },
+          ]
+        : [];
+  }
   const account = {
     format: "ournotes.account/1",
     datasetId: dataset.datasetId,
     server: dataset.line,
-    revision: "cloud-save",
+    revision: rosterPreset === "allMax" ? "simulated-all-max" : "cloud-save",
     account: { _player: effectivePlayer },
     declared: { _vip: { _rank: vipRankOf(request, dataset) } },
     assumptions,
@@ -404,7 +517,7 @@ function parseBindings(value) {
       "constraints.bindings"
     );
   }
-  return value.map((pair, index) => {
+  return Array.from(value, (pair, index) => {
     if (!Array.isArray(pair) || pair.length !== 2) {
       throw new AdapterError(
         "invalid_request",
@@ -430,7 +543,7 @@ function parseMinMissionMembers(value) {
       "constraints.minMissionMembers"
     );
   }
-  const tuple = value.map((entry, index) =>
+  const tuple = Array.from(value, (entry, index) =>
     integer(entry, `constraints.minMissionMembers[${index}]`, { min: 0, max: 5 })
   );
   if (tuple[0] + tuple[1] + tuple[2] > 5) {
@@ -465,11 +578,19 @@ function parsePlay(goalInput, venue) {
     if (!stream || typeof stream !== "object" || Array.isArray(stream)) {
       throw new AdapterError("invalid_request", "goal.play.stream must be an object", "goal.play.stream");
     }
-    if (stream.frames !== undefined && stream.frames !== null) {
-      if (!Array.isArray(stream.frames) || stream.frames.length > MAX_STREAM_FRAMES) {
+    if (!Array.isArray(stream.frames) || stream.frames.length > MAX_STREAM_FRAMES) {
+      throw new AdapterError(
+        "invalid_request",
+        `goal.play.stream.frames must be an array with at most ${MAX_STREAM_FRAMES} entries`,
+        "goal.play.stream.frames"
+      );
+    }
+    for (let i = 0; i < stream.frames.length; i++) {
+      const frame = stream.frames[i];
+      if (!Number.isInteger(frame) || frame < -MAX_ENGINE_INT - 1 || frame > MAX_ENGINE_INT) {
         throw new AdapterError(
           "invalid_request",
-          `goal.play.stream.frames must be an array with at most ${MAX_STREAM_FRAMES} entries`,
+          "goal.play.stream.frames entries must be i32 integers",
           "goal.play.stream.frames"
         );
       }
@@ -481,6 +602,26 @@ function parsePlay(goalInput, venue) {
           `goal.play.stream.judged must be an array with at most ${MAX_STREAM_JUDGED} entries`,
           "goal.play.stream.judged"
         );
+      }
+      for (let i = 0; i < stream.judged.length; i++) {
+        const row = stream.judged[i];
+        if (!Array.isArray(row) || row.length !== 4) {
+          throw new AdapterError(
+            "invalid_request",
+            "goal.play.stream.judged rows must be arrays of 4 i32 integers",
+            "goal.play.stream.judged"
+          );
+        }
+        for (let j = 0; j < 4; j++) {
+          const cell = row[j];
+          if (!Number.isInteger(cell) || cell < -MAX_ENGINE_INT - 1 || cell > MAX_ENGINE_INT) {
+            throw new AdapterError(
+              "invalid_request",
+              "goal.play.stream.judged rows must be arrays of 4 i32 integers",
+              "goal.play.stream.judged"
+            );
+          }
+        }
       }
     }
     for (const key of Object.keys(rawPlay)) {
@@ -498,8 +639,10 @@ function parsePlay(goalInput, venue) {
         );
       }
     }
-    if (stream.frames !== undefined && stream.frames !== null) cleanStream.frames = stream.frames;
-    if (stream.judged !== undefined && stream.judged !== null) cleanStream.judged = stream.judged;
+    cleanStream.frames = Array.from(stream.frames);
+    if (stream.judged !== undefined && stream.judged !== null) {
+      cleanStream.judged = stream.judged.map((row) => Array.from(row));
+    }
     return { kind: "stream", stream: cleanStream };
   }
   if (rawPlay.kind !== undefined && rawPlay.kind !== null && rawPlay.kind !== "pattern") {
@@ -652,9 +795,9 @@ export function buildEngineRequest(request, dataset, catalog, nowMs = Date.now()
   const { venue, metric: metricKind, challenge: challengeHint } = normalizeGoal(goalInput);
   const difficulty = normalizeDifficulty(request.difficulty ?? goalInput.difficulty);
   const k = integer(goalInput.k ?? 5, "goal.k", { min: 1, max: 20 });
-  const timeLimitMs = integer(goalInput.timeLimitMs ?? 20_000, "goal.timeLimitMs", {
+  const timeLimitMs = integer(goalInput.timeLimitMs ?? 10_000, "goal.timeLimitMs", {
     min: 1_000,
-    max: 120_000,
+    max: 10_000,
   });
   const aggregation = primitiveText(goalInput.aggregation, "goal.aggregation", { fallback: "expected" }).trim();
   if (!["expected", "maximum"].includes(aggregation)) {
@@ -705,10 +848,16 @@ export function buildEngineRequest(request, dataset, catalog, nowMs = Date.now()
       "goal.musicIds"
     );
   }
-  if (musicIds.length > 1 && multiSong === "mean" && !["freeLive", "battleLive", "missionLive", "challengeLive"].includes(venue)) {
+  if (
+    musicIds.length > 1 &&
+    multiSong === "mean" &&
+    (!["freeLive", "battleLive", "missionLive", "challengeLive"].includes(venue) ||
+      metricKind !== "score" ||
+      aggregation !== "expected")
+  ) {
     throw new AdapterError(
       "invalid_request",
-      "goal.multiSong=mean is not supported for this goal",
+      "goal.multiSong=mean applies only to expected score on played live goals",
       "goal.multiSong"
     );
   }
@@ -828,6 +977,26 @@ export function buildEngineRequest(request, dataset, catalog, nowMs = Date.now()
   if (musicIds.length > 1 && multiSong === "mean") goal.multiSong = "mean";
 
   const play = parsePlay(goalInput, venue);
+  if ((venue === "skip" || venue === "power") && Object.keys(play).length > 0) {
+    throw new AdapterError(
+      "invalid_request",
+      "play/accuracy are only supported for live goals",
+      "goal.play"
+    );
+  }
+  if (
+    play.cumulativeTiming !== undefined &&
+    (!["freeLive", "battleLive", "missionLive", "challengeLive"].includes(venue) ||
+      ["battleLive", "missionLive", "arenaLive"].includes(venue) ||
+      metricKind !== "score" ||
+      aggregation !== "maximum")
+  ) {
+    throw new AdapterError(
+      "invalid_request",
+      "goal.play.cumulativeTiming applies only to maximum-aggregation score on non-Gekisou live goals",
+      "goal.play.cumulativeTiming"
+    );
+  }
   if (Object.keys(play).length > 0) goal.play = play;
 
   let metric = null;
