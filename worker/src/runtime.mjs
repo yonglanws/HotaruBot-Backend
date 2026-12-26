@@ -3,9 +3,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ByteAccumulator } from "./bytes.mjs";
+import { OURNOTES_DECK_COMMIT, OURNOTES_DECK_VERSION } from "./engine-pin.mjs";
 
 export const MAX_DOWNLOAD_BYTES = 64 << 20;
 const MAX_DOWNLOAD = MAX_DOWNLOAD_BYTES;
+const DEFAULT_RUNTIME_DESCRIPTOR_URL = "https://bdon.moe/ournotes-deck-engine/runtime.json";
 const HEX64 = /^[0-9a-f]{64}$/i;
 const MAX_REDIRECTS = 4;
 const CACHE_KEEP = 3;
@@ -117,6 +119,16 @@ function assertHttpPathWithin(baseDirUrl, candidate, label) {
   }
 }
 
+function dirPrefix(dirPath) {
+  // Filesystem roots (e.g. "C:\" or "/") already end with the separator.
+  return dirPath.endsWith(path.sep) ? dirPath : `${dirPath}${path.sep}`;
+}
+
+function isLoopbackHostname(hostname) {
+  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "127.0.0.1" || h === "localhost" || h === "::1";
+}
+
 function resolveDatasetUrl(rootUrl, candidateUrl, label) {
   const base = parseUrl(rootUrl, label);
   const candidate = parseUrl(candidateUrl, label);
@@ -129,7 +141,7 @@ function resolveDatasetUrl(rootUrl, candidateUrl, label) {
     }
     const basePath = path.resolve(filePathOf(base, label));
     const candidatePath = path.resolve(filePathOf(candidate, label));
-    if (!candidatePath.startsWith(basePath + path.sep)) {
+    if (!candidatePath.startsWith(dirPrefix(basePath))) {
       throw new RuntimeError("format", `${label}: path escapes the configured dataset root`);
     }
     return candidate;
@@ -156,7 +168,7 @@ function validateRuntimeEntryUrl(descriptorUrl, entryUrl, label) {
     }
     const baseDir = path.dirname(path.resolve(filePathOf(base, label)));
     const candidatePath = path.resolve(filePathOf(candidate, label));
-    if (!candidatePath.startsWith(baseDir + path.sep)) {
+    if (!candidatePath.startsWith(dirPrefix(baseDir))) {
       throw new RuntimeError("format", `${label}: path escapes the runtime descriptor directory`);
     }
     return candidate;
@@ -187,7 +199,7 @@ async function realpathForCheck(filePath) {
 async function assertLocalWithin(baseDir, candidatePath, label) {
   const baseResolved = path.resolve(await realpathForCheck(baseDir));
   const candidateResolved = path.resolve(await realpathForCheck(candidatePath));
-  if (!candidateResolved.startsWith(baseResolved + path.sep)) {
+  if (!candidateResolved.startsWith(dirPrefix(baseResolved))) {
     throw new RuntimeError("format", `${label}: path escapes the configured root`);
   }
 }
@@ -395,7 +407,10 @@ async function createCoalesceLock(lockPath) {
   try {
     await fs.writeFile(path.join(lockPath, COALESCE_OWNER_FILE), token, { mode: 0o600 });
   } catch (error) {
-    await fs.rm(lockPath, { recursive: true, force: true }).catch(() => {});
+    // Only remove our lock directory if it is still empty. Non-recursive rmdir
+    // never touches an owner file (ours or a replacement owner's), and simply
+    // fails with ENOTEMPTY if another actor wrote into/replaced the directory.
+    await fs.rmdir(lockPath).catch(() => {});
     throw error;
   }
   return token;
@@ -553,6 +568,12 @@ async function writeCoalescedDownload(config, url, result) {
   }
 }
 
+export function coalesceWaitBudgetMs(config) {
+  // Non-owner waiters must outlast a healthy owner's lock stale horizon so they
+  // do not fall back to duplicate direct downloads before stale reclamation.
+  return Math.max(downloadBudgetMs(config), COALESCE_LOCK_STALE_MS) + COALESCE_WAIT_GRACE_MS;
+}
+
 async function downloadHttpCoalesced(url, config, options) {
   const paths = coalescePaths(config, url);
   await pruneCoalesceDirectory(paths.directory);
@@ -571,7 +592,7 @@ async function downloadHttpCoalesced(url, config, options) {
     }
   }
   if (!owner) {
-    const deadline = Date.now() + downloadBudgetMs(config) + COALESCE_WAIT_GRACE_MS;
+    const deadline = Date.now() + coalesceWaitBudgetMs(config);
     while (Date.now() < deadline) {
       const shared = await readCoalescedDownload(config, url, options);
       if (shared) return shared;
@@ -844,18 +865,35 @@ function validateRuntimeDescriptor(url, descriptor) {
 
 export async function loadRuntime(config) {
   const descriptorUrl = config.runtimeUrl;
+  let parsedDescriptor;
   try {
-    const parsed = parseUrl(descriptorUrl, "runtime descriptor");
-    if (parsed.username || parsed.password || !["http:", "https:", "file:"].includes(parsed.protocol)) {
+    parsedDescriptor = parseUrl(descriptorUrl, "runtime descriptor");
+    if (
+      parsedDescriptor.username ||
+      parsedDescriptor.password ||
+      !["http:", "https:", "file:"].includes(parsedDescriptor.protocol)
+    ) {
       throw new Error("unsupported descriptor URL");
     }
   } catch {
     throw new RuntimeError("format", "runtime descriptor URL is invalid");
   }
+  if (parsedDescriptor.protocol === "http:" && !isLoopbackHostname(parsedDescriptor.hostname)) {
+    throw new RuntimeError("format", "runtime descriptor plain HTTP is only allowed on loopback");
+  }
   const descriptorResult = await readJsonWithUrl(descriptorUrl, config);
   const descriptor = descriptorResult.value;
   const descriptorBaseUrl = descriptorResult.url;
   validateRuntimeDescriptor(descriptorUrl, descriptor);
+  if (parsedDescriptor.href === DEFAULT_RUNTIME_DESCRIPTOR_URL) {
+    const model = descriptor.model ?? {};
+    if (model.commit !== OURNOTES_DECK_COMMIT || model.version !== OURNOTES_DECK_VERSION) {
+      throw new RuntimeError(
+        "integrity",
+        "runtime descriptor model commit/version does not match the pinned ournotes-deck release"
+      );
+    }
+  }
   const resolve = (entry, label) => {
     const absolute = resolveAgainst(descriptorBaseUrl, entry.url, label);
     return validateRuntimeEntryUrl(descriptorBaseUrl, absolute, label);
