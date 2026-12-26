@@ -167,6 +167,19 @@ func (s *Sampler) tick(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			}
+			// While queued on the worker semaphore an admin may have stopped
+			// this event or advanced its NextDueAt. Re-check durable state so a
+			// stale queued goroutine never polls a stopped/rescheduled event.
+			state, ok, err := s.store.State(ctx, event.Region, event.EventID)
+			if err != nil {
+				if ctx.Err() == nil {
+					s.logger.Error("ranking: recheck sampler state")
+				}
+				return
+			}
+			if ok && (state.NextDueAt == stopSamplingAt || state.NextDueAt > s.now().Unix()) {
+				return
+			}
 			if err := s.SampleEvent(ctx, event); err != nil && ctx.Err() == nil {
 				// Do not attach provider errors: their messages and codes can
 				// contain upstream response data or request URLs.
@@ -296,53 +309,68 @@ func (s *Sampler) recordSamples(ctx context.Context, event Event, scores map[int
 	if err != nil {
 		return 0, err
 	}
-	lastWrite, err := s.store.MaxSampleAt(ctx, event.Region, event.EventID)
-	if err != nil {
-		return 0, err
-	}
 
-	rows := make([]Sample, 0, len(ranks))
+	heartbeatSeconds := int64(s.cfg.Heartbeat / time.Second)
+	changeRows := make([]Sample, 0, len(ranks))
+	hbRows := make([]Sample, 0, len(ranks))
 	changed := 0
 	for _, rank := range ranks {
 		score := scores[rank]
 		old, ok := previous[rank]
 		anomaly := anomalies[rank]
-		if ok && old.Score == score {
+		unchanged := ok && old.Score == score
+		if !unchanged {
+			if ok && score < old.Score {
+				anomaly = joinAnomaly(anomaly, "score_drop")
+			}
+			changeRows = append(changeRows, Sample{
+				Region: event.Region, EventID: event.EventID, Rank: rank,
+				Score: score, SampledAt: now, Source: "gateway", Anomaly: anomaly,
+			})
+			changed++
 			continue
 		}
-		if ok && score < old.Score {
-			anomaly = joinAnomaly(anomaly, "score_drop")
+		// With a positive Heartbeat interval, each tier's heartbeat deadline is
+		// tracked independently so a changing tier cannot starve static tiers.
+		// Heartbeat<=0 keeps the legacy zero-value behavior of heartbeating all
+		// tiers only on fully unchanged polls.
+		if heartbeatSeconds > 0 && now-old.SampledAt >= heartbeatSeconds {
+			hbRows = append(hbRows, Sample{
+				Region: event.Region, EventID: event.EventID, Rank: rank,
+				Score: score, SampledAt: now, Source: "heartbeat", Anomaly: anomaly,
+			})
 		}
-		rows = append(rows, Sample{
-			Region: event.Region, EventID: event.EventID, Rank: rank,
-			Score: score, SampledAt: now, Source: "gateway", Anomaly: anomaly,
-		})
-		changed++
+	}
+	if heartbeatSeconds <= 0 && changed == 0 {
+		for _, rank := range ranks {
+			hbRows = append(hbRows, Sample{
+				Region: event.Region, EventID: event.EventID, Rank: rank,
+				Score: scores[rank], SampledAt: now, Source: "heartbeat",
+				Anomaly: anomalies[rank],
+			})
+		}
 	}
 
-	if changed == 0 {
-		heartbeatSeconds := int64(s.cfg.Heartbeat / time.Second)
-		if heartbeatSeconds <= 0 || now-lastWrite >= heartbeatSeconds {
-			for _, rank := range ranks {
-				rows = append(rows, Sample{
-					Region: event.Region, EventID: event.EventID, Rank: rank,
-					Score: scores[rank], SampledAt: now, Source: "heartbeat",
-					Anomaly: anomalies[rank],
-				})
-			}
-		}
-	}
-	if len(rows) > 0 {
-		written, err := s.store.InsertSamples(ctx, rows)
+	// Insert change and heartbeat rows separately so changes/heartbeats metrics
+	// reflect exact committed rows of each kind (ON CONFLICT DO NOTHING can drop
+	// same-second duplicate rows) and a rank never collides across the two sets.
+	counters := s.metrics.forRegion(event.Region)
+	if len(changeRows) > 0 {
+		written, err := s.store.InsertSamples(ctx, changeRows)
 		if err != nil {
 			return changed, err
 		}
-		if counters := s.metrics.forRegion(event.Region); counters != nil {
-			if changed > 0 {
-				counters.changes.Add(uint64(written))
-			} else {
-				counters.heartbeats.Add(uint64(written))
-			}
+		if counters != nil {
+			counters.changes.Add(uint64(written))
+		}
+	}
+	if len(hbRows) > 0 {
+		written, err := s.store.InsertSamples(ctx, hbRows)
+		if err != nil {
+			return changed, err
+		}
+		if counters != nil {
+			counters.heartbeats.Add(uint64(written))
 		}
 	}
 	return changed, nil
@@ -534,6 +562,12 @@ func NextInterval(endAt, now int64, noChange int, cfg SamplerConfig) time.Durati
 	case noChange >= 10:
 		interval = cfg.DefaultInterval
 		for i := 0; i < noChange/10 && interval < cfg.MaxInterval; i++ {
+			// Guard before doubling so large noChange or huge intervals cannot
+			// overflow int64 Duration into a negative value (clamped to 1s).
+			if interval > cfg.MaxInterval/2 {
+				interval = cfg.MaxInterval
+				break
+			}
 			interval *= 2
 		}
 		if interval > cfg.MaxInterval {

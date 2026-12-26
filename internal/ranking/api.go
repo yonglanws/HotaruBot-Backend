@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"hotarubot-backend/ournotes-cloud/internal/model"
 )
@@ -149,11 +150,24 @@ func (s *Server) withLogging(next http.Handler) http.Handler {
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
+	wrote  bool
 }
 
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 func (r *statusRecorder) WriteHeader(status int) {
-	r.status = status
+	if !r.wrote {
+		r.wrote = true
+		r.status = status
+	}
 	r.ResponseWriter.WriteHeader(status)
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	if !r.wrote {
+		r.wrote = true
+	}
+	return r.ResponseWriter.Write(p)
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -346,7 +360,7 @@ func (s *Server) handleLine(w http.ResponseWriter, r *http.Request) {
 	}
 	response.Stale = lastSuccess == 0 || now-lastSuccess > staleWindow(interval)
 	if lastSuccess > 0 {
-		response.StaleSeconds = now - lastSuccess
+		response.StaleSeconds = max(int64(0), now-lastSuccess)
 	}
 	w.Header().Set("Cache-Control", "private, max-age=10")
 	writeJSON(w, http.StatusOK, response)
@@ -602,7 +616,14 @@ func (s *Server) handleAdminImportEvents(w http.ResponseWriter, r *http.Request)
 	if source == "" {
 		source = "plugin-masterdata"
 	}
-	if len(source) > 64 || strings.ContainsAny(source, "\r\n\x00") {
+	hasControl := false
+	for _, r := range source {
+		if unicode.IsControl(r) {
+			hasControl = true
+			break
+		}
+	}
+	if len(source) > 64 || hasControl {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "source must be at most 64 bytes without control characters")
 		return
 	}
