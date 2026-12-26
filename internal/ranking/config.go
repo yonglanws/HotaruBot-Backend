@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -114,6 +115,9 @@ func LoadConfig() (Config, error) {
 	}
 	if cfg.APIKey == "" {
 		return Config{}, fmt.Errorf("RANKING_API_KEY is required")
+	}
+	if cfg.AdminKey != "" && cfg.APIKey == cfg.AdminKey {
+		return Config{}, fmt.Errorf("RANKING_API_KEY and RANKING_ADMIN_KEY must be different")
 	}
 	switch cfg.UpstreamMode {
 	case "gateway", "openplatform", "hybrid":
@@ -335,3 +339,57 @@ func envDuration(key string, fallback time.Duration) (time.Duration, error) {
 	}
 	return value, nil
 }
+
+var secretRankingConfigFields = map[string]bool{
+	"APIKey":          true,
+	"AdminKey":        true,
+	"GatewayKey":      true,
+	"OpenPlatformKey": true,
+}
+
+// String returns a non-sensitive summary so Config credentials are never
+// exposed through fmt (%v, %+v, %s, %q) or slog.
+func (c Config) String() string {
+	t := reflect.TypeOf(c)
+	v := reflect.ValueOf(c)
+	var b strings.Builder
+	b.WriteString("Config{")
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(f.Name)
+		b.WriteByte(':')
+		fv := v.Field(i)
+		if secretRankingConfigFields[f.Name] {
+			if fv.String() == "" {
+				b.WriteString("<empty>")
+			} else {
+				b.WriteString("<redacted:set>")
+			}
+			continue
+		}
+		switch fv.Kind() {
+		case reflect.String:
+			fmt.Fprintf(&b, "%q", fv.String())
+		case reflect.Bool:
+			fmt.Fprintf(&b, "%t", fv.Bool())
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			if fv.Type() == reflect.TypeOf(time.Duration(0)) {
+				b.WriteString(time.Duration(fv.Int()).String())
+			} else {
+				fmt.Fprintf(&b, "%d", fv.Int())
+			}
+		case reflect.Float64:
+			fmt.Fprintf(&b, "%g", fv.Float())
+		default:
+			fmt.Fprintf(&b, "%v", fv.Interface())
+		}
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+// GoString redacts credentials for %#v as well.
+func (c Config) GoString() string { return c.String() }
