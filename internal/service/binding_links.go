@@ -375,10 +375,11 @@ func (s *Service) prepareApprovedBindingAccount(ctx context.Context, scope model
 
 	profile, err := s.Profile(ctx, region, profileID)
 	if err != nil {
-		if upstream.IsNotFound(err) {
+		if isUnpublishedProfileError(err) {
 			// Ownership was verified, but there is no public profile to bookmark.
-			// Keep this distinct from a rejected authorization so the bot can tell
-			// the user the grant itself succeeded.
+			// StarMoe Open Platform maps missing/non-public profiles to 502 with
+			// kind upstream_business (moenotes-api business error), not 404.
+			// Keep this per-account so sibling accounts still commit atomically.
 			commit.Result.Status = "profile_not_found"
 			return commit, nil
 		}
@@ -430,4 +431,28 @@ func (s *Service) prepareApprovedBindingAccount(ctx context.Context, scope model
 func ParseBindingTicket(raw string) bool {
 	decoded, err := base64.RawURLEncoding.DecodeString(raw)
 	return err == nil && len(decoded) == 32 && bindingTicketPattern.MatchString(raw)
+}
+
+// isUnpublishedProfileError reports profile lookup failures that mean the
+// verified account simply has no public profile card (or it is not published),
+// as opposed to transient transport/rate-limit/server failures which must abort
+// the pairing batch atomically and remain retryable.
+func isUnpublishedProfileError(err error) bool {
+	if upstream.IsNotFound(err) {
+		return true
+	}
+	var up *upstream.Error
+	if !errors.As(err, &up) {
+		return false
+	}
+	if up.Code == "profile_not_found" {
+		return true
+	}
+	// moenotes-api maps unclassified x-sirius-error-code failures to ErrorKind::Business
+	// over HTTP 502 {"error":{"kind":"business"}}; StarMoe Open Platform rewrites the
+	// kind to "upstream_business" while preserving 502.
+	if up.Status == http.StatusBadGateway && (up.Code == "upstream_business" || up.Code == "business") {
+		return true
+	}
+	return false
 }

@@ -3,13 +3,11 @@ package service
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"strings"
 	"time"
 
 	"hotarubot-backend/ournotes-cloud/internal/model"
 	"hotarubot-backend/ournotes-cloud/internal/store"
-	"hotarubot-backend/ournotes-cloud/internal/upstream"
 )
 
 var ErrProofRequired = errors.New("save owner proof is required")
@@ -90,17 +88,16 @@ func (s *Service) UpsertBinding(ctx context.Context, platform, platformUserID, r
 		Region:         r,
 		ProfileID:      id,
 	}
-	// The lookup only fills public metadata. It says nothing about save ownership.
+	// Confirm the public profile exists before creating a binding. StarMoe Open
+	// Platform maps unknown/non-existent IDs to 502 instead of 404, so failing
+	// open here would persist arbitrary numbers (e.g. other games' IDs).
+	// Verified save-link pairing uses upsertBindingTx in store/binding_links.go.
 	profile, profileErr := s.Profile(ctx, r, id)
-	switch {
-	case profileErr == nil:
-		binding.PlayerID = profile.PlayerID
-		binding.DisplayName = profile.Name
-	case upstream.IsNotFound(profileErr):
+	if profileErr != nil {
 		return model.Binding{}, false, profileErr
-	default:
-		slog.Warn("binding created without public profile metadata", "region", r)
 	}
+	binding.PlayerID = profile.PlayerID
+	binding.DisplayName = profile.Name
 	maxPerRegion := s.maxBindingsPerRegion()
 	return s.store.UpsertBindingWithOptions(ctx, binding, setPrimary, maxPerRegion)
 }
