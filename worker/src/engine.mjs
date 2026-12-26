@@ -27,6 +27,7 @@ export async function createEngine(config) {
   const catalogs = {};
   const datasetErrors = {};
   const solvers = {};
+  const solverErrors = {};
 
   for (const line of config.datasets) {
     try {
@@ -37,7 +38,9 @@ export async function createEngine(config) {
     } catch (error) {
       delete datasets[line];
       delete catalogs[line];
-      datasetErrors[line] = error.message;
+      // Keep full error details in server-side logs only; ready()/status()
+      // expose a short non-path category code.
+      datasetErrors[line] = `dataset load failed (${String(error?.code || "error").slice(0, 32)})`;
       log(config, "error", "dataset load failed", { line, error: error.message });
     }
   }
@@ -57,23 +60,33 @@ export async function createEngine(config) {
     wasmSha256: runtime.wasmSha256,
   };
 
-  function datasetReason(line) {
-    if (datasetErrors[line]) return datasetErrors[line];
-    return config.datasets.includes(line) ? "not loaded" : "disabled by WORKER_DATASETS";
-  }
-
   function solverFor(line) {
     if (!datasets[line]) {
+      throw new AdapterError("dataset_unavailable", `dataset ${line} is not available`, "region");
+    }
+    if (solverErrors[line]) {
       throw new AdapterError(
         "dataset_unavailable",
-        `dataset ${line} is not available: ${datasetReason(line)}`,
+        `dataset ${line} solver is unavailable`,
         "region"
       );
     }
     if (!solvers[line]) {
-      solvers[line] = new runtime.module.DeckSolver(datasets[line].bytes, {
-        datasetId: datasets[line].datasetId,
-      });
+      try {
+        solvers[line] = new runtime.module.DeckSolver(datasets[line].bytes, {
+          datasetId: datasets[line].datasetId,
+        });
+      } catch (error) {
+        // Memoize constructor failures (e.g. missing WASM table) so every request
+        // does not re-parse the full master dataset and re-throw internal names.
+        solverErrors[line] = true;
+        log(config, "error", "solver init failed", { line, error: error?.message || String(error) });
+        throw new AdapterError(
+          "dataset_unavailable",
+          `dataset ${line} solver is unavailable`,
+          "region"
+        );
+      }
       log(config, "info", "solver created", { line, datasetId: datasets[line].datasetId });
     }
     return solvers[line];
@@ -88,7 +101,7 @@ export async function createEngine(config) {
     if (!dataset) {
       throw new AdapterError(
         "dataset_unavailable",
-        `dataset ${line} is not available: ${datasetReason(line)}`,
+        `dataset ${line} is not available`,
         "region"
       );
     }
