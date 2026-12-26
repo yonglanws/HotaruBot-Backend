@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"hotarubot-backend/ournotes-cloud/internal/model"
 	"hotarubot-backend/ournotes-cloud/internal/service"
 )
 
@@ -627,6 +628,108 @@ func (s *Server) handleCreateDeckJob(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeckJob(w http.ResponseWriter, r *http.Request) {
 	job, err := s.svc.DeckJob(r.Context(), r.PathValue("jobID"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+// simScopeFromHeaders validates optional X-BDON-* scope headers on simulation
+// routes. Fully headerless calls remain allowed (documented anonymous shared
+// bucket); if any scope header is present, Platform and Sender must both be
+// present and valid, and every supplied scope header must be a single non-empty
+// comma-free value. Invalid headers fail closed with ErrProofRequired (403),
+// matching bdonScope instead of silently downgrading to anonymous sharing.
+func simScopeFromHeaders(r *http.Request) (model.RequestScope, error) {
+	headers := map[string]*string{
+		"X-BDON-Platform": nil, "X-BDON-Sender": nil, "X-BDON-Region": nil, "X-BDON-Audience": nil,
+	}
+	vals := map[string]string{}
+	present := false
+	for name := range headers {
+		values := r.Header.Values(name)
+		if len(values) == 0 {
+			continue
+		}
+		present = true
+		if len(values) != 1 || values[0] == "" || strings.TrimSpace(values[0]) != values[0] || strings.Contains(values[0], ",") {
+			return model.RequestScope{}, service.ErrProofRequired
+		}
+		vals[name] = values[0]
+	}
+	if !present {
+		return model.RequestScope{}, nil
+	}
+	scope := model.RequestScope{
+		Platform: vals["X-BDON-Platform"],
+		Sender:   vals["X-BDON-Sender"],
+	}
+	if rawRegion, ok := vals["X-BDON-Region"]; ok {
+		region, valid := model.NormalizeRegion(rawRegion)
+		if !valid {
+			return model.RequestScope{}, service.ErrProofRequired
+		}
+		scope.Region = region
+	}
+	if audience, ok := vals["X-BDON-Audience"]; ok {
+		switch audience {
+		case "private", "group", "public":
+			scope.Audience = audience
+		default:
+			return model.RequestScope{}, service.ErrProofRequired
+		}
+	}
+	if !scope.Valid() {
+		return model.RequestScope{}, service.ErrProofRequired
+	}
+	return scope, nil
+}
+
+type createSimDeckJobRequest struct {
+	Region     string          `json:"region"`
+	EventID    int64           `json:"eventId"`
+	SongID     int64           `json:"songId"`
+	Difficulty string          `json:"difficulty"`
+	Goal       json.RawMessage `json:"goal"`
+}
+
+func (s *Server) handleCreateSimDeckJob(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var req createSimDeckJobRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	scope, err := simScopeFromHeaders(r)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	ctx := r.Context()
+	if scope.Sender != "" {
+		ctx = service.WithRequestScope(ctx, scope)
+	}
+	job, err := s.svc.CreateSimDeckJob(ctx, req.Region, req.EventID, req.SongID, req.Difficulty, req.Goal)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (s *Server) handleSimDeckJob(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	scope, err := simScopeFromHeaders(r)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	ctx := r.Context()
+	if scope.Sender != "" {
+		ctx = service.WithRequestScope(ctx, scope)
+	}
+	job, err := s.svc.SimDeckJob(ctx, r.PathValue("jobID"))
 	if err != nil {
 		writeError(w, r, err)
 		return
