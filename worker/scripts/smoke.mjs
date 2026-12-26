@@ -23,6 +23,6 @@ const result = engine.recommend({
   eventId: Number(eventId),
   songId: Number(songId),
   difficulty,
-  goal: { kind, consumption: 0, k: 5, timeLimitMs: 20_000 },
+  goal: { kind, consumption: 0, k: 5, timeLimitMs: 10_000 },
 });
 console.log(JSON.stringify(result, null, 2));

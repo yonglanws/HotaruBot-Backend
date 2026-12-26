@@ -2,7 +2,7 @@
 //
 //   node scripts/benchmark.mjs --account box.json --dataset deck-data.json \
 //     [--runtime-url URL] [--song-id N] [--event-id N] [--challenge-music-id N] \
-//     [--time-limit-ms 15000] [--repeat 2] [--out report.json]
+//     [--time-limit-ms 10000] [--repeat 2] [--out report.json]
 //
 // The account may be a save JSON with `_player` or an `ournotes.account/1`
 // envelope. A temporary music-data fixture is created around --dataset so the
@@ -37,7 +37,7 @@ function sha256(bytes) {
 const args = parseArgs(process.argv.slice(2));
 if (!args.account || !args.dataset) {
   console.error(
-    "usage: node scripts/benchmark.mjs --account ACCOUNT.json --dataset DECK_DATA.json [--runtime-url URL] [--song-id N] [--event-id N] [--challenge-music-id N] [--time-limit-ms 15000] [--repeat 2] [--out FILE]"
+    "usage: node scripts/benchmark.mjs --account ACCOUNT.json --dataset DECK_DATA.json [--runtime-url URL] [--song-id N] [--event-id N] [--challenge-music-id N] [--time-limit-ms 10000] [--repeat 2] [--out FILE]"
   );
   process.exit(2);
 }
@@ -75,9 +75,9 @@ const challengeRow = challenges.find((row) => Number(row.id) === challengeMusicI
 const challengeSongId = challengeRow ? Number(challengeRow.liveMusicId) : songId;
 const challengeEventId = challengeRow ? Number(challengeRow.eventId) : eventId;
 const eventRow = events.find((row) => Number(row.id) === eventId);
-const timeLimitMs = Number(args["time-limit-ms"] ?? 15_000);
-if (!Number.isFinite(timeLimitMs) || timeLimitMs <= 0) {
-  throw new Error("--time-limit-ms must be a positive number");
+const timeLimitMs = Number(args["time-limit-ms"] ?? 10_000);
+if (!Number.isFinite(timeLimitMs) || timeLimitMs < 1_000 || timeLimitMs > 10_000) {
+  throw new Error("--time-limit-ms must be a number between 1000 and 10000");
 }
 const repeatValue = Number(args.repeat ?? 2);
 if (!Number.isInteger(repeatValue) || repeatValue < 1) {

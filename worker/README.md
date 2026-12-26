@@ -40,12 +40,12 @@ ournotes-cloud ──POST /v1/recommend──▶ ournotes-deck worker (Node.js +
 接收 `region`、`profileId`、`player`（`_player` 对象）、`eventId`、`songId`、`difficulty` 与 `goal`，返回精简结果（包含 `engine`、`dataset`、`attribution` 与 `result.teams` / `result.cards`）。
 
 - **`goal.kind` 支持**：`eventPoints`（默认）、`eventItems`、`eventPointsSkip`、`score`、`skipScore`、`power`、`battle`、`mission`、`challenge`、`challengePoints`（`cp`）、`challengeSkip`。
-- **常用可选参数**：`aggregation`（`expected` / `maximum`）、`metric`、`timeLimitMs`（1000–120000）、`consumption`、`k`、`vipRank`、`accuracy` / `play`（含 `missEvery` / `frameRate` / `cumulativeTiming`）、`leader`、`includeMembers` / `excludeMembers`、`includeSnaps` / `excludeSnaps`、`noSnaps`、`bindings`、`minMissionMembers`、`musicIds` / `multiSong`、`room`、`rank` / `ranks`、`challengeMusicId`。
+- **常用可选参数**：`aggregation`（`expected` / `maximum`）、`metric`、`timeLimitMs`（1000–10000，默认 10000）、`rosterPreset`（`default` / `ownedMax` / `allMax`；`allMax` 无需 `player`，非卡项仍按账号覆盖情况声明）、`consumption`、`k`、`vipRank`、`accuracy` / `play`（含 `missEvery` / `frameRate` / `cumulativeTiming`）、`leader`、`includeMembers` / `excludeMembers`、`includeSnaps` / `excludeSnaps`、`noSnaps`、`bindings`、`minMissionMembers`、`musicIds` / `multiSong`、`room`、`rank` / `ranks`、`challengeMusicId`。
 - **协议适配要点**：
   - 请求体读取受 `WORKER_REQUEST_TIMEOUT_MS`（默认 30 秒）总时限约束；超时返回 `408 request_timeout`、关闭连接并释放预占的队列与字节预算，防止慢速上传长期占用容量。
   - 账号信封 `coverage` 只包含 ournotes-deck 要求的七个键（含 `_player._bandItems`，不含旧的 `_player._memory` 汇总键）。
   - `challengeLive` / `challengeSkip` 只发送 `challengeMusicId`，不再同时发送 `musicId`（引擎将其视为互斥）；`challengeMusicId`/挑战跳过与 `goal.musicIds` 同时出现时直接返回 `invalid_request`，不会静默丢弃曲目。
-  - `goal.play`：带 `missEvery` 时发送 `kind: "pattern"`（显式 `greatFraction` / `justFraction` / `missEvery`）；非撃奏目标自动丢弃 `justFraction`；`kind: "stream"` 仅透传 `stream.frames` / `stream.judged`（拒绝其他字段）。
+  - `goal.play`：仅用于 live 目标（`skip` / `power` 携带非空 `play` / `accuracy` 直接返回 400）；带 `missEvery` 时发送 `kind: "pattern"`（显式 `greatFraction` / `justFraction` / `missEvery`）；非撃奏目标自动丢弃 `justFraction`；`cumulativeTiming`（`best`/`worst`）仅支持非撃奏 live 的 `score` + `maximum`；`multiSong: "mean"`（多曲）仅支持 live 的 `score` + `expected`；`kind: "stream"` 要求 `stream.frames` 为 i32 整数数组（长度 ≤200000），可选 `stream.judged` 为 4 元 i32 整数元组数组，拒绝其他字段。
   - 结果中的 `engine` 元数据来自运行时清单（`name` / `version` / `commit` / `source` / `wasmSha256`），`attribution` 为 ournotes-deck 署名。
   - `compactResult` 除基础队伍字段外透传 `interval` / `payoffInterval`、`orders` / `bestOrder`、`levels` / `eventRewards`、`aggregate` / `song`，以及结果级 `lowerBound` / `upperBound` / `aggregation` / `levels` / `play`，供插件展示证明状态、技能顺序与多曲明细。
 
@@ -75,7 +75,7 @@ node scripts/build-ournotes-engine.mjs --out /tmp/ournotes-engine --source /path
 `storage.bdon.moe` 上发布的 `nnnotes.deck-data/1` 快照可能落后于游戏当前 MasterData：
 引擎 `9b175a04` 需要 1.3.1 的 `MasterArenaLeagueRegulation` / `MasterTryMusic` / `MasterTryMission`
 表，且旧快照不含新卡、新 Snap 与新曲目。直接用旧快照会导致 worker `/healthz` 正常但每次
-`/v1/recommend` 都返回 502（`engine_error`）。
+`/v1/recommend` 都返回 503（`dataset_unavailable`），且不会反复杀死 worker 线程。
 
 脚本会读取已发布快照，再合并 MoeNotes 的实时 MasterData overlay
 （`https://bdon.moe/api/v1/meta/deck-master?server=tw|jp`）与缺失谱面 overlay
@@ -140,10 +140,10 @@ node --test "test/*.test.mjs"
 - **注意**：线上发布的快照可能缺少当前引擎所需的 1.3.1 表/新卡；生产部署应使用
   `scripts/build-live-dataset.mjs` 合并实时 MasterData overlay 后的本地数据集
   （通过 `MUSIC_DATA_INTL` / `MUSIC_DATA_JP` 指向 `file://` 目录），否则 `/v1/recommend` 会返回
-  `502 engine_error`。
+  `503 dataset_unavailable`。
 
 本地 `file://` 清单与文件同样经过大小和 SHA-256 校验；引擎/数据集/replay manifest 缺少完整性字段会直接报 `format` 错误。旧版 `music-data` 的 `build.json` 若同时省略 `bytes` 与 `sha256` 时仍按遗留方式直接下载 `music-data.json`（不写缓存、不做哈希校验）；提供任一字段时两者必须成对。单个下载/数据文件上限为 64 MiB，`scripts/build-live-dataset.mjs` 与运行时共用同一上限，构建器输出先写临时目录并原子替换，避免生成运行时拒绝加载的数据集。
-请求体与响应边界：`WORKER_MAX_*` 数值环境变量只接受十进制安全整数（拒绝十六进制/指数/空白/越界）；非 `/v1/recommend` 路由携带请求体时返回 `413 invalid_request` 并关闭连接；所有 JSON 响应（含错误、状态和目录）共享 8 MiB 上限，超过时返回 `502 response_too_large`（`/v1/recommend` 结果超限返回 `502 engine_error`）；请求体/响应下载的分块累积使用连续可增长缓冲区，不对每个微小网络分块保留数组项；超过 4 MiB 的请求体在读取/解析前即按 2 倍估算堆内存预占，读取完成后对超过 256 KiB 的 JSON 按结构 token 数估算解析后堆占用（32 B/token，最多 400 万 token，超过返回 `413`），与 2 倍原始字节估算取较大值计入排队字节预算（预算不足时在 JSON 解析前返回 `429 busy` 并关闭连接）；音乐元数据启动加载失败后按 `WORKER_META_RETRY_MS` 冷却，冷却期内目录接口返回 `metadataReady:false` 的降级目录（云端不缓存该降级响应，冷却后重试）；适配器拒绝超过 10,000 项的 `_memberCards`/`_supportCards`/`_characters`，卡牌元数据最多输出 1,000 个成员/支援卡条目，错误消息中的用户输入会截断。
+请求体与响应边界：`WORKER_MAX_*` 数值环境变量只接受十进制安全整数（拒绝十六进制/指数/空白/越界）；非 `/v1/recommend` 路由携带请求体时返回 `413 invalid_request` 并关闭连接；所有 JSON 响应（含错误、状态和目录）共享 8 MiB 上限，超过时返回 `502 response_too_large`（`/v1/recommend` 结果超限返回 `502 engine_error`）；请求体/响应下载的分块累积使用连续可增长缓冲区，不对每个微小网络分块保留数组项；超过 4 MiB 的请求体在读取/解析前即按 2 倍估算堆内存预占，读取完成后对超过 256 KiB 的 JSON 按结构 token 数估算解析后堆占用（64 B/token，含 `{}`/`[]`/`:`/`,`，最多 400 万 token，超过返回 `413`），与 2 倍原始字节估算取较大值计入排队字节预算（预算不足时在 JSON 解析前返回 `429 busy` 并关闭连接）；音乐元数据启动加载失败后按 `WORKER_META_RETRY_MS` 冷却，冷却期内目录接口返回 `metadataReady:false` 的降级目录（云端不缓存该降级响应，冷却后重试）；适配器拒绝超过 10,000 项的 `_memberCards`/`_supportCards`/`_characters`，卡牌元数据最多输出 1,000 个成员/支援卡条目，错误消息中的用户输入会截断。
 校验通过的求解器 JS 字节直接以 `data:` URL 执行，磁盘缓存不参与加载，避免校验后替换缓存文件；同源重定向后的清单按最终响应 URL 解析相对引用。
 若 `https://bdon.moe/ournotes-deck-engine/runtime.json` 尚未发布，可用 `node scripts/build-ournotes-engine.mjs` 构建本地包并设置 `OURNOTES_DECK_RUNTIME_URL`（或把 `worker/engine/` 发布到自有 HTTPS 静态托管）。
 
@@ -160,9 +160,10 @@ node --test "test/*.test.mjs"
 | `WORKER_DATASETS` | `intl,jp` | 加载的数据集；只跑国际/繁中服可设为 `intl` 节省内存。Compose 中通过 `deploy/.env` 设置（兼容旧变量名 `HANEOKA_WORKER_DATASETS`，`WORKER_DATASETS` 优先） |
 | `WORKER_CONCURRENCY` | `2` | Worker 线程数（1–8）；每线程持有独立 WASM + 数据集，约占 `200–300 MB` 内存。Compose 优先读取 `WORKER_CONCURRENCY`，其次兼容 `HANEOKA_WORKER_CONCURRENCY`。启动阶段初始化失败后按固定 1 秒间隔最多重试 3 次（首次失败 + 3 次重启共 4 次）；全部重试耗尽后进程以非零退出码退出，供 Compose 等重启策略重新拉起；任一 Worker 就绪即就绪 |
 | `WORKER_MAX_QUEUE` | `32` | 排队上限（1–100000） |
-| `WORKER_MAX_QUEUE_BYTES` | `134217728` | 排队、执行中与上传/解析中请求体的总字节预算（1–1 GiB，默认 128 MiB）；超过 4 MiB 的请求体从读取首块起到解析前按 2 倍估算堆内存预占，读取完成后另按 JSON 结构 token 估算（32 B/token）取较大值 |
+| `WORKER_MAX_QUEUE_BYTES` | `134217728` | 排队、执行中与上传/解析中请求体的总字节预算（1–1 GiB，默认 128 MiB）；超过 4 MiB 的请求体从读取首块起到解析前按 2 倍估算堆内存预占，读取完成后另按 JSON 结构 token 估算（64 B/token，含 `{}`/`[]`/`,`/`:`）取较大值 |
 | `WORKER_META_RETRY_MS` | `30000` | 启动时音乐元数据加载失败后的重试冷却（毫秒，0–600000）；冷却期内 `/v1/catalog/:line` 返回 `metadataReady:false` 的降级目录，不重复触发上游下载；cloud 不会缓存降级目录 |
-| `WORKER_JOB_GRACE_MS` | `15000` | 超过搜索预算后的硬终止宽限期（毫秒，0–120000） |
+| `WORKER_JOB_GRACE_MS` | `2000` | 超过搜索预算后的硬终止宽限期（毫秒，0–120000，默认 2000） |
+| `WORKER_MAX_OLD_GEN_MB` | `0` | 可选：每个 Worker 线程 V8 老生代堆上限（MiB，`0` 表示不设置 `resourceLimits`，1–65536） |
 | `WORKER_MAX_BODY_BYTES` | `41943040` | 请求体大小上限（1–64 MiB；默认 40 MiB，高于云端 32 MiB 存档上限，给信封与请求字段留余量） |
 | `WORKER_DOWNLOAD_TIMEOUT_MS` | `30000` | 启动下载引擎/数据集的超时（毫秒，1–600000） |
 | `WORKER_INIT_TIMEOUT_MS` | `120000` | 单个 Worker 线程初始化的超时（毫秒，1–600000）；超时会终止线程并调度重启，避免静默初始化永久卡住就绪状态 |

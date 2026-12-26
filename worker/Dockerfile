@@ -12,4 +12,5 @@ ENV LISTEN_ADDR=:8082 \
     NODE_OPTIONS=--max-old-space-size=768
 EXPOSE 8082
 VOLUME ["/data"]
+STOPSIGNAL SIGTERM
 CMD ["node", "src/server.mjs"]
