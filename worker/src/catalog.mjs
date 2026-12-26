@@ -162,11 +162,12 @@ export function buildCatalog(data) {
 export function summarizeCatalog(catalog) {
   return {
     events: catalog.events,
-    musics: catalog.musics.map(({ id, difficulties, scoreIds, hasLuck }) => ({
+    musics: catalog.musics.map(({ id, difficulties, scoreIds, hasLuck, musicType }) => ({
       id,
       difficulties,
       scoreIds,
       hasLuck,
+      musicType: musicType ?? null,
     })),
     challengeMusics: catalog.challengeMusics,
     arenaMusics: catalog.arenaMusics,
