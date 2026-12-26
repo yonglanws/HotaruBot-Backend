@@ -54,6 +54,16 @@ function boundedText(value, limit) {
   return text.length > limit ? `${text.slice(0, limit)}...` : text;
 }
 
+function stripUrlQueryAndHash(value) {
+  const text = typeof value === "string" ? value : "";
+  const q = text.indexOf("?");
+  const h = text.indexOf("#");
+  let end = text.length;
+  if (q >= 0) end = Math.min(end, q);
+  if (h >= 0) end = Math.min(end, h);
+  return text.slice(0, end);
+}
+
 function writeJson(res, status, payload, requestId, headers = {}) {
   let body;
   try {
@@ -435,7 +445,7 @@ const server = http.createServer(async (req, res) => {
           ok: pool.status().ready > 0,
           concurrency: config.concurrency,
           queue: config.maxQueue,
-          runtime: config.runtimeUrl,
+          runtime: stripUrlQueryAndHash(config.runtimeUrl),
           meta: Object.keys(meta),
           memory: process.memoryUsage(),
           ...pool.status(),

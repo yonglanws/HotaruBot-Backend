@@ -1258,3 +1258,13 @@ test("WK-07 rejects non-array _memory._musicGroups._musics and accepts array/nul
     assert.equal(account.format, "ournotes.account/1");
   }
 });
+
+// test_r15_wk12_status_runtime_strips_query
+test("WK-12 /v1/status runtime omits signed query and fragment", async (t) => {
+  const srv = await startServer(t, { runtimeUrl: "https://cdn.example.invalid/engine/runtime.json?sig=secret-signature-value&token=abc#frag" });
+  const res = await srv.send("/v1/status");
+  assert.equal(res.status, 200);
+  assert.equal(res.body.runtime, "https://cdn.example.invalid/engine/runtime.json");
+  assert.equal(res.text.includes("secret-signature-value"), false);
+  assert.equal(res.text.includes("token=abc"), false);
+});
