@@ -63,6 +63,13 @@ type deckTask struct {
 	job      model.DeckJob
 	scope    model.RequestScope
 	snapshot model.SaveSnapshot
+	simulate bool
+}
+
+type simDeckEntry struct {
+	job       model.DeckJob
+	callerKey string
+	expiresAt time.Time
 }
 
 type Service struct {
@@ -72,9 +79,15 @@ type Service struct {
 	box               *secret.Box
 	upstream          upstream.Provider
 	arenaLookup       ArenaLookup
+	arenaStaleMu      sync.Mutex
+	arenaStale        map[string]arenaStaleEntry
+	arenaStaleOrder   []string
 	ranking           *rankingclient.Client
 	worker            *http.Client
 	deckQueue         chan deckTask
+	simJobsMu         sync.Mutex
+	simJobs           map[string]simDeckEntry
+	simJobsOrder      []string
 	saveOps           chan struct{}
 	deckActive        atomic.Int64
 	deckFailed        atomic.Uint64
@@ -231,7 +244,25 @@ func (s *Service) PurgeExpired(ctx context.Context) (int64, error) {
 }
 
 func (s *Service) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
-	return s.cache.PurgePrefix(ctx, prefix)
+	deleted, err := s.cache.PurgePrefix(ctx, prefix)
+	// Keep the in-process arena stale fallback table consistent with admin
+	// cache purges so cleared snapshots cannot resurface during an upstream
+	// outage. The returned deleted count keeps its L2-row semantics.
+	s.arenaStaleMu.Lock()
+	if len(s.arenaStale) > 0 {
+		kept := s.arenaStaleOrder[:0]
+		for _, k := range s.arenaStaleOrder {
+			if strings.HasPrefix(k, prefix) {
+				delete(s.arenaStale, k)
+				continue
+			}
+			kept = append(kept, k)
+		}
+		clear(s.arenaStaleOrder[len(kept):])
+		s.arenaStaleOrder = kept
+	}
+	s.arenaStaleMu.Unlock()
+	return deleted, err
 }
 
 // RuntimeStatus reports in-process counters without depending on SQLite.

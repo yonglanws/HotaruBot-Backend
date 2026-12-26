@@ -41,12 +41,15 @@ type fakeProvider struct {
 
 func (f *fakeProvider) Name() string { return "fake" }
 
-func (f *fakeProvider) Profile(context.Context, string, string) (json.RawMessage, error) {
+func (f *fakeProvider) Profile(_ context.Context, _ string, profileID string) (json.RawMessage, error) {
 	f.profileHits++
 	if f.err != nil {
 		return nil, f.err
 	}
-	return f.profileJSON, nil
+	if f.profileJSON != nil {
+		return f.profileJSON, nil
+	}
+	return json.RawMessage(`{"id":"fixture-player","profileId":"` + profileID + `","name":"Fixture"}`), nil
 }
 
 func (f *fakeProvider) Profiles(_ context.Context, _ string, ids []string) (json.RawMessage, error) {
