@@ -105,7 +105,8 @@ export const config = {
   maxQueue: intEnv("WORKER_MAX_QUEUE", 32, { min: 1, max: 100_000 }),
   maxQueueBytes: intEnv("WORKER_MAX_QUEUE_BYTES", 128 << 20, { min: 1, max: 1 << 30 }),
   maxBodyBytes: intEnv("WORKER_MAX_BODY_BYTES", 40 << 20, { min: 1, max: 64 << 20 }),
-  jobGraceMs: intEnv("WORKER_JOB_GRACE_MS", 15_000, { min: 0, max: 120_000 }),
+  jobGraceMs: intEnv("WORKER_JOB_GRACE_MS", 2_000, { min: 0, max: 120_000 }),
+  workerMaxOldGenerationSizeMb: intEnv("WORKER_MAX_OLD_GEN_MB", 0, { min: 0, max: 65_536 }),
   downloadTimeoutMs: intEnv("WORKER_DOWNLOAD_TIMEOUT_MS", 30_000, {
     min: 1,
     max: 600_000,
