@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"hotarubot-backend/ournotes-cloud/internal/cache"
 	"hotarubot-backend/ournotes-cloud/internal/upstream"
@@ -40,7 +41,87 @@ type ArenaPlayerResponse struct {
 	ObservedAt  int64              `json:"observedAt"`
 	WindowStart int64              `json:"windowStart"`
 	WindowEnd   int64              `json:"windowEnd"`
+	Stale       bool               `json:"stale,omitempty"`
+	StaleReason string             `json:"staleReason,omitempty"`
 	Ranking     []ArenaPlayerEntry `json:"ranking"`
+}
+
+const (
+	arenaStaleMaxEntries = 256
+	arenaStaleMaxBytes   = 128 << 10
+	arenaStaleTTL        = 30 * time.Minute
+)
+
+type arenaStaleEntry struct {
+	payload  []byte
+	storedAt time.Time
+}
+
+func (s *Service) storeArenaStale(key string, payload []byte, now time.Time) {
+	if len(payload) == 0 || len(payload) > arenaStaleMaxBytes {
+		return
+	}
+	copied := make([]byte, len(payload))
+	copy(copied, payload)
+	s.arenaStaleMu.Lock()
+	defer s.arenaStaleMu.Unlock()
+	if s.arenaStale == nil {
+		s.arenaStale = make(map[string]arenaStaleEntry)
+	}
+	if _, exists := s.arenaStale[key]; !exists {
+		if len(s.arenaStaleOrder) >= arenaStaleMaxEntries {
+			evict := s.arenaStaleOrder[0]
+			s.arenaStaleOrder = s.arenaStaleOrder[1:]
+			delete(s.arenaStale, evict)
+		}
+		s.arenaStaleOrder = append(s.arenaStaleOrder, key)
+	}
+	s.arenaStale[key] = arenaStaleEntry{payload: copied, storedAt: now}
+}
+
+func (s *Service) loadArenaStale(key string, reason string, now time.Time) (json.RawMessage, bool) {
+	s.arenaStaleMu.Lock()
+	entry, ok := s.arenaStale[key]
+	if ok && now.Sub(entry.storedAt) > arenaStaleTTL {
+		// Do not delete the map key on the read path: deleting it without also
+		// removing arenaStaleOrder creates ghost/duplicate order entries and can
+		// evict fresh same-key data later. Keeping the expired slot preserves the
+		// strict map<->order 1:1 invariant until FIFO eviction or overwrite.
+		ok = false
+	}
+	var raw []byte
+	if ok {
+		raw = make([]byte, len(entry.payload))
+		copy(raw, entry.payload)
+	}
+	s.arenaStaleMu.Unlock()
+	if !ok {
+		return nil, false
+	}
+	var resp ArenaPlayerResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, false
+	}
+	resp.Stale = true
+	resp.StaleReason = reason
+	out, err := json.Marshal(resp)
+	if err != nil {
+		return nil, false
+	}
+	return json.RawMessage(out), true
+}
+
+func arenaStaleEligible(err error) (string, bool) {
+	var upstreamErr *upstream.Error
+	if !errors.As(err, &upstreamErr) {
+		return "", false
+	}
+	switch upstreamErr.Code {
+	case "arena_lookup_timeout", "arena_lookup_unavailable", "arena_lookup_rate_limited":
+		return upstreamErr.Code, true
+	default:
+		return "", false
+	}
 }
 
 type ArenaPlayerEntry struct {
@@ -412,8 +493,14 @@ func (s *Service) ArenaPlayer(ctx context.Context, region string, seasonID, band
 		return json.Marshal(response)
 	})
 	if err != nil {
+		if reason, ok := arenaStaleEligible(err); ok {
+			if stale, found := s.loadArenaStale(key, reason, time.Now()); found {
+				return stale, nil
+			}
+		}
 		return nil, err
 	}
+	s.storeArenaStale(key, payload, time.Now())
 	return json.RawMessage(payload), nil
 }
 
