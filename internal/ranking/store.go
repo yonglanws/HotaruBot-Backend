@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -66,6 +67,15 @@ func Open(path string) (*Store, error) {
 	if err := s.migrate(context.Background()); err != nil {
 		_ = s.Close()
 		return nil, err
+	}
+	if !inMemory && runtime.GOOS != "windows" {
+		dbFile := path
+		if idx := strings.IndexByte(dbFile, '?'); idx >= 0 {
+			dbFile = dbFile[:idx]
+		}
+		for _, f := range []string{dbFile, dbFile + "-wal", dbFile + "-shm"} {
+			_ = os.Chmod(f, 0o600)
+		}
 	}
 	return s, nil
 }
