@@ -1,12 +1,53 @@
 package config
 
 import (
+	"os"
 	"testing"
 	"time"
 )
 
+func unsetEnvForTest(t *testing.T, keys ...string) {
+	t.Helper()
+	for _, key := range keys {
+		key := key
+		if orig, ok := os.LookupEnv(key); ok {
+			t.Cleanup(func() { _ = os.Setenv(key, orig) })
+		} else {
+			t.Cleanup(func() { _ = os.Unsetenv(key) })
+		}
+		_ = os.Unsetenv(key)
+	}
+}
+
 func baseEnv(t *testing.T) {
 	t.Helper()
+	// Load() uses os.LookupEnv, so ambient shell variables (for example an
+	// operator's OWNER_VERIFIER_MODE=http or LISTEN_ADDR) would otherwise leak
+	// into tests unless explicitly unset rather than set to "".
+	ambient := []string{
+		"LISTEN_ADDR", "DB_PATH", "ALLOW_DEV_API_KEY", "MOENOTES_API_BASE",
+		"OPEN_PLATFORM_BASE", "OPEN_PLATFORM_CLIENT_ID", "OPEN_PLATFORM_INVITE",
+		"UPSTREAM_TIMEOUT", "UPSTREAM_MAX_CONCURRENCY",
+		"UPSTREAM_RPS", "GATEWAY_RPS", "OPEN_PLATFORM_RPS",
+		"CACHE_TTL_PROFILE", "CACHE_TTL_EVENT", "CACHE_TTL_GACHA",
+		"CACHE_TTL_ANNOUNCEMENT", "CACHE_TTL_CARD",
+		"OWNER_VERIFIER_MODE", "OWNER_VERIFIER_BASE", "OWNER_VERIFIER_PATH",
+		"OWNER_VERIFIER_AUTH_HEADER", "OWNER_VERIFIER_AUTH_PREFIX", "OWNER_VERIFIER_TOKEN",
+		"OWNER_VERIFIER_TIMEOUT", "OWNER_VERIFIER_MOCK_VERIFIED",
+		"OWNER_VERIFIER_MOCK_ACCOUNT_ID", "OWNER_VERIFIER_MOCK_PROOF_VERSION",
+		"MAX_BINDINGS_PER_REGION", "BINDING_LINK_COOLDOWN",
+		"HANEOKA_WORKER_URL", "HANEOKA_WORKER_TOKEN",
+		"DECK_MAX_CONCURRENT", "DECK_QUEUE_SIZE", "DECK_MAX_PENDING_PER_USER",
+		"DECK_JOB_TTL", "DECK_JOB_KEEP", "SAVE_ENCRYPTION_KEY", "LOG_LEVEL",
+	}
+	for _, key := range durationEnvKeys {
+		ambient = append(ambient, key)
+	}
+	for _, key := range intEnvKeys {
+		ambient = append(ambient, key)
+	}
+	unsetEnvForTest(t, ambient...)
+
 	t.Setenv("CLOUD_API_KEY", "test-key")
 	t.Setenv("CLOUD_ADMIN_KEY", "test-admin")
 	t.Setenv("DATA_DIR", t.TempDir())

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -236,6 +237,14 @@ func Load() (Config, error) {
 		} else {
 			return cfg, fmt.Errorf("CLOUD_API_KEY is required (set ALLOW_DEV_API_KEY=1 only for local development)")
 		}
+	}
+	if cfg.AdminKey != "" && cfg.APIKey == cfg.AdminKey {
+		return cfg, fmt.Errorf("CLOUD_API_KEY and CLOUD_ADMIN_KEY must be different")
+	}
+	cfg.ListenAddr = strings.TrimSpace(cfg.ListenAddr)
+	if cfg.ListenAddr == "" {
+		// http.Server treats an empty Addr as ":http" (port 80), not :8081.
+		cfg.ListenAddr = ":8081"
 	}
 	if cfg.UpstreamMaxConcurrency > maxUpstreamMaxConcurrency {
 		return cfg, fmt.Errorf("UPSTREAM_MAX_CONCURRENCY must be at most %d (got %d)", maxUpstreamMaxConcurrency, cfg.UpstreamMaxConcurrency)
@@ -522,4 +531,69 @@ func envBool(key string, fallback bool) bool {
 	default:
 		return fallback
 	}
+}
+
+// secretConfigFields lists Config fields that must never appear in formatted
+// logs, panics or error dumps via fmt (%v, %+v, %s, %q, %#v) or slog.
+var secretConfigFields = map[string]bool{
+	"APIKey":             true,
+	"AdminKey":           true,
+	"MoenotesAPIKey":     true,
+	"OpenPlatformAppKey": true,
+	"SaveEncryptionKey":  true,
+	"OwnerVerifierToken": true,
+	"HaneokaWorkerToken": true,
+	"RankingAPIKey":      true,
+	"RankingAdminKey":    true,
+}
+
+// String returns a non-sensitive summary so Config cannot leak credentials when
+// formatted with %v, %+v or slog.
+func (c Config) String() string {
+	return redactedConfigString(reflect.ValueOf(c), secretConfigFields)
+}
+
+// GoString redacts credentials for %#v as well.
+func (c Config) GoString() string { return c.String() }
+
+func redactedConfigString(v reflect.Value, secrets map[string]bool) string {
+	t := v.Type()
+	var b strings.Builder
+	b.WriteString("Config{")
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(f.Name)
+		b.WriteByte(':')
+		fv := v.Field(i)
+		if secrets[f.Name] {
+			s := fv.String()
+			if s == "" {
+				b.WriteString("<empty>")
+			} else {
+				b.WriteString("<redacted:set>")
+			}
+			continue
+		}
+		switch fv.Kind() {
+		case reflect.String:
+			fmt.Fprintf(&b, "%q", fv.String())
+		case reflect.Bool:
+			fmt.Fprintf(&b, "%t", fv.Bool())
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			if fv.Type() == reflect.TypeOf(time.Duration(0)) {
+				b.WriteString(time.Duration(fv.Int()).String())
+			} else {
+				fmt.Fprintf(&b, "%d", fv.Int())
+			}
+		case reflect.Float64:
+			fmt.Fprintf(&b, "%g", fv.Float())
+		default:
+			fmt.Fprintf(&b, "%v", fv.Interface())
+		}
+	}
+	b.WriteByte('}')
+	return b.String()
 }
