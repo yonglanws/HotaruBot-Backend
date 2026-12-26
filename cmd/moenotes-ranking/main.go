@@ -162,16 +162,19 @@ func run(ctx context.Context, cfg ranking.Config, logger *slog.Logger) error {
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	var workers sync.WaitGroup
-	workers.Go(func() { ranking.PruneLoop(ctx, store, cfg.RetentionRaw, cfg.RetentionPollLog, logger) })
+	// Keep background workers (sampler/prune) separate from HTTP serve/drain
+	// goroutines so a slow sampler shutdown can never stall HTTP draining.
+	var bgWorkers sync.WaitGroup
+	bgWorkers.Go(func() { ranking.PruneLoop(ctx, store, cfg.RetentionRaw, cfg.RetentionPollLog, logger) })
 	if sampler != nil {
-		workers.Go(func() { sampler.Run(ctx) })
+		bgWorkers.Go(func() { sampler.Run(ctx) })
 	}
 
+	var serveWG sync.WaitGroup
 	serveErrors := make(chan error, len(endpoints))
 	for _, ep := range endpoints {
 		logger.Info("ranking: listening", "listener", ep.name)
-		workers.Go(func() {
+		serveWG.Go(func() {
 			if err := ep.server.Serve(ep.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				serveErrors <- errors.New(ep.name + " listener failed")
 			}
@@ -182,25 +185,62 @@ func run(ctx context.Context, cfg ranking.Config, logger *slog.Logger) error {
 	case <-ctx.Done():
 	case serveErr = <-serveErrors:
 	}
+	// Stop background scheduling and block new handler admission, but do NOT
+	// cancel requestCtx yet: in-flight requests get the 10s graceful window.
 	cancel()
 	inflight.close()
-	requestCancel()
 
 	shutdownCtx, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
+	shutdownResults := make(chan string, len(endpoints))
 	for _, ep := range endpoints {
-		workers.Go(func() {
+		go func() {
 			if err := ep.server.Shutdown(shutdownCtx); err != nil {
-				logger.Warn("ranking: forced listener shutdown", "listener", ep.name)
-				_ = ep.server.Close()
+				shutdownResults <- ep.name
+				return
 			}
-		})
+			shutdownResults <- ""
+		}()
 	}
-	workers.Wait()
-	drainCtx, drainDone := context.WithTimeout(context.Background(), 15*time.Second)
-	defer drainDone()
-	if !inflight.wait(drainCtx) {
-		logger.Warn("ranking: in-flight handlers did not finish before shutdown")
+	forced := false
+	for range endpoints {
+		if name := <-shutdownResults; name != "" {
+			forced = true
+			logger.Warn("ranking: forced listener shutdown", "listener", name)
+		}
+	}
+	if forced || shutdownCtx.Err() != nil {
+		forced = true
+	}
+
+	if forced {
+		// Only now cancel request contexts and force-close remaining sockets.
+		requestCancel()
+		for _, ep := range endpoints {
+			_ = ep.server.Close()
+		}
+		drainCtx, drainDone := context.WithTimeout(context.Background(), 5*time.Second)
+		if !inflight.wait(drainCtx) {
+			logger.Warn("ranking: in-flight handlers did not finish before shutdown")
+		}
+		drainDone()
+	} else {
+		// Handlers already returned from Shutdown; release BaseContext afterwards.
+		requestCancel()
+	}
+	serveWG.Wait()
+
+	// Bound background sampler/prune wait so a hung upstream sample cannot
+	// block process exit indefinitely past the container stop grace period.
+	bgDone := make(chan struct{})
+	go func() {
+		bgWorkers.Wait()
+		close(bgDone)
+	}()
+	select {
+	case <-bgDone:
+	case <-time.After(5 * time.Second):
+		logger.Warn("ranking: background workers did not stop within grace budget")
 	}
 	return serveErr
 }
