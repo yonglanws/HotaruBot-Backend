@@ -209,21 +209,23 @@ const pool = new Pool({
   maxQueue: config.maxQueue,
   maxQueueBytes: config.maxQueueBytes,
   initTimeoutMs: config.initTimeoutMs,
+  workerMaxOldGenerationSizeMb: config.workerMaxOldGenerationSizeMb,
 });
 
 const META_RETRY_DEFAULT_MS = 30_000;
 const HEAP_ACCOUNTING_THRESHOLD_BYTES = 4 << 20;
 const POST_PARSE_HEAP_THRESHOLD_BYTES = 256 << 10;
-const JSON_STRUCTURAL_HEAP_BYTES = 32;
+const JSON_STRUCTURAL_HEAP_BYTES = 64;
 const MAX_JSON_STRUCTURAL_TOKENS = 4_000_000;
+const MAX_JSON_DEPTH = 128;
 
 function accountedBodyBytes(size) {
   return size > HEAP_ACCOUNTING_THRESHOLD_BYTES ? size * 2 : size;
 }
 
 // Cheap structural token count (outside strings) gives a conservative parsed
-// heap estimate for dense JSON such as [0,0,...] before JSON.parse runs. Raw
-// bytes alone undercharge V8 arrays/objects by an order of magnitude.
+// heap estimate for dense JSON such as [0,0,...] or wide objects with many ':'
+// separators before JSON.parse runs.
 function jsonHeapEstimate(body) {
   if (body.length <= POST_PARSE_HEAP_THRESHOLD_BYTES) return 0;
   let structural = 0;
@@ -241,7 +243,7 @@ function jsonHeapEstimate(body) {
       inString = true;
       continue;
     }
-    if (byte === 0x7b || byte === 0x5b || byte === 0x2c) {
+    if (byte === 0x7b || byte === 0x5b || byte === 0x2c || byte === 0x3a) {
       structural++;
       if (structural > MAX_JSON_STRUCTURAL_TOKENS) {
         const error = new Error("request body JSON is too complex");
@@ -251,6 +253,62 @@ function jsonHeapEstimate(body) {
     }
   }
   return structural * JSON_STRUCTURAL_HEAP_BYTES;
+}
+
+// V8 JSON.parse is iterative and accepts far deeper nesting than the structured
+// clone serializer used by postMessage (~2k levels throws RangeError). Bound
+// nesting outside strings before parse/postMessage ever sees the payload.
+function jsonExceedsDepthLimit(body, maxDepth = MAX_JSON_DEPTH) {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < body.length; i++) {
+    const byte = body[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (byte === 0x5c) escaped = true;
+      else if (byte === 0x22) inString = false;
+      continue;
+    }
+    if (byte === 0x22) {
+      inString = true;
+      continue;
+    }
+    if (byte === 0x7b || byte === 0x5b) {
+      depth++;
+      if (depth > maxDepth) return true;
+    } else if (byte === 0x7d || byte === 0x5d) {
+      if (depth > 0) depth--;
+    }
+  }
+  return false;
+}
+
+// PoolError messages from worker crashes/load failures can embed host file
+// paths, queries or WASM panics; only parameter-validation codes carry static,
+// user-facing adapter messages.
+const PARAMETER_ERROR_CODES = new Set([
+  "invalid_request",
+  "invalid_region",
+  "unknown_event",
+  "unknown_song",
+  "unsupported_difficulty",
+  "unknown_event_item",
+  "unknown_challenge",
+  "challenge_song_required",
+]);
+const POOL_ERROR_MESSAGES = {
+  dataset_unavailable: "requested dataset is unavailable",
+  worker_failed: "deck worker failed",
+  engine_error: "deck engine error",
+  unavailable: "worker pool is unavailable",
+  busy: "worker queue is full",
+  timeout: "deck search timed out",
+};
+
+function safePoolErrorMessage(code, message) {
+  if (PARAMETER_ERROR_CODES.has(code)) return message;
+  return POOL_ERROR_MESSAGES[code] ?? "request failed";
 }
 
 const meta = {};
@@ -286,13 +344,13 @@ function safeTimeLimit(payload) {
       ? payload.goal?.timeLimitMs
       : undefined;
   if (typeof raw === "number" && Number.isFinite(raw)) {
-    return Math.min(120_000, Math.max(1_000, Math.trunc(raw)));
+    return Math.min(10_000, Math.max(1_000, Math.trunc(raw)));
   }
   if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
     const parsed = Number(raw.trim());
-    if (Number.isFinite(parsed)) return Math.min(120_000, Math.max(1_000, parsed));
+    if (Number.isFinite(parsed)) return Math.min(10_000, Math.max(1_000, parsed));
   }
-  return 20_000;
+  return 10_000;
 }
 
 function enrichedCatalog(line) {
@@ -312,7 +370,7 @@ function enrichedCatalog(line) {
         phonetic: song?.phonetic ?? null,
         ruby: song?.ruby ?? null,
         jacket: song?.jacket ?? null,
-        musicType: song?.musicType ?? null,
+        musicType: song?.musicType ?? music.musicType ?? null,
         bandIds: song?.bandIds ?? null,
       };
     }),
@@ -415,6 +473,23 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (path === "/v1/recommend" && req.method === "POST") {
+      const contentType = req.headers["content-type"];
+      if (
+        typeof contentType === "string" &&
+        contentType.trim() !== "" &&
+        contentType.split(";")[0].trim().toLowerCase() !== "application/json"
+      ) {
+        status = 400;
+        drainRequest(req);
+        writeError(
+          res,
+          status,
+          "invalid_request",
+          "cannot read JSON body: content-type must be application/json",
+          requestId
+        );
+        return;
+      }
       const declaredHeader = req.headers["content-length"];
       const declaredLength = Number(declaredHeader);
       const hasDeclaredLength =
@@ -451,7 +526,7 @@ const server = http.createServer(async (req, res) => {
               res,
               status,
               error.code,
-              error.message,
+              safePoolErrorMessage(error.code, error.message),
               requestId,
               error.field ?? null,
               { connection: "close" }
@@ -478,7 +553,7 @@ const server = http.createServer(async (req, res) => {
               res,
               status,
               error.code,
-              error.message,
+              safePoolErrorMessage(error.code, error.message),
               requestId,
               error.field ?? null,
               { connection: "close" }
@@ -506,7 +581,7 @@ const server = http.createServer(async (req, res) => {
           const message =
             status === 413
               ? "cannot read JSON body: request body too large"
-              : `cannot read JSON body: ${String(error?.message || "invalid request body").slice(0, 200)}`;
+              : "cannot read JSON body: invalid request body";
           writeError(
             res,
             status,
@@ -519,6 +594,18 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         const bodyLength = body.length;
+        if (jsonExceedsDepthLimit(body)) {
+          body = null;
+          status = 400;
+          writeError(
+            res,
+            status,
+            "invalid_request",
+            "cannot read JSON body: JSON nesting is too deep",
+            requestId
+          );
+          return;
+        }
         let jsonHeapBytes = 0;
         try {
           jsonHeapBytes = jsonHeapEstimate(body);
@@ -550,7 +637,7 @@ const server = http.createServer(async (req, res) => {
                 res,
                 status,
                 error.code,
-                error.message,
+                safePoolErrorMessage(error.code, error.message),
                 requestId,
                 error.field ?? null,
                 { connection: "close" }
@@ -630,7 +717,14 @@ const server = http.createServer(async (req, res) => {
       status = 499;
     } else if (error instanceof PoolError) {
       status = AUTH_ERRORS[error.code] ?? 500;
-      writeError(res, status, error.code, error.message, requestId, error.field ?? null);
+      writeError(
+        res,
+        status,
+        error.code,
+        safePoolErrorMessage(error.code, error.message),
+        requestId,
+        error.field ?? null
+      );
     } else {
       status = 500;
       log("error", "request failed", { requestId, error: error?.stack || String(error) });
@@ -656,8 +750,9 @@ server.requestTimeout = config.requestTimeoutMs + 5_000;
 server.headersTimeout = Math.min(60_000, config.requestTimeoutMs);
 
 server.on("clientError", (_error, socket) => {
-  if (socket.writable) {
+  if (socket.writable && !socket.writableEnded) {
     socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+    socket.destroySoon?.();
   }
 });
 
