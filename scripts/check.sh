@@ -8,30 +8,38 @@ fi
 cd "$script_dir/.."
 
 export GOTOOLCHAIN=local
-GO="${GO:-./.toolchain/go/bin/go.exe}"
-if [ ! -x "$GO" ]; then
-  if command -v go >/dev/null 2>&1; then
-    GO=go
-  else
-    echo "go not found: expected ./.toolchain/go/bin/go.exe or go on PATH" >&2
-    exit 127
+if [ -z "${GO:-}" ]; then
+  GO=""
+  for candidate in ./.toolchain/go/bin/go.exe ./.toolchain/go/bin/go; do
+    if [ -x "$candidate" ]; then
+      GO="$candidate"
+      break
+    fi
+  done
+  if [ -z "$GO" ]; then
+    if command -v go >/dev/null 2>&1; then
+      GO=go
+    else
+      echo "go not found: expected .toolchain/go/bin/go or go on PATH" >&2
+      exit 127
+    fi
   fi
 fi
 
 GOFMT="${GOFMT:-}"
 if [ -z "$GOFMT" ]; then
-  if command -v gofmt >/dev/null 2>&1; then
+  # Prefer gofmt from the exact GOROOT of the selected Go toolchain so format
+  # rules always match the compiler running vet/test.
+  goroot="$("$GO" env GOROOT)"
+  if [ -x "$goroot/bin/gofmt.exe" ]; then
+    GOFMT="$goroot/bin/gofmt.exe"
+  elif [ -x "$goroot/bin/gofmt" ]; then
+    GOFMT="$goroot/bin/gofmt"
+  elif command -v gofmt >/dev/null 2>&1; then
     GOFMT=gofmt
   else
-    goroot="$("$GO" env GOROOT)"
-    if [ -x "$goroot/bin/gofmt.exe" ]; then
-      GOFMT="$goroot/bin/gofmt.exe"
-    elif [ -x "$goroot/bin/gofmt" ]; then
-      GOFMT="$goroot/bin/gofmt"
-    else
-      echo "gofmt not found: install Go or set GOFMT" >&2
-      exit 127
-    fi
+    echo "gofmt not found: install Go or set GOFMT" >&2
+    exit 127
   fi
 fi
 

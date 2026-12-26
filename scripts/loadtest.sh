@@ -3,9 +3,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 export GOTOOLCHAIN=local
-GO="${GO:-./.toolchain/go/bin/go.exe}"
-if [ ! -x "$GO" ]; then
+if [ -z "${GO:-}" ]; then
   GO=go
+  for candidate in ./.toolchain/go/bin/go.exe ./.toolchain/go/bin/go; do
+    if [ -x "$candidate" ]; then
+      GO="$candidate"
+      break
+    fi
+  done
+fi
+if ! command -v "$GO" >/dev/null 2>&1; then
+  echo "go not found: set GO or install go on PATH" >&2
+  exit 127
 fi
 
 # The test starts its own loopback services and temp databases. There is no

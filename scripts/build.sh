@@ -8,13 +8,21 @@ fi
 cd "$script_dir/.."
 
 export GOTOOLCHAIN=local
-GO="${GO:-./.toolchain/go/bin/go.exe}"
-if [ ! -x "$GO" ]; then
-  if command -v go >/dev/null 2>&1; then
-    GO=go
-  else
-    echo "go not found: expected ./.toolchain/go/bin/go.exe or go on PATH" >&2
-    exit 127
+if [ -z "${GO:-}" ]; then
+  GO=""
+  for candidate in ./.toolchain/go/bin/go.exe ./.toolchain/go/bin/go; do
+    if [ -x "$candidate" ]; then
+      GO="$candidate"
+      break
+    fi
+  done
+  if [ -z "$GO" ]; then
+    if command -v go >/dev/null 2>&1; then
+      GO=go
+    else
+      echo "go not found: expected .toolchain/go/bin/go or go on PATH" >&2
+      exit 127
+    fi
   fi
 fi
 
