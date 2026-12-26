@@ -101,15 +101,22 @@ func TestHTTPSaveOwnerVerifierProtocolAndCircuitBreaker(t *testing.T) {
 
 	var mode atomic.Int32 // 0=ok, 1=verified:false, 2=403, 3=500, 4=slow, 5=malformed save version
 	var calls atomic.Int32
+	var reqMu sync.Mutex
 	var gotHeader, gotReqID string
 	var gotReq verifyOwnerRequest
 	saveVersion := strings.Repeat("ab", 32)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		var body verifyOwnerRequest
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		// Slow handlers from timeout tests may finish after the client timed
+		// out and overlapped later requests; serialize capture writes.
+		reqMu.Lock()
 		gotHeader = r.Header.Get("X-Verifier-Key")
 		gotReqID = r.Header.Get("X-Request-Id")
-		_ = json.NewDecoder(r.Body).Decode(&gotReq)
+		gotReq = body
+		reqMu.Unlock()
 
 		switch mode.Load() {
 		case 0:
@@ -163,8 +170,11 @@ func TestHTTPSaveOwnerVerifierProtocolAndCircuitBreaker(t *testing.T) {
 		grant.SaveVersion != saveVersion || grant.UploadedAt != 1800000000000 {
 		t.Fatalf("unexpected grant: %+v", grant)
 	}
-	if gotHeader != "secret-token" || gotReqID != "req-trace-123" || gotReq.ProfileID != subject.ProfileID {
-		t.Fatalf("unexpected upstream request: header=%q reqID=%q body=%+v", gotHeader, gotReqID, gotReq)
+	reqMu.Lock()
+	snapHeader, snapReqID, snapReq := gotHeader, gotReqID, gotReq
+	reqMu.Unlock()
+	if snapHeader != "secret-token" || snapReqID != "req-trace-123" || snapReq.ProfileID != subject.ProfileID {
+		t.Fatalf("unexpected upstream request: header=%q reqID=%q body=%+v", snapHeader, snapReqID, snapReq)
 	}
 
 	// verified=false and 403 map to ErrProofRequired and must NOT open circuit.
