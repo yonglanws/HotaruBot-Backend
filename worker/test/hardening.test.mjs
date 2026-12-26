@@ -56,7 +56,7 @@ test("stream play cannot inject or smuggle arbitrary fields into the tick placeh
       songId: 100001,
       goal: {
         kind: "eventPoints",
-        play: { kind: "stream", stream: { frames: ["__TICKS__"], judged: [] } },
+        play: { kind: "stream", stream: { frames: [0, 16], judged: [] } },
       },
     },
     base,
@@ -64,7 +64,26 @@ test("stream play cannot inject or smuggle arbitrary fields into the tick placeh
     1_700_000_000_000
   );
   assert.match(built.requestText, /"serverNowJstTicks":\d{18}/);
-  assert.match(built.requestText, /"frames":\["__TICKS__"\]/);
+  assert.match(built.requestText, /"frames":\[0,16\]/);
+  assert.throws(
+    () =>
+      buildEngineRequest(
+        {
+          eventId: 1,
+          songId: 100001,
+          goal: {
+            kind: "eventPoints",
+            play: { kind: "stream", stream: { frames: ["__TICKS__"], judged: [] } },
+          },
+        },
+        base,
+        catalog
+      ),
+    (error) =>
+      error instanceof AdapterError &&
+      error.code === "invalid_request" &&
+      error.field === "goal.play.stream.frames"
+  );
   assert.throws(
     () =>
       buildEngineRequest(

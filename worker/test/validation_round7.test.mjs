@@ -94,11 +94,22 @@ test("optional null play fields are treated as absent", () => {
       error.field === "goal.play.missEvery"
   );
 
+  assert.throws(
+    () =>
+      request({
+        kind: "score",
+        play: { kind: "stream", stream: { frames: null, judged: null } },
+      }),
+    (error) =>
+      error instanceof AdapterError &&
+      error.code === "invalid_request" &&
+      error.field === "goal.play.stream.frames"
+  );
   const stream = request({
     kind: "score",
-    play: { kind: "stream", stream: { frames: null, judged: null } },
+    play: { kind: "stream", stream: { frames: [0], judged: null } },
   });
-  assert.deepEqual(stream.request.goal.play, { kind: "stream", stream: {} });
+  assert.deepEqual(stream.request.goal.play, { kind: "stream", stream: { frames: [0] } });
 
   const battle = request({ kind: "battle", ranks: null });
   assert.equal(battle.request.goal.rank, 1);
