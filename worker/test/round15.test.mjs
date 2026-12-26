@@ -1268,3 +1268,28 @@ test("WK-12 /v1/status runtime omits signed query and fragment", async (t) => {
   assert.equal(res.text.includes("secret-signature-value"), false);
   assert.equal(res.text.includes("token=abc"), false);
 });
+
+// test_r15_wk13_benchmark_integer_limit
+test("WK-13 benchmark rejects fractional --time-limit-ms in precheck", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "r15-bench-int-"));
+  try {
+    const accPath = path.join(dir, "account.json");
+    const dsPath = path.join(dir, "dataset.json");
+    fs.writeFileSync(accPath, JSON.stringify({ _player: BASE_PLAYER }), "utf8");
+    fs.writeFileSync(dsPath, JSON.stringify({
+      master: {
+        MasterLiveMusic: { columns: ["_id", "_expertID"], rows: [[100001, 10000103]] },
+      },
+      charts: [{ scoreId: 10000103 }],
+    }), "utf8");
+    const benchPath = fileURLToPath(new URL("../scripts/benchmark.mjs", import.meta.url));
+    for (const bad of ["1500.5", "0.5"]) {
+      const r = spawnSync(process.execPath, [benchPath, "--account", accPath, "--dataset", dsPath, "--time-limit-ms", bad], { encoding: "utf8", timeout: 15_000 });
+      assert.notEqual(r.status, 0);
+      assert.match(String(r.stderr), /--time-limit-ms must be an integer between 1000 and 10000/);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

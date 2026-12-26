@@ -76,8 +76,8 @@ const challengeSongId = challengeRow ? Number(challengeRow.liveMusicId) : songId
 const challengeEventId = challengeRow ? Number(challengeRow.eventId) : eventId;
 const eventRow = events.find((row) => Number(row.id) === eventId);
 const timeLimitMs = Number(args["time-limit-ms"] ?? 10_000);
-if (!Number.isFinite(timeLimitMs) || timeLimitMs < 1_000 || timeLimitMs > 10_000) {
-  throw new Error("--time-limit-ms must be a number between 1000 and 10000");
+if (!Number.isInteger(timeLimitMs) || timeLimitMs < 1_000 || timeLimitMs > 10_000) {
+  throw new Error("--time-limit-ms must be an integer between 1000 and 10000");
 }
 const repeatValue = Number(args.repeat ?? 2);
 if (!Number.isInteger(repeatValue) || repeatValue < 1) {
