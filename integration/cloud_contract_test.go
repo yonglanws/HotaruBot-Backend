@@ -97,7 +97,10 @@ func TestPluginCloudContract(t *testing.T) {
 
 func runContractPython(t *testing.T, python, script, plugin, mode string, input *contractInput) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	// The plugin pytest suite (including Chromium layout and round15 tests) takes
+	// ~95-155s depending on runner and load; keep a generous budget so slow machines
+	// do not get killed mid-render while normal runs still finish immediately.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, python, "-I", "-B", "-X", "utf8", script, mode, plugin)
 	cmd.Dir = t.TempDir()
@@ -108,9 +111,27 @@ func runContractPython(t *testing.T, python, script, plugin, mode string, input 
 		"TMPDIR=" + cmd.Dir, "TMP=" + cmd.Dir, "TEMP=" + cmd.Dir,
 		"PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
 	}
-	for _, key := range []string{"PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "LD_LIBRARY_PATH"} {
+	for _, key := range []string{"PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "LD_LIBRARY_PATH", "LOCALAPPDATA", "PLAYWRIGHT_BROWSERS_PATH"} {
 		if value, ok := os.LookupEnv(key); ok {
 			cmd.Env = append(cmd.Env, key+"="+value)
+		}
+	}
+	// Because HOME/USERPROFILE above point at an empty temp dir and -I ignores
+	// PYTHONPATH env tweaks, Playwright otherwise looks for browsers under the
+	// empty HOME and silently skips all 29 layout tests with a misleading
+	// "Chromium is not installed" message. Point PLAYWRIGHT_BROWSERS_PATH at an
+	// existing host browser cache when present (browser binaries only, no
+	// credentials); if the host has none (CI without browsers), leave default
+	// skip behavior unchanged.
+	if _, ok := os.LookupEnv("PLAYWRIGHT_BROWSERS_PATH"); !ok {
+		browserCache := ""
+		if localAppData, ok := os.LookupEnv("LOCALAPPDATA"); ok && localAppData != "" && runtime.GOOS == "windows" {
+			browserCache = filepath.Join(localAppData, "ms-playwright")
+		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+			browserCache = filepath.Join(home, ".cache", "ms-playwright")
+		}
+		if info, err := os.Stat(browserCache); err == nil && info.IsDir() {
+			cmd.Env = append(cmd.Env, "PLAYWRIGHT_BROWSERS_PATH="+browserCache)
 		}
 	}
 	if input != nil {

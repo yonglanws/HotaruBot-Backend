@@ -18,7 +18,9 @@ def loopback_only(event, args):
     if event in {"socket.connect", "socket.sendto"}:
         sock, address = args
         if sock.family not in {socket.AF_INET, socket.AF_INET6}:
-            return
+            # Block Unix-domain sockets too (e.g. /var/run/docker.sock on CI
+            # runners); loopback contract tests only use IPv4/IPv6 loopback.
+            raise RuntimeError("contract tests may only connect to numeric loopback addresses")
         host = address[0]
     elif event in {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"}:
         host = args[0]
