@@ -252,7 +252,7 @@ X-BDON-Audience: private
   }
   ```
 
-  `code` 是六位十进制字符串（保留前导零），需与邀请页分开发给用户；前端不得共享或记录链接/码。每个聊天发送者只保留一个有效票据，成功发起的新链接会替换旧票据；StarMoe 侧同一 `app+subject` 也只允许一个待确认票据。`POST /v1/binding-links` 对每个 `(platform, sender)` 在上一个票据仍为 `pending` 时施加最小发起间隔（`BINDING_LINK_COOLDOWN`，默认 30 秒）：间隔内返回 `429 binding_link_rate_limited` + `Retry-After`，不会请求 StarMoe，也不会替换当前有效票据或完成回执；上一个配对已完成或已过期时可直接发起新的配对。返回 `503 binding_links_disabled` 表示配对功能未启用或凭据不完整。账号页的手动 `saves:read` 授权不会生成一次性配对的 `save_link_proofs`，不能用于建立聊天身份与存档的绑定。
+  `code` 是六位十进制字符串（保留前导零）。面向 Web 页面或第三方前端的通用约束是将 `code` 与邀请页分开发给用户、不在公开视图共享或记录链接与码组合；**官方 BDON 插件在私聊会话中可将邀请链接与配对码合并为同一张私聊消息卡片发送**（票据位于邀请 URL 的 `#bind=` fragment 中，不会随 HTTP 请求或链接预览外发，卡片按钮 `data` 也不携带配对码，票据查询要求私聊作用域），群聊等非私聊场景不得公开合并下发配对码，应引导私聊操作。每个聊天发送者只保留一个有效票据，成功发起的新链接会替换旧票据；StarMoe 侧同一 `app+subject` 也只允许一个待确认票据。`POST /v1/binding-links` 对每个 `(platform, sender)` 在上一个票据仍为 `pending` 时施加最小发起间隔（`BINDING_LINK_COOLDOWN`，默认 30 秒）：间隔内返回 `429 binding_link_rate_limited` + `Retry-After`，不会请求 StarMoe，也不会替换当前有效票据或完成回执；上一个配对已完成或已过期时可直接发起新的配对。返回 `503 binding_links_disabled` 表示配对功能未启用或凭据不完整。账号页的手动 `saves:read` 授权不会生成一次性配对的 `save_link_proofs`，不能用于建立聊天身份与存档的绑定。
 - **`POST /v1/binding-links/status`**：请求体 `{"ticket":"<票据>"}`（≤1 KiB，仅允许 `ticket` 字段），仅能查询当前私聊发送者自己的票据。响应：
 
   ```json
