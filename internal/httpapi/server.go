@@ -117,6 +117,8 @@ func (s *Server) routes() {
 
 	s.mux.Handle("POST /v1/deck/jobs", s.bdonScope(s.handleCreateDeckJob, deckScope))
 	s.mux.Handle("GET /v1/deck/jobs/{jobID}", s.bdonScope(s.handleDeckJob, deckJobLookup))
+	s.mux.Handle("POST /v1/deck/simulate", s.auth(http.HandlerFunc(s.handleCreateSimDeckJob)))
+	s.mux.Handle("GET /v1/deck/simulate/{jobID}", s.auth(http.HandlerFunc(s.handleSimDeckJob)))
 	s.mux.Handle("GET /v1/deck/catalog/{region}", s.auth(http.HandlerFunc(s.handleDeckCatalog)))
 
 	s.mux.Handle("GET /v1/admin/status", s.adminAuth(http.HandlerFunc(s.handleAdminStatus)))

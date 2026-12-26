@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"hotarubot-backend/ournotes-cloud/internal/cache"
 	"hotarubot-backend/ournotes-cloud/internal/service"
 	"hotarubot-backend/ournotes-cloud/internal/store"
 	"hotarubot-backend/ournotes-cloud/internal/upstream"
@@ -24,6 +25,10 @@ type errorBody struct {
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, cache.ErrCacheOverloaded) {
+		writeJSONError(w, http.StatusServiceUnavailable, "overloaded", "service is busy; retry shortly")
+		return
+	}
 	if errors.Is(err, service.ErrProofRequired) {
 		writeJSONError(w, http.StatusForbidden, "proof_required", "save owner proof is required")
 		return
@@ -58,7 +63,7 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		return
 	}
 	if errors.Is(err, store.ErrBindingLimitExceeded) {
-		writeJSONError(w, http.StatusBadRequest, "binding_limit_exceeded", err.Error())
+		writeJSONError(w, http.StatusBadRequest, "binding_limit_exceeded", "binding limit exceeded for this region")
 		return
 	}
 	var validation *service.ValidationError
@@ -71,7 +76,7 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		return
 	}
 	if errors.Is(err, service.ErrSaveFormat) {
-		writeJSONError(w, http.StatusBadGateway, "invalid_save", err.Error())
+		writeJSONError(w, http.StatusBadGateway, "invalid_save", "save format is invalid")
 		return
 	}
 	if errors.Is(err, service.ErrRankingDisabled) {
@@ -131,7 +136,7 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		}
 		slog.Warn("upstream failure", "request_id", requestIDFrom(r), "upstream", upstreamErr.Upstream, "status", upstreamErr.Status, "code", code)
 		message := upstreamErr.Message
-		if privateBindingPath(r.URL.Path) {
+		if privateBindingPath(r.URL.Path) || status >= http.StatusInternalServerError {
 			message = safeUpstreamMessage(status, code)
 		}
 		writeJSONError(w, status, code, message)
@@ -165,6 +170,22 @@ func safeUpstreamMessage(status int, code string) string {
 		return "upstream returned an invalid response"
 	case "invalid_save":
 		return "save format is invalid"
+	case "ranking_disabled":
+		return "ranking history service is not configured"
+	case "ranking_timeout":
+		return "ranking history service timed out"
+	case "ranking_unavailable", "ranking_upstream", "ranking_response_too_large":
+		return "ranking history service is unavailable"
+	case "arena_lookup_timeout":
+		return "arena lookup service timed out"
+	case "arena_lookup_rate_limited":
+		return "arena lookup service is rate limited; retry later"
+	case "arena_lookup_unavailable", "arena_lookup_failed", "arena_lookup_invalid_response", "arena_lookup_response_too_large":
+		return "arena lookup service is unavailable"
+	case "worker_timeout":
+		return "deck worker timed out"
+	case "worker_unreachable", "worker_read", "invalid_worker_url":
+		return "deck worker is unavailable"
 	}
 	switch status {
 	case http.StatusNotFound:
@@ -218,12 +239,4 @@ func parseNonNegativeInt64(raw, field string) (int64, error) {
 		return 0, &service.ValidationError{Field: field, Message: "must be a non-negative integer"}
 	}
 	return value, nil
-}
-
-func parseDurationSeconds(raw string, fallback time.Duration) time.Duration {
-	value, err := strconv.Atoi(raw)
-	if err != nil || value <= 0 {
-		return fallback
-	}
-	return time.Duration(value) * time.Second
 }

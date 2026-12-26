@@ -193,9 +193,22 @@ func newRequestID() string {
 type statusWriter struct {
 	http.ResponseWriter
 	status int
+	wrote  bool
 }
 
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *statusWriter) WriteHeader(status int) {
-	w.status = status
+	if !w.wrote {
+		w.wrote = true
+		w.status = status
+	}
 	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusWriter) Write(p []byte) (int, error) {
+	if !w.wrote {
+		w.wrote = true
+	}
+	return w.ResponseWriter.Write(p)
 }
