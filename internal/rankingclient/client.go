@@ -79,16 +79,30 @@ func New(base, key, adminKey string, timeout time.Duration) *Client {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
+	// Never inherit ambient HTTP_PROXY/HTTPS_PROXY from DefaultTransport: an
+	// environment proxy could otherwise receive internal ranking bearer keys
+	// in cleartext or route loopback/private service traffic off-host.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.MaxIdleConnsPerHost = 16
 	return &Client{
 		base:     strings.TrimRight(strings.TrimSpace(base), "/"),
 		key:      strings.TrimSpace(key),
 		adminKey: strings.TrimSpace(adminKey),
 		http: &http.Client{
-			Timeout: timeout,
+			Transport: transport,
+			Timeout:   timeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		},
+	}
+}
+
+// CloseIdleConnections releases pooled keep-alive connections.
+func (c *Client) CloseIdleConnections() {
+	if c != nil && c.http != nil {
+		c.http.CloseIdleConnections()
 	}
 }
 
@@ -112,6 +126,14 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	if !c.Configured() {
 		return nil, ErrDisabled
+	}
+	if !validServicePath(path) {
+		return nil, &upstream.Error{
+			Status:   http.StatusBadRequest,
+			Code:     "invalid_request",
+			Message:  "invalid ranking request path",
+			Upstream: upstreamName,
+		}
 	}
 	probe, allowed, generation := c.allow()
 	if !allowed {
@@ -322,14 +344,25 @@ func boundErrorCode(value string) string {
 	return truncateUTF8(strings.TrimSpace(value), 64)
 }
 
-func boundErrorMessage(value string) string {
-	value = strings.TrimSpace(value)
-	const limit = 512
-	if len(value) <= limit {
-		return value
+// validServicePath restricts internal ranking API paths to the exact ASCII
+// route alphabet. Query parameters are always passed via url.Values separately,
+// so ?, #, %, backslashes, dot segments and whitespace are all rejected.
+func validServicePath(path string) bool {
+	if !strings.HasPrefix(path, "/v1/") || len(path) > 512 || strings.Contains(path, "//") {
+		return false
 	}
-	const ellipsis = "…"
-	return truncateUTF8(value, limit-len(ellipsis)) + ellipsis
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+		case c >= 'A' && c <= 'Z':
+		case c >= '0' && c <= '9':
+		case c == '/' || c == '_' || c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func truncateUTF8(value string, limit int) string {
