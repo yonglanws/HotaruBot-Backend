@@ -14,6 +14,11 @@ import (
 // ErrCacheClosed is returned for fetches started after shutdown.
 var ErrCacheClosed = errors.New("cache is closed")
 
+// ErrCacheOverloaded is returned when too many distinct background loads are
+// already in flight and a brand-new cache key cannot admit another flight.
+// Joining an existing flight and L1 hits are never rejected by this limit.
+var ErrCacheOverloaded = errors.New("cache load capacity exhausted")
+
 const (
 	defaultMaxMemoryEntries = 512
 	defaultMaxMemoryItem    = 2 << 20  // 2 MiB
@@ -24,6 +29,13 @@ const (
 	// Backstop for the whole fill, including local waits and L2. The worker
 	// catalog's own 3m HTTP timeout (and shorter upstream defaults) still applies.
 	maxSharedLoadTime = 4 * time.Minute
+	// Maximum number of distinct coalescing loads in flight at once. Callers
+	// that abandon requests cannot accumulate unbounded detached loader
+	// goroutines blocked on upstream semaphores or rate limiters.
+	defaultMaxFlights = 256
+	// Bounded context budget for L2 maintenance deletes/expiry purges so a
+	// client disconnect cannot abort cleanup halfway and leave stale entries.
+	maxPurgeMaintenanceTime = 30 * time.Second
 )
 
 // Backend is the persistent L2 cache interface (implemented by *store.Store).
@@ -49,11 +61,12 @@ type Stats struct {
 type Cache struct {
 	store Backend
 
-	flightMu sync.Mutex
-	flights  map[string]*cacheFlight
-	closed   bool
-	flightWG sync.WaitGroup
-	purgeWG  sync.WaitGroup
+	flightMu   sync.Mutex
+	flights    map[string]*cacheFlight
+	maxFlights int
+	closed     bool
+	flightWG   sync.WaitGroup
+	purgeWG    sync.WaitGroup
 	// purges blocks new loads whose keys match an in-progress purge until the
 	// prefix has been removed from both cache levels.
 	purges []*prefixPurge
@@ -126,6 +139,7 @@ func New(backend Backend) *Cache {
 	return &Cache{
 		store:      backend,
 		flights:    make(map[string]*cacheFlight),
+		maxFlights: defaultMaxFlights,
 		lru:        list.New(),
 		items:      make(map[string]*list.Element),
 		maxEntries: defaultMaxMemoryEntries,
@@ -275,21 +289,35 @@ func (c *Cache) purgeActive(key string) bool {
 }
 
 func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaultContentType string, ttlFor func([]byte) time.Duration, loader func(context.Context) ([]byte, error)) ([]byte, string, error) {
+	// Iterate instead of recursing on purge invalidation so a purge storm
+	// cannot grow the goroutine stack linearly and each attempt's deferred
+	// leaveFlight runs before the next attempt begins.
+	for {
+		payload, contentType, retry, err := c.fetchOnce(ctx, key, ttl, defaultContentType, ttlFor, loader)
+		if !retry {
+			return payload, contentType, err
+		}
+	}
+}
+
+// fetchOnce performs one coalesced fetch attempt. The retry return reports
+// that the flight was invalidated by a purge and the caller should retry.
+func (c *Cache) fetchOnce(ctx context.Context, key string, ttl time.Duration, defaultContentType string, ttlFor func([]byte) time.Duration, loader func(context.Context) ([]byte, error)) ([]byte, string, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	c.flightMu.Lock()
 	closed := c.closed
 	c.flightMu.Unlock()
 	if closed {
-		return nil, "", ErrCacheClosed
+		return nil, "", false, ErrCacheClosed
 	}
 	// While a purge is pending, bypass both cache levels and load fresh data.
 	// Existing publishing flights are waited for and cleared by the purge; a
 	// new flight must not read or warm the pre-purge L2 entry in the meantime.
 	if !c.purgeActive(key) {
 		if res, ok := c.memoryResult(key, defaultContentType); ok {
-			return res.payload, res.contentType, nil
+			return res.payload, res.contentType, false, nil
 		}
 	}
 
@@ -297,14 +325,24 @@ func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaul
 	c.flightMu.Lock()
 	if err := ctx.Err(); err != nil {
 		c.flightMu.Unlock()
-		return nil, "", err
+		return nil, "", false, err
 	}
 	if c.closed {
 		c.flightMu.Unlock()
-		return nil, "", ErrCacheClosed
+		return nil, "", false, ErrCacheClosed
 	}
 	f := c.flights[key]
 	if f == nil || c.abandonInactiveLocked(key, f) {
+		maxFlights := c.maxFlights
+		if maxFlights <= 0 {
+			maxFlights = defaultMaxFlights
+		}
+		if len(c.flights) >= maxFlights {
+			// Reject only new distinct-key flights; joining an existing flight
+			// and cache hits never reach this branch.
+			c.flightMu.Unlock()
+			return nil, "", false, ErrCacheOverloaded
+		}
 		// Shared data is keyed, not scoped to the initiating request. Do not
 		// inherit a waiter's cancellation, deadline, or request-local values.
 		loadCtx, cancel := context.WithTimeout(context.Background(), maxSharedLoadTime)
@@ -328,10 +366,10 @@ func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaul
 	case <-f.done:
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	if c.flightInvalidated(f) {
-		return c.fetch(ctx, key, ttl, defaultContentType, ttlFor, loader)
+		return nil, "", true, nil
 	}
 	select {
 	case <-f.done:
@@ -339,9 +377,9 @@ func (c *Cache) fetch(ctx context.Context, key string, ttl time.Duration, defaul
 		if f.panicked {
 			panic(f.panicValue)
 		}
-		return f.result.payload, f.result.contentType, f.err
+		return f.result.payload, f.result.contentType, false, f.err
 	default:
-		return nil, "", f.ctx.Err()
+		return nil, "", false, f.ctx.Err()
 	}
 }
 
@@ -591,6 +629,17 @@ func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
 	defer c.purgeWG.Done()
 	c.purgeEpoch++
 	c.purges = append(c.purges, gate)
+	defer func() {
+		c.flightMu.Lock()
+		for i, active := range c.purges {
+			if active == gate {
+				c.purges = append(c.purges[:i], c.purges[i+1:]...)
+				break
+			}
+		}
+		close(gate.done)
+		c.flightMu.Unlock()
+	}()
 	var publishing []chan struct{}
 	for k, f := range c.flights {
 		if !strings.HasPrefix(k, prefix) {
@@ -616,17 +665,13 @@ func (c *Cache) PurgePrefix(ctx context.Context, prefix string) (int64, error) {
 		<-done
 	}
 	c.purgeMemoryPrefix(prefix)
-	deleted, err := c.store.CacheDeletePrefix(ctx, prefix)
-	c.flightMu.Lock()
-	for i, active := range c.purges {
-		if active == gate {
-			c.purges = append(c.purges[:i], c.purges[i+1:]...)
-			break
-		}
-	}
-	close(gate.done)
-	c.flightMu.Unlock()
-	return deleted, err
+	// Decouple L2 deletion from caller cancellation: once L1 and in-flight
+	// entries were purged, aborting L2 halfway due to client disconnect would
+	// resurrect stale L2 rows on the next miss. Always remove the gate via defer
+	// even on panic/error so loads are never blocked indefinitely.
+	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), maxPurgeMaintenanceTime)
+	defer cancel()
+	return c.store.CacheDeletePrefix(delCtx, prefix)
 }
 
 func (c *Cache) PurgeExpired(ctx context.Context) (int64, error) {
@@ -646,7 +691,9 @@ func (c *Cache) PurgeExpired(ctx context.Context) (int64, error) {
 		}
 	}
 	c.mu.Unlock()
-	return c.store.CachePurgeExpired(ctx)
+	expCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), maxPurgeMaintenanceTime)
+	defer cancel()
+	return c.store.CachePurgeExpired(expCtx)
 }
 
 func (c *Cache) Count(ctx context.Context) (int, error) {
