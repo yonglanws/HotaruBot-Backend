@@ -106,7 +106,7 @@ func ValidSenderID(value string) bool {
 	if value == "" || value == "default" || len(value) > 128 || !utf8.ValidString(value) || strings.TrimSpace(value) != value {
 		return false
 	}
-	if value == "." || value == ".." || strings.ContainsAny(value, "/\\") {
+	if value == "." || value == ".." || strings.ContainsAny(value, "/\\%?#") {
 		return false
 	}
 	for _, r := range value {
@@ -410,6 +410,11 @@ func InferRegion(value string) (string, bool) {
 	id := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(value), "#"))
 	if len(id) != 11 {
 		return "", false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return "", false
+		}
 	}
 	switch id[0] {
 	case '2':
