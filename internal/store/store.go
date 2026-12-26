@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -87,6 +88,18 @@ func Open(path string) (*Store, error) {
 	if err := s.migrate(context.Background()); err != nil {
 		_ = s.Close()
 		return nil, err
+	}
+	if !inMemory && runtime.GOOS != "windows" {
+		// Tighten SQLite file permissions to owner-only even when a pre-existing
+		// DB file was created under a permissive umask (0644). Unencrypted
+		// platform_user_id columns live here alongside encrypted blobs.
+		dbFile := path
+		if idx := strings.IndexByte(dbFile, '?'); idx >= 0 {
+			dbFile = dbFile[:idx]
+		}
+		for _, f := range []string{dbFile, dbFile + "-wal", dbFile + "-shm"} {
+			_ = os.Chmod(f, 0o600)
+		}
 	}
 	return s, nil
 }
