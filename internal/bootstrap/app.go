@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"path/filepath"
 	"sync"
@@ -84,11 +85,27 @@ type App struct {
 	service       *service.Service
 	router        *upstream.Router
 	httpServer    *http.Server
+	listener      net.Listener
 	inflight      *inflightTracker
 	maintenanceWG sync.WaitGroup
 }
 
 func New(cfg config.Config, version string) (*App, error) {
+	// Bind the HTTP listener before touching SQLite, the encryption key or
+	// FailStaleDeckJobs. Otherwise two instances started with the same DB and a
+	// conflicting port would both mutate the database (and fail the running
+	// instance's deck jobs) before discovering the port is already in use.
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return nil, fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
+	}
+	bound := false
+	defer func() {
+		if !bound {
+			_ = ln.Close()
+		}
+	}()
+
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
@@ -151,6 +168,7 @@ func New(cfg config.Config, version string) (*App, error) {
 		MaxHeaderBytes:    64 << 10,
 	}
 
+	bound = true
 	return &App{
 		cfg:        cfg,
 		version:    version,
@@ -158,6 +176,7 @@ func New(cfg config.Config, version string) (*App, error) {
 		service:    svc,
 		router:     router,
 		httpServer: httpServer,
+		listener:   ln,
 		inflight:   inflight,
 	}, nil
 }
@@ -179,9 +198,13 @@ func (a *App) Run(ctx context.Context) error {
 
 	errCh := make(chan error, 1)
 	go func() {
+		listenLabel := a.cfg.ListenAddr
+		if a.listener != nil {
+			listenLabel = a.listener.Addr().String()
+		}
 		slog.Info("ournotes-cloud started",
 			"version", a.version,
-			"listen", a.cfg.ListenAddr,
+			"listen", listenLabel,
 			"upstream_mode", a.cfg.UpstreamMode,
 			"gateway_configured", a.router.GatewayConfigured(),
 			"open_platform_configured", a.router.OpenConfigured(),
@@ -189,8 +212,14 @@ func (a *App) Run(ctx context.Context) error {
 			"arena_lookup_configured", a.cfg.ArenaLookupBase != "",
 			"owner_verifier_mode", a.cfg.OwnerVerifierMode,
 		)
-		if err := a.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+		var serveErr error
+		if a.listener != nil {
+			serveErr = a.httpServer.Serve(a.listener)
+		} else {
+			serveErr = a.httpServer.ListenAndServe()
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
 			cancel()
 		}
 		close(errCh)
@@ -238,10 +267,14 @@ func (a *App) maintenanceLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			ticks++
-			purgeCtx, purgeCancel := context.WithTimeout(ctx, 30*time.Second)
-			if err := a.store.PurgeBindingLinks(purgeCtx); err != nil {
-				slog.Warn("expired binding link purge failed")
+			// Give each maintenance job its own independent timeout budget so
+			// a slow binding-link purge cannot starve cache expiry purge of time.
+			linkCtx, linkCancel := context.WithTimeout(ctx, 30*time.Second)
+			if err := a.store.PurgeBindingLinks(linkCtx); err != nil {
+				slog.Warn("expired binding link purge failed", "error", err)
 			}
+			linkCancel()
+			purgeCtx, purgeCancel := context.WithTimeout(ctx, 30*time.Second)
 			deleted, err := a.service.PurgeExpired(purgeCtx)
 			purgeCancel()
 			if err != nil {
