@@ -23,6 +23,9 @@ services:
       context: ..
       dockerfile: Dockerfile
     restart: unless-stopped
+    # Allow 15s HTTP Shutdown + 5s forced drain plus cleanup margin (Docker's
+    # default 10s SIGKILL cutoff would truncate graceful drain).
+    stop_grace_period: 30s
     env_file: .env
     ports:
       - "${CLOUD_BIND_ADDR:-127.0.0.1}:8081:8081"
@@ -52,6 +55,8 @@ services:
     build:
       context: ../worker
     restart: unless-stopped
+    # Worker SIGTERM handler force-exits after 2s; give it headroom to exit cleanly.
+    stop_grace_period: 10s
     environment:
       LISTEN_ADDR: ":8082"
       DATA_DIR: /data
@@ -110,6 +115,8 @@ services:
       context: ..
       dockerfile: Dockerfile.ranking
     restart: unless-stopped
+    # 10s HTTP Shutdown + bounded drain/background wait (5s + 5s) + margin.
+    stop_grace_period: 30s
     # No env_file: expose only the ranking inputs and upstream keys instead of
     # handing every cloud secret (SAVE_ENCRYPTION_KEY, worker token, etc.) to
     # this service. Values are read from deploy/.env by Compose interpolation.
