@@ -88,7 +88,7 @@ moenotes-ranking 采样器 ──(默认 gateway，支持 openplatform/hybrid，
   → 推入有界通道 deckQueue（容量 DECK_QUEUE_SIZE，满则标记 failed 并返回 429 deck_queue_full）
   → 后台 DECK_MAX_CONCURRENT 个 goroutine 领取任务
        → 重校验版本 → 读取并解密 _player → 再次校验后 POST {HANEOKA_WORKER_URL}/v1/recommend（变量名兼容保留）
-       → worker 使用 worker_threads 调用 ournotes-deck WASM（cloud 单任务总预算 10 分钟；worker 搜索 timeLimitMs 上限 120 秒，另有默认 15 秒硬终止宽限；cloud 单次 HTTP 调用超时 180 秒）
+       → worker 使用 worker_threads 调用 ournotes-deck WASM（worker 搜索 timeLimitMs 默认与上限均为 10 秒，另有默认 2 秒硬终止宽限；cloud 单次 HTTP 调用超时 180 秒）
        → 写回精简结果前再次比对快照与证明版本，失效则丢弃
 ```
 
