@@ -73,7 +73,7 @@ node scripts/build-ournotes-engine.mjs --out /tmp/ournotes-engine --source /path
 
 ### 构建合并后的当前数据集（推荐）
 
-`storage.bdon.moe` 上发布的 `nnnotes.deck-data/1` 快照可能落后于游戏当前 MasterData：
+`storage-next.bdon.moe/moenotes-assets/current` 上发布的 `nnnotes.deck-data/1` 快照（`music/{zh-cn,ja-jp}`）可能落后于游戏当前 MasterData：
 引擎 `9b175a04` 需要 1.3.1 的 `MasterArenaLeagueRegulation` / `MasterTryMusic` / `MasterTryMission`
 表，且旧快照不含新卡、新 Snap 与新曲目。直接用旧快照会导致 worker `/healthz` 正常但每次
 `/v1/recommend` 都返回 503（`dataset_unavailable`），且不会反复杀死 worker 线程。
@@ -136,8 +136,8 @@ node --test "test/*.test.mjs"
 
 - 引擎：`OURNOTES_DECK_RUNTIME_URL`（默认 `https://bdon.moe/ournotes-deck-engine/runtime.json`）
   → `ournotes_recommend_wasm.js` + `ournotes_recommend_wasm_bg.wasm`（均校验 bytes 与 sha256）
-- 国际服数据集：`https://storage.bdon.moe/moenotes/music-data/build.json` → `deck-data.json`
-- 日服数据集：`https://storage.bdon.moe/moenotes/jp/music-data/build.json` → `deck-data.json`
+- 国际服数据集：`https://storage-next.bdon.moe/moenotes-assets/current/music/zh-cn/build.json` → `deck-data.json`
+- 日服数据集：`https://storage-next.bdon.moe/moenotes-assets/current/music/ja-jp/build.json` → `deck-data.json`
 - **注意**：线上发布的快照可能缺少当前引擎所需的 1.3.1 表/新卡；生产部署应使用
   `scripts/build-live-dataset.mjs` 合并实时 MasterData overlay 后的本地数据集
   （通过 `MUSIC_DATA_INTL` / `MUSIC_DATA_JP` 指向 `file://` 目录），否则 `/v1/recommend` 会返回
@@ -171,8 +171,8 @@ node --test "test/*.test.mjs"
 | `WORKER_REQUEST_TIMEOUT_MS` | `30000` | 单个 HTTP 请求读取请求体的总时限（毫秒，1–600000）；超时返回 `408 request_timeout` 并释放预占容量 |
 | `LOG_LEVEL` | `info` | 日志级别（`debug` / `info` / `warn` / `error`） |
 | `OURNOTES_DECK_RUNTIME_URL` | `https://bdon.moe/ournotes-deck-engine/runtime.json` | ournotes-deck 引擎运行时清单；支持 `file://` |
-| `MUSIC_DATA_INTL` | `https://storage.bdon.moe/moenotes/music-data` | 国际服数据基址 |
-| `MUSIC_DATA_JP` | `https://storage.bdon.moe/moenotes/jp/music-data` | 日服数据基址 |
+| `MUSIC_DATA_INTL` | `https://storage-next.bdon.moe/moenotes-assets/current/music/zh-cn` | 国际服数据基址 |
+| `MUSIC_DATA_JP` | `https://storage-next.bdon.moe/moenotes-assets/current/music/ja-jp` | 日服数据基址 |
 
 上述 `WORKER_*` 限额在 Compose 的 `haneoka-worker` 服务中按同名变量转发；在 `deploy/.env` 留空时使用 worker 默认值。线程数优先读取 `WORKER_CONCURRENCY`，其次兼容 `HANEOKA_WORKER_CONCURRENCY`。
 

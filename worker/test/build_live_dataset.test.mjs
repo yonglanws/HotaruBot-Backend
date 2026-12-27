@@ -113,17 +113,17 @@ async function fixture(t, overrides = {}) {
       return overrides[url.pathname](req, res, url);
     }
     switch (url.pathname) {
-      case "/storage/music-data/build.json":
-        return redirect(res, "/storage/music-data/v2/build.json");
-      case "/storage/music-data/v2/build.json":
+      case "/storage/music/zh-cn/build.json":
+        return redirect(res, "/storage/music/zh-cn/v2/build.json");
+      case "/storage/music/zh-cn/v2/build.json":
         return sendJson(res, BUILD);
-      case "/storage/music-data/v2/music-data.json":
+      case "/storage/music/zh-cn/v2/music-data.json":
         return sendBytes(res, META_BYTES);
-      case "/storage/music-data/v2/replay/manifest.json":
-        return redirect(res, "/storage/music-data/v2/replay/v3/manifest.json");
-      case "/storage/music-data/v2/replay/v3/manifest.json":
+      case "/storage/music/zh-cn/v2/replay/manifest.json":
+        return redirect(res, "/storage/music/zh-cn/v2/replay/v3/manifest.json");
+      case "/storage/music/zh-cn/v2/replay/v3/manifest.json":
         return sendBytes(res, MANIFEST_BYTES);
-      case "/storage/music-data/v2/replay/v3/deck-data.json":
+      case "/storage/music/zh-cn/v2/replay/v3/deck-data.json":
         return sendBytes(res, OLD_DECK_BYTES);
       case "/site/api/v1/meta/deck-master":
         return redirect(res, "/site/api/v2/deck-master?server=tw");
@@ -201,19 +201,19 @@ test("build-live-dataset resolves relative refs and redirects against final resp
 
   const paths = fx.requests.map((entry) => entry.path);
   for (const expected of [
-    "/storage/music-data/v2/build.json",
-    "/storage/music-data/v2/music-data.json",
-    "/storage/music-data/v2/replay/v3/manifest.json",
-    "/storage/music-data/v2/replay/v3/deck-data.json",
+    "/storage/music/zh-cn/v2/build.json",
+    "/storage/music/zh-cn/v2/music-data.json",
+    "/storage/music/zh-cn/v2/replay/v3/manifest.json",
+    "/storage/music/zh-cn/v2/replay/v3/deck-data.json",
     "/site/api/v2/deck-master",
     "/site/api/v2/deck-charts-v2",
   ]) {
     assert.ok(paths.includes(expected), expected);
   }
   for (const stale of [
-    "/storage/music-data/music-data.json",
-    "/storage/music-data/replay/manifest.json",
-    "/storage/music-data/replay/deck-data.json",
+    "/storage/music/zh-cn/music-data.json",
+    "/storage/music/zh-cn/replay/manifest.json",
+    "/storage/music/zh-cn/replay/deck-data.json",
   ]) {
     assert.equal(paths.includes(stale), false, stale);
   }
@@ -236,10 +236,10 @@ test("build-live-dataset rejects redirects outside the configured dataset roots"
   for (const location of [
     `http://127.0.0.1:${externalPort}/evil`,
     "/storage/other/build.json",
-    "/storage/music-data/../other/build.json",
+    "/storage/music/zh-cn/../other/build.json",
   ]) {
     const fx = await fixture(t, {
-      "/storage/music-data/build.json": (_req, res) => redirect(res, location),
+      "/storage/music/zh-cn/build.json": (_req, res) => redirect(res, location),
     });
     await assert.rejects(runScript(fx, outRoot), (error) => {
       assert.notEqual(error.code, 0);

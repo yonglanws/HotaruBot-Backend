@@ -59,7 +59,7 @@ function httpRoot(value, label) {
   return url;
 }
 
-const STORAGE_BASE = (process.env.OURNOTES_DATASET_STORAGE_BASE || "https://storage.bdon.moe/moenotes").replace(/\/+$/, "");
+const STORAGE_BASE = (process.env.OURNOTES_DATASET_STORAGE_BASE || "https://storage-next.bdon.moe/moenotes-assets/current").replace(/\/+$/, "");
 const SITE_BASE = (process.env.OURNOTES_DATASET_SITE_BASE || "https://bdon.moe").replace(/\/+$/, "");
 const STORAGE_ROOT = httpRoot(STORAGE_BASE, "OURNOTES_DATASET_STORAGE_BASE");
 const SITE_ROOT = httpRoot(SITE_BASE, "OURNOTES_DATASET_SITE_BASE");
@@ -340,7 +340,7 @@ async function fetchOverlayCharts(overlay, overlayBaseUrl, ids) {
 
 async function buildLine(line) {
   const server = line === "jp" ? "jp" : "tw";
-  const lineRoot = new URL(`${line === "jp" ? "jp/music-data" : "music-data"}/`, STORAGE_ROOT);
+  const lineRoot = new URL(`${line === "jp" ? "music/ja-jp" : "music/zh-cn"}/`, STORAGE_ROOT);
   const roots = [lineRoot];
   const buildUrl = new URL("build.json", lineRoot).href;
   const buildResult = await readJson(buildUrl, { roots, label: "deck build" });

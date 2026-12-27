@@ -97,8 +97,8 @@ export const config = {
     process.env.OURNOTES_DECK_RUNTIME_URL ||
     "https://bdon.moe/ournotes-deck-engine/runtime.json",
   musicData: {
-    intl: process.env.MUSIC_DATA_INTL || "https://storage.bdon.moe/moenotes/music-data",
-    jp: process.env.MUSIC_DATA_JP || "https://storage.bdon.moe/moenotes/jp/music-data",
+    intl: process.env.MUSIC_DATA_INTL || "https://storage-next.bdon.moe/moenotes-assets/current/music/zh-cn",
+    jp: process.env.MUSIC_DATA_JP || "https://storage-next.bdon.moe/moenotes-assets/current/music/ja-jp",
   },
   datasets: datasetLines,
   concurrency: intEnv("WORKER_CONCURRENCY", 2, { min: 1, max: 8 }),
